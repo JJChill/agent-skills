@@ -1,5 +1,5 @@
-import { readFileSync, statSync } from 'node:fs'
-import { basename, isAbsolute, join, posix, relative, resolve } from 'node:path'
+import { lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs'
+import { basename, dirname, isAbsolute, join, parse as parsePath, posix, relative, resolve, sep } from 'node:path'
 
 import type { Action, RuleEntry, RuleResult } from '@nizos/probity'
 import type { Rule } from '@nizos/probity'
@@ -441,6 +441,53 @@ function isFile(path: string): boolean {
 }
 
 /**
+ * Where a write to `path` lands (#221): every symlink on the way is
+ * followed, including a last component that points at a file that
+ * doesn't exist yet (a write through it creates the target) and the
+ * links in the directories above it. The part that doesn't exist is
+ * kept as written. Unlike `realpathSync`, this works for new files and
+ * dangling links. After 40 links (a loop), the path is returned as far
+ * as it got.
+ */
+export function resolveLinks(path: string): string {
+  const start = resolve(path)
+  let current = parsePath(start).root
+  const queue = start.slice(current.length).split(sep).filter(Boolean)
+  let hops = 0
+  while (queue.length) {
+    const part = queue.shift()!
+    if (part === '.') continue
+    if (part === '..') {
+      current = dirname(current)
+      continue
+    }
+    const next = join(current, part)
+    let link: string | undefined
+    try {
+      if (lstatSync(next).isSymbolicLink()) link = readlinkSync(next)
+    } catch {
+      return join(next, ...queue)
+    }
+    if (link === undefined || ++hops > 40) {
+      current = next
+      continue
+    }
+    if (isAbsolute(link)) current = parsePath(link).root
+    queue.unshift(...link.slice(isAbsolute(link) ? parsePath(link).root.length : 0).split(sep).filter(Boolean))
+  }
+  return current
+}
+
+/** `path`'s realpath, or `path` resolved when it doesn't exist. */
+function canonical(path: string): string {
+  try {
+    return realpathSync(path)
+  } catch {
+    return resolve(path)
+  }
+}
+
+/**
  * Binary file types: images, fonts, audio, video and PDF. Edit and Write
  * can't write them and no content rule can judge them, so the shell is
  * the only way in (#219). SVG is text, so it isn't here.
@@ -466,7 +513,7 @@ const WORKTREE_ADD_VALUE_FLAGS = new Set(['-b', '-B', '--reason'])
  * checkout of the same repository, which doesn't exist yet when the hook
  * runs.
  */
-function scanShellWrites(command: string, cwd: string): { paths: string[]; worktrees: string[]; assets: Set<string> } {
+function scanShellWrites(command: string, cwd: string): { paths: string[]; worktrees: string[]; assets: Set<string>; blind: string[] } {
   const vars = new Map<string, string[]>()
   const found: string[] = []
   // A binary-named path is a binary asset only when every write to it
@@ -477,6 +524,12 @@ function scanShellWrites(command: string, cwd: string): { paths: string[]; workt
   const assetWrites = new Set<string>()
   const otherWrites = new Set<string>()
   const worktrees: string[] = []
+  // Links this command makes, link path -> the path it points at (#221).
+  const links = new Map<string, string>()
+  // Links whose target the command text hides (#221).
+  // Each maps to how many times making the link recorded its own path.
+  const blindLinks = new Map<string, number>()
+  const writeCount = new Map<string, number>()
   const start = cwd
 
   const expand = (text: string): string[] => {
@@ -492,6 +545,7 @@ function scanShellWrites(command: string, cwd: string): { paths: string[]; workt
       if (!text || text.includes('$(') || text.includes('`')) continue
       const path = resolvePath(text)
       found.push(path)
+      writeCount.set(path, (writeCount.get(path) ?? 0) + 1)
       ;(oneFile ? assetWrites : otherWrites).add(path)
     }
   }
@@ -523,7 +577,7 @@ function scanShellWrites(command: string, cwd: string): { paths: string[]; workt
     }
     if (!words.length) continue
     const name = basename(words[0]!)
-    const args = words.slice(1)
+    let args = words.slice(1)
 
     if (name === 'export' || name === 'local' || name === 'declare' || name === 'readonly') {
       for (const arg of args) {
@@ -543,13 +597,68 @@ function scanShellWrites(command: string, cwd: string): { paths: string[]; workt
       if (inPlace) inPlaceFiles(args, 'sed').forEach(add)
     } else if (name === 'perl' && args.some((arg) => /^-[a-zA-Z]*i/.test(arg))) {
       inPlaceFiles(args, 'perl').forEach(add)
-    } else if (name === 'cp' || name === 'mv' || name === 'install' || name === 'ln' || name === 'rsync') {
-      const targetDir = args.findIndex((arg) => arg === '-t' || arg === '--target-directory')
+    } else if (name === 'cp' || name === 'mv' || name === 'install' || name === 'ln' || name === 'rsync' || name === 'link') {
+      // `-t DIR`, `--target-directory DIR`, and the attached forms
+      // `-tDIR` and `--target-directory=DIR`, taken out before the flags
+      // are read so `-tsrc` isn't read as `-s`.
+      let targetDirValue: string | undefined
+      const rest: string[] = []
+      for (let at = 0; at < args.length; at++) {
+        const arg = args[at]!
+        const attached = /^--target-directory=(.+)$/.exec(arg) ?? (name !== 'rsync' ? /^-t(.+)$/.exec(arg) : null)
+        if ((arg === '-t' && name !== 'rsync') || arg === '--target-directory') {
+          targetDirValue = args[++at]
+        } else if (attached) {
+          targetDirValue = attached[1]
+        } else {
+          rest.push(arg)
+        }
+      }
+      args = rest
       const paths = nonOptions(args)
-      if (targetDir !== -1 && args[targetDir + 1]) {
-        destination(paths.filter((path) => path !== args[targetDir + 1]), `${args[targetDir + 1]}/`)
+      let sources: string[] = []
+      let dest: string | undefined
+      if (targetDirValue) {
+        sources = paths
+        dest = `${targetDirValue}/`
       } else if (paths.length >= 2) {
-        destination(paths.slice(0, -1), paths[paths.length - 1]!)
+        sources = paths.slice(0, -1)
+        dest = paths[paths.length - 1]!
+      } else if (name === 'ln' && paths.length === 1) {
+        // `ln -s ../x` links into the current directory.
+        sources = paths
+        dest = './'
+      }
+      if (dest !== undefined) destination(sources, dest)
+      // A link is a way to write its target (#221): `ln`, `link`,
+      // `cp -s`/`--symbolic-link` and `cp -l`/`--link`.
+      const symbolic = (name === 'ln' && args.some((arg) => arg === '--symbolic' || /^-[a-zA-Z]*s/.test(arg))) ||
+        (name === 'cp' && args.some((arg) => arg === '--symbolic-link' || /^-[a-zA-Z]*s/.test(arg)))
+      const hard = name === 'link' || (name === 'ln' && !symbolic) ||
+        (name === 'cp' && !symbolic && args.some((arg) => arg === '--link' || /^-[a-zA-Z]*l/.test(arg)))
+      // `ln -r` takes the target relative to the current directory and
+      // rewrites it; otherwise a symlink's target is relative to the link.
+      const fromCwd = hard || args.some((arg) => arg === '--relative' || /^-[a-zA-Z]*r/.test(arg)) && name === 'ln'
+      if ((symbolic || hard) && dest !== undefined) {
+        for (const raw of sources) {
+          const expanded = expand(raw)
+          // A target the text doesn't show (`"$PWD/…"`, `$(pwd)/…`): a
+          // write through this link in the same command is denied.
+          const hidden = !expanded.length || expanded.some((text) => text.includes('$(') || text.includes('`'))
+          for (const source of hidden ? [raw] : expanded) {
+            for (const target of expand(dest)) {
+              const intoDir = target.endsWith('/') || isDirectory(resolve(cwd, target))
+              const linkPath = resolvePath(intoDir ? join(target, basename(source)) : target)
+              if (hidden) {
+                blindLinks.set(linkPath, (blindLinks.get(linkPath) ?? 0) + 1)
+                continue
+              }
+              const linked = fromCwd ? resolvePath(source) : resolve(dirname(linkPath), source)
+              links.set(linkPath, linked)
+              record(linked, false)
+            }
+          }
+        }
       }
     } else if (name === 'dd') {
       for (const arg of args) if (arg.startsWith('of=')) add(arg.slice(3))
@@ -588,9 +697,29 @@ function scanShellWrites(command: string, cwd: string): { paths: string[]; workt
       for (const values of vars.values()) values.forEach(add)
     }
   }
+  // A write at or beneath a link the same command made lands in the
+  // link's target, which the hook can't see on disk yet (#221). Repeat
+  // for a link to a link, a few levels deep.
+  for (let pass = 0; pass < 8 && links.size; pass++) {
+    let added = false
+    for (const path of [...found]) {
+      for (const [link, target] of links) {
+        if (path !== link && !path.startsWith(link + sep)) continue
+        const mapped = target + path.slice(link.length)
+        if (found.includes(mapped)) continue
+        found.push(mapped)
+        otherWrites.add(mapped)
+        added = true
+      }
+    }
+    if (!added) break
+  }
   const assets = new Set([...assetWrites].filter((path) =>
     BINARY_ASSET.test(path) && !otherWrites.has(path) && !isDirectory(path)))
-  return { paths: [...new Set(found)], worktrees, assets }
+  // A write at the link itself counts only beyond the record its creation made.
+  const blind = [...new Set(found)].filter((path) => [...blindLinks].some(([link, made]) =>
+    path.startsWith(link + sep) || (path === link && (writeCount.get(path) ?? 0) > made)))
+  return { paths: [...new Set(found)], worktrees, assets, blind }
 }
 
 function within(base: string, absolute: string): string | undefined {
@@ -609,17 +738,37 @@ export function shellWriteTargets(command: string, root: string, cwd: string = r
 }
 
 /** {@link shellWriteTargets}, plus which of them are binary assets (#219, #223). */
-function scanShellTargets(command: string, root: string, cwd: string): { targets: string[]; assets: Set<string> } {
-  const { paths, worktrees, assets } = scanShellWrites(command, cwd)
+function scanShellTargets(command: string, root: string, cwd: string): { targets: string[]; assets: Set<string>; blind: string[] } {
+  const { paths, worktrees, assets, blind } = scanShellWrites(command, cwd)
   const inside: string[] = []
   const assetTargets = new Set<string>()
   for (const absolute of paths) {
-    const rel = within(root, absolute) ?? worktrees.map((tree) => within(tree, absolute)).find(Boolean)
-    if (!rel) continue
-    inside.push(rel)
-    if (assets.has(absolute)) assetTargets.add(rel)
+    const rel = written(root, absolute) ?? worktrees.map((tree) => within(tree, absolute)).find(Boolean)
+    const landed = landsAt(root, absolute)
+    // An asset write stays one only where it lands (#221): a binary-named
+    // link to a source file puts the bytes in the source file.
+    const asset = assets.has(absolute) && (landed === undefined || landed === rel ||
+      (BINARY_ASSET.test(landed) && !isDirectory(resolveLinks(absolute))))
+    if (rel) {
+      inside.push(rel)
+      if (asset) assetTargets.add(rel)
+    }
+    if (landed !== undefined && landed !== rel) {
+      inside.push(landed)
+      if (asset) assetTargets.add(landed)
+    }
   }
-  return { targets: [...new Set(inside)], assets: assetTargets }
+  return { targets: [...new Set(inside)], assets: assetTargets, blind }
+}
+
+/** `absolute` relative to `root` as written, against `root` or its realpath. */
+function written(root: string, absolute: string): string | undefined {
+  return within(root, absolute) ?? within(canonical(root), absolute)
+}
+
+/** Where a write to `absolute` lands, relative to `root`'s realpath, once links are followed (#221). */
+function landsAt(root: string, absolute: string): string | undefined {
+  return within(canonical(root), resolveLinks(absolute))
 }
 
 /** The directory a command runs in: the hook's `PROBITY_SESSION_CWD` when absolute, else `root`. */
@@ -632,13 +781,18 @@ function sessionCwd(root: string): string {
  * Denies a shell command that writes a file inside any of `scopes` —
  * the `files` lists of the config's files-scoped blocks, each with its
  * own `!`-negations — so the edit goes through the write tool, where
- * the content rules judge it. Write actions pass: they are judged
- * already. So do binary assets (`BINARY_ASSET`), which only the shell
- * can write: a redirect to a binary-named file, or a copy of binary-named
- * regular files, but never a directory (#223).
+ * the content rules judge it. Binary assets (`BINARY_ASSET`) pass, since
+ * only the shell can write them: a redirect to a binary-named file, or a
+ * copy of binary-named regular files, but never a directory (#223) or a
+ * link to another file (#221).
+ *
+ * Paths match where the write lands (#221): symlinks are followed, a link
+ * the command makes counts as a write to its target, and a write action
+ * to a path outside every scope that is a symlink into one is denied.
+ * Other write actions pass: the content rules judge them.
  *
  * Applies to: command actions (Claude Code's Bash, Kiro's shell
- * through the Kiro shim). Relative paths resolve from the session's
+ * through the Kiro shim) and write actions. Relative paths resolve from the session's
  * cwd, which probity-claude passes as `PROBITY_SESSION_CWD`; without it,
  * from `root`.
  */
@@ -650,12 +804,38 @@ export function forbidShellWritesToScopedFiles(options: {
 }): Rule {
   const root = options.root ?? process.cwd()
   const matchers = options.scopes.map((globs) => buildMatcher(globs))
+  const inScope = (path: string) => matchers.some((matches) => matches(path) || matches(join(root, path)))
   return function forbidShellWritesToScopedFiles(action: Action): RuleResult {
+    if (action.kind === 'write') {
+      // The engine matches the path as written (#221): a link at an
+      // excluded or out-of-scope path into a covered file would skip the
+      // content rules. A path that is itself in scope is judged already.
+      const absolute = resolve(root, action.path)
+      const rel = written(root, absolute)
+      const landed = landsAt(root, absolute)
+      if (landed === undefined || landed === rel || !inScope(landed) || (rel !== undefined && inScope(rel))) {
+        return { kind: 'pass' }
+      }
+      return {
+        kind: 'violation',
+        reason:
+          `${action.path} is a link to ${landed}, which Probity's content ` +
+          'rules cover, so this write would change it without them judging ' +
+          'it. Edit the file at its own path, where the rules apply.',
+      }
+    }
     if (action.kind !== 'command') return { kind: 'pass' }
-    const { targets, assets } = scanShellTargets(action.command, root, sessionCwd(root))
-    const scoped = targets.filter((path) =>
-      !assets.has(path) && matchers.some((matches) => matches(path) || matches(join(root, path))),
-    )
+    const { targets, assets, blind } = scanShellTargets(action.command, root, sessionCwd(root))
+    const scoped = targets.filter((path) => !assets.has(path) && inScope(path))
+    if (blind.length) {
+      return {
+        kind: 'violation',
+        reason:
+          `This shell command writes through a link it makes (${blind.join(', ')}) whose target ` +
+          'the command text does not show, so Probity cannot tell whether it is a file its content ' +
+          'rules cover. Make the link in a command of its own, or write the target at its own path.',
+      }
+    }
     if (!scoped.length) return { kind: 'pass' }
     return {
       kind: 'violation',
