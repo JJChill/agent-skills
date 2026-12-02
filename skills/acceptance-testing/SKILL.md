@@ -1,6 +1,6 @@
 ---
 name: acceptance-testing
-description: Drives features from executable specifications — acceptance criteria written in the language of the problem domain, automated before production code, and used as the definition of done. Use when starting a user story or feature, when defining what "done" means, when writing or reviewing acceptance/BDD/Gherkin scenarios, when specs are brittle or coupled to the UI, or when deciding what belongs in the acceptance stage of a deployment pipeline.
+description: Drives features from executable specifications — acceptance criteria written in the language of the problem domain, automated before production code, and used as the definition of done. Use when starting a user story or feature, when defining what "done" means, when writing or reviewing executable specifications or acceptance/BDD/Gherkin scenarios, when specs are brittle or coupled to the UI, or when deciding what belongs in the acceptance stage of a deployment pipeline.
 ---
 
 # Acceptance Testing
