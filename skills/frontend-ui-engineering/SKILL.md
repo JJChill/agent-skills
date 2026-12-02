@@ -17,6 +17,10 @@ Build production-quality user interfaces that are accessible, performant, and vi
 - Adding interactivity or state management
 - Fixing visual or UX issues
 
+## Verify With What the Project Has
+
+Run the project's own test, type-check, or lint commands. Don't install a framework, test runner, or type checker just to check your work; if the project has none, review the code against the [Verification](#verification) list and say what you could not run.
+
 ## Component Architecture
 
 ### File Structure
@@ -177,6 +181,8 @@ Don't skip heading levels. Don't use heading styles for non-heading content.
 
 Every component must meet these standards:
 
+For menus, dialogs, tabs, listboxes and comboboxes, follow the [WAI-ARIA APG pattern](https://www.w3.org/WAI/ARIA/apg/patterns/) exactly.
+
 ### Keyboard Navigation
 
 ```tsx
@@ -316,7 +322,7 @@ Tests and code review can all pass while the page is visibly broken on a phone. 
 
 ## See Also
 
-For detailed accessibility requirements and testing tools, see `../../references/accessibility-checklist.md`.
+For detailed accessibility requirements and testing tools, see `references/shared/accessibility-checklist.md`.
 
 Components are driving adapters: they render core-supplied state and forward user intent, and business decisions stay in the domain. For the thinness checklist and red flags, see the "Driving adapters are equally thin" section of `../ports-and-adapters/SKILL.md`.
 
@@ -345,7 +351,7 @@ Components are driving adapters: they render core-supplied state and forward use
 
 ## Verification
 
-After building UI:
+After building UI, check what you can with the project's own tooling, and review the rest against this list. Don't add dependencies or install toolchains only to verify; say which checks you couldn't run.
 
 - [ ] Component renders without console errors
 - [ ] All interactive elements are keyboard accessible (Tab through the page)
