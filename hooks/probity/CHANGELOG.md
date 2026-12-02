@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+**A protected branch can fast-forward to its own upstream** ([#227](https://github.com/JJChill/agent-skills/issues/227)). In timesheet-tracker, several sessions share one main checkout that nobody pulls, and it fell 383 commits behind `origin/main`. `requireReviewRecord` denied `git merge --ff-only origin/main` on `main` ("a fast-forward merge creates no commit to hold the record"), although every incoming commit had landed upstream through a recorded merge. That left `git pull`, which the gate doesn't see, as the only way to catch up.
+
+- **Now:** `git merge --ff-only` to the branch's own remote-tracking upstream passes when every incoming first-parent commit that touches `enforceForPaths` carries a valid record. Name the upstream as `origin/main`, `@{u}`, `main@{u}`, or leave it out. It works after `cd`, with `git -C`, after `git switch main`, and in a worktree.
+- **Still denied:** `--ff-only` of any other branch; an upstream that is a local branch (remote `.`); an upstream with an incoming commit that has no valid record; and a merge sharing its command with anything but `cd` or a branch switch, since a `git fetch` or `git update-ref` there could move the upstream first. Run `git fetch` separately, then the merge.
+- **Migration:** none. Custom `ReviewRecordGit` adapters get the exemption by implementing the optional `upstreamRef`, `fullRefName` and `firstParentCommits`; without them, fast-forwards stay denied.
+
 ## 0.4.73
 
 **A directory named like a binary file no longer passes the shell-write screen** ([#223](https://github.com/JJChill/agent-skills/issues/223), a regression in 0.4.72 found by mysudo-core's security review). 0.4.72 exempted any write target whose name ended in a binary extension, so `cp -R evil.png src/test/kotlin/`, `mkdir -p d.png && cp Foo.kt d.png`, or a `mv`/`rsync` of a directory named `*.png` put source files into content-ruled paths unjudged.
