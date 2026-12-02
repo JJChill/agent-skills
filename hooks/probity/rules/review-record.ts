@@ -202,7 +202,17 @@ export type ReviewRecordGit = {
   mrBase?(mr: string | undefined, repo: string | undefined, dir: string): string
   mrFiles?(mr: string | undefined, repo: string | undefined, dir: string): string[]
   mrMergeMethod?(mr: string | undefined, repo: string | undefined, dir: string): string
+  /** #227: the full ref `<branch>@{upstream}` names (`refs/remotes/origin/main`). */
+  upstreamRef?(dir: string, branch: string): string
+  /** #227: the full ref a merge argument names (`git rev-parse --symbolic-full-name`). */
+  fullRefName?(dir: string, rev: string): string
+  /** #227: the first-parent commits in `range`, each with its message and
+   *  the files it changes against its first parent. Optional: an adapter
+   *  without these three never exempts a fast-forward. */
+  firstParentCommits?(dir: string, range: string): FirstParentCommit[]
 }
+
+export type FirstParentCommit = { commit: string; message: string; files: string[] }
 
 function run(command: string, args: string[], cwd: string): string {
   return execFileSync(command, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
@@ -230,6 +240,24 @@ export const defaultReviewRecordGit: ReviewRecordGit = {
   },
   prFiles: (pr, dir) => lines(run('gh', ['pr', 'diff', ...(pr ? [pr] : []), '--name-only'], dir)),
   prBase: (pr, dir) => run('gh', ['pr', 'view', ...(pr ? [pr] : []), '--json', 'baseRefName', '-q', '.baseRefName'], dir),
+  upstreamRef: (dir, branch) => run('git', ['rev-parse', '--symbolic-full-name', `${branch}@{upstream}`], dir),
+  fullRefName: (dir, rev) => run('git', ['rev-parse', '--symbolic-full-name', rev], dir),
+  firstParentCommits(dir, range) {
+    // One pass: \x1e opens a commit, \x1f ends its hash and its message,
+    // and the files it changes against its first parent follow.
+    const out = execFileSync(
+      'git',
+      ['log', '--first-parent', '--diff-merges=first-parent', '--name-only', '--format=%x1e%H%x1f%B%x1f', range],
+      { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 },
+    )
+    return out
+      .split('\x1e')
+      .slice(1)
+      .map((entry) => {
+        const [commit = '', message = '', files = ''] = entry.split('\x1f')
+        return { commit, message: message.trim(), files: lines(files) }
+      })
+  },
 }
 
 /** `glab mr <sub> [<mr>] [-R <repo>] <extra>` as an argv. */
@@ -299,6 +327,11 @@ type Merge = {
    *  the branch switched to (`null` when unknown, e.g. `git switch -`) and
    *  the ref to diff from. */
   switched?: Switch
+  /** #227: nothing else in the command can move a ref or change git's view
+   *  of the repository before this merge runs. Only `cd` and a `git switch`
+   *  / `git checkout` that creates no branch may come with it, with no env
+   *  prefix and no git option but `-C`. */
+  alone?: boolean
 }
 
 type Switch = { branch: string | null; head: string }
@@ -332,8 +365,11 @@ function findMerges(command: string): Merge[] {
   const merges: Merge[] = []
   const switched = new Map<string, Switch>()
   let dir = process.cwd()
+  let busy = false // #227: a command that could move a ref or redirect git
+  let switches = 0
   for (const simple of parseShell(command)) {
     const words = skipPrefixes(simple)
+    const prefixed = words.length !== simple.words.length
     const name = basename(words[0] ?? '')
     if (name === 'cd' && words[1]) {
       dir = isAbsolute(words[1]) ? words[1] : resolve(dir, words[1])
@@ -342,22 +378,43 @@ function findMerges(command: string): Merge[] {
     const sub = name === 'git' ? gitSubcommand(words.slice(1)) : undefined
     if (sub === 'merge' || sub === 'switch' || sub === 'checkout') {
       const index = words.indexOf(sub)
-      const dashC = words.slice(1, index).indexOf('-C')
+      const globals = words.slice(1, index)
+      const dashC = globals.indexOf('-C')
       const target = dashC >= 0 ? words[dashC + 2]! : undefined
       const gitDir = target ? (isAbsolute(target) ? target : resolve(dir, target)) : dir
+      const plain = !prefixed && (globals.length === 0 || (globals.length === 2 && dashC === 0))
       if (sub === 'merge') {
+        if (!plain) busy = true
         merges.push({ kind: 'git', dir: gitDir, args: words.slice(index), stdin: simple.stdin, switched: switched.get(gitDir) })
       } else {
         const move = branchSwitch(words.slice(index))
+        // A second switch could DWIM-create a local branch (`git switch
+        // origin/main` when the remote has a branch of that name) that
+        // shadows the upstream the merge names; one switch only moves to
+        // the protected branch itself.
+        if (!plain || !move || createsBranch(words.slice(index)) || switches++ > 0) busy = true
         if (move) switched.set(gitDir, move)
       }
     } else if (name === 'gh' && words[1] === 'pr' && words[2] === 'merge') {
+      busy = true
       merges.push({ kind: 'gh', dir, args: words.slice(2), stdin: simple.stdin })
     } else if (name === 'glab' && words[1] === 'mr' && (words[2] === 'merge' || words[2] === 'accept')) {
+      busy = true
       merges.push({ kind: 'glab', dir, args: words.slice(2), stdin: simple.stdin })
+    } else {
+      busy = true
     }
   }
-  return merges
+  const alone = !busy && merges.length === 1
+  return merges.map((merge) => (merge.kind === 'git' ? { ...merge, alone } : merge))
+}
+
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/** A `git switch` / `git checkout` argv that creates or resets a branch. */
+function createsBranch(args: string[]): boolean {
+  const CREATE = args[0] === 'switch' ? ['-c', '-C', '--create', '--force-create', '--orphan'] : ['-b', '-B', '--orphan']
+  return args.some((arg) => CREATE.includes(arg) || /^(-[cCbB].|--(create|force-create|orphan)=)/.test(arg))
 }
 
 function skipPrefixes(simple: SimpleCommand): string[] {
@@ -507,8 +564,11 @@ function defaultRouteMr(
  * Gated: `git merge` run directly (after `cd`, or with `git -C`) and
  * `gh pr merge` (record in `--body`/`--body-file`), and `glab mr merge`
  * or `glab mr accept` (record in `-m`/`--message`; denied when the GitLab
- * project merges fast-forward, which makes no merge commit). Not gated:
- * `--squash`, `--no-commit`, `--abort`/`--continue`/`--quit`, and a
+ * project merges fast-forward, which makes no merge commit). A
+ * `--ff-only` merge to the branch's own remote-tracking upstream passes
+ * when its incoming commits carry records (#227; see upstreamFastForward).
+ * Not gated:
+ * `--squash`, `--no-commit`, `--abort`/`--continue`/`--quit`, `git pull`, and a
  * merge hidden inside `bash -c` or a script; the CI checker
  * (`probity-review-record`) is the backstop for those and for merges
  * made outside an agent session.
@@ -572,7 +632,8 @@ export function requireReviewRecord(
     return { kind: 'pass' }
   }
 
-  function judgeGitMerge({ dir, args, switched }: Merge): RuleResult | undefined {
+  function judgeGitMerge(merge: Merge): RuleResult | undefined {
+    const { dir, args, switched } = merge
     if (args.some((arg) => /^--(abort|continue|quit|squash|no-commit)$/.test(arg))) return undefined
     let branch: string | undefined
     if (switched) {
@@ -592,8 +653,11 @@ export function requireReviewRecord(
     if (!touchesEnforced(() => git.mergeFiles(dir, incoming, head))) return undefined
     const noFf = args.includes('--no-ff')
     if (args.includes('--ff-only') || (!noFf && safeFastForward(dir, incoming, head))) {
+      const upstream = args.includes('--ff-only') ? upstreamFastForward(merge, branch, head) : undefined
+      if (upstream === true) return undefined
       return violation(target, [
-        'a fast-forward merge creates no commit to hold the record; merge with `git merge --no-ff <branch> -m "…"`',
+        upstream ??
+          'a fast-forward merge creates no commit to hold the record; merge with `git merge --no-ff <branch> -m "…"`',
       ])
     }
     const message = mergeMessage(args, dir)
@@ -655,6 +719,58 @@ export function requireReviewRecord(
     if (message === undefined) return violation(target, ['no -m/--message given (glab uses it as the merge commit message)'])
     const found = problems(parseReviewRecord(message), () => routeMr(mr, repo, dir))
     return found.length > 0 ? violation(target, found) : undefined
+  }
+
+  /**
+   * #227: a `--ff-only` merge of a protected branch to its own
+   * remote-tracking upstream brings in only commits that already landed
+   * there. `true` lets it through: the merge is alone in its command, and
+   * every incoming first-parent commit that touches enforced paths carries
+   * a valid record (what `probity-review-record --all-first-parent` checks
+   * in CI). A string says why an upstream fast-forward is still denied;
+   * undefined means it isn't one, and the usual fast-forward denial applies.
+   */
+  function upstreamFastForward(merge: Merge, branch: string | undefined, head: string): true | string | undefined {
+    const { dir, args } = merge
+    if (branch === undefined || branch === 'HEAD') return undefined
+    if (args.some((arg) => arg === '--no-ff' || arg === '--ff')) return undefined
+    if (!git.upstreamRef || !git.fullRefName || !git.firstParentCommits) return undefined
+    const named = mergeBranches(args)
+    if (named.length > 1) return undefined
+    let upstream: string
+    try {
+      upstream = git.upstreamRef(dir, branch)
+    } catch {
+      return undefined
+    }
+    if (!upstream.startsWith('refs/remotes/')) return undefined // remote "." is a local branch
+    const arg = named[0]
+    const own = new RegExp(`^(${escapeRegExp(branch)})?@\\{(u|upstream)\\}$`, 'i')
+    if (arg !== undefined && !own.test(arg)) {
+      try {
+        if (git.fullRefName(dir, arg) !== upstream) return undefined
+      } catch {
+        return undefined
+      }
+    }
+    const short = upstream.slice('refs/remotes/'.length)
+    if (!merge.alone) {
+      return `fast-forwarding ${branch} to its upstream ${short} is allowed only as a command of its own (after \`cd\` or \`git switch ${branch}\`), so nothing can move ${short} first: run \`git fetch\` separately, then \`git merge --ff-only ${short}\``
+    }
+    let commits: FirstParentCommit[]
+    try {
+      commits = git.firstParentCommits(dir, `${head}..${upstream}`)
+    } catch (error) {
+      return `could not list the commits ${short} brings in to check their review records (${error instanceof Error ? error.message : String(error)})`
+    }
+    for (const { commit, message, files } of commits) {
+      if (options.enforceForPaths && !files.some((file) => options.enforceForPaths!.test(file))) continue
+      const errors = parseReviewRecord(message).errors
+      if (errors.length > 0) {
+        return `${commit.slice(0, 12)} on ${short} carries no valid review record (${errors[0]}), so fast-forwarding ${branch} to it would land unreviewed work; merge it with \`git merge --no-ff ${short} -m "…"\` and a record instead`
+      }
+    }
+    return true
   }
 
   function safeFastForward(dir: string, branches: string[], head: string): boolean {
