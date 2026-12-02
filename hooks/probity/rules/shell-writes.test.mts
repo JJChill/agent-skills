@@ -3,7 +3,7 @@
 // every content rule, so a command that writes a path some files-scoped
 // block covers is denied with a redirect to the write tool.
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -312,4 +312,128 @@ test('blocks a directory with a binary-looking name (#223)', async () => {
 test('a tee to several binary-named paths is still screened (#223)', async () => {
   const { kind } = assetTree()
   assert.equal(await kind('echo x | tee /tmp/elsewhere.log src/b.png'), 'violation')
+})
+
+// #221: a path is matched where the write lands, not where it is written.
+// A symlink at an excluded or binary-exempt path, or outside the project,
+// can stand in for an in-scope file, so links resolve before matching, and
+// an `ln` (or `cp -s`/`cp -l`/`link`) whose target is in scope is refused.
+function linkTree() {
+  // mkdtemp under os.tmpdir() is behind /var -> /private/var on macOS: the
+  // root as given is not its realpath, as in the commit-target fix.
+  const root = mkdtempSync(join(tmpdir(), 'probity-links-'))
+  const outside = mkdtempSync(join(tmpdir(), 'probity-links-out-'))
+  const d = mkdtempSync(join(tmpdir(), 'probity-links-assets-'))
+  writeFileSync(join(d, 'step1.png'), 'bytes')
+  for (const dir of ['src/main', 'src/build', 'src/res', 'spikes']) mkdirSync(join(root, dir), { recursive: true })
+  writeFileSync(join(root, 'src/main/Foo.kt'), 'class Foo')
+  writeFileSync(join(root, 'spikes/notes.txt'), 'notes')
+  symlinkSync('../main/Foo.kt', join(root, 'src/build/a.png'))
+  symlinkSync('../main/Foo.kt', join(root, 'src/res/x.png'))
+  symlinkSync('../src/main/Foo.kt', join(root, 'spikes/a.txt'))
+  symlinkSync('../src/main', join(root, 'spikes/dir'))
+  symlinkSync('../src/main/New.kt', join(root, 'spikes/dangling.txt'))
+  symlinkSync('notes.txt', join(root, 'spikes/self.txt'))
+  symlinkSync(join(root, 'src/main/Foo.kt'), join(outside, 'x'))
+  const rule = forbidShellWritesToScopedFiles({ root, scopes: [['src/**', '!**/build/**']] })
+  const kind = async (command: string) => {
+    const previous = process.env.PROBITY_SESSION_CWD
+    process.env.PROBITY_SESSION_CWD = root
+    try {
+      return (await rule({ kind: 'command', command })).kind
+    } finally {
+      if (previous === undefined) delete process.env.PROBITY_SESSION_CWD
+      else process.env.PROBITY_SESSION_CWD = previous
+    }
+  }
+  const write = async (path: string) => (await rule({ kind: 'write', path: join(root, path), content: 'x' })).kind
+  return { root, outside, d, kind, write }
+}
+
+test('blocks a shell write through a symlink that resolves into scope (#221)', async () => {
+  const { outside, d, kind } = linkTree()
+  for (const command of [
+    'cat > src/build/a.png <<EOF\nclass Evil\nEOF', // an excluded path
+    'echo x > spikes/a.txt', // an out-of-scope path
+    'echo x > src/res/x.png', // a binary-exempt name
+    `cp ${d}/step1.png src/res/x.png`, // a binary copy onto the link
+    'echo x > spikes/dir/New.kt', // a new file under a directory link
+    'echo x > spikes/dangling.txt', // a link to a file that doesn't exist yet
+    `echo x > ${outside}/x`, // a link outside the project
+  ]) {
+    assert.equal(await kind(command), 'violation', command)
+  }
+})
+
+test('blocks an ln whose target is in scope, wherever the link goes (#221)', async () => {
+  const { root, outside, kind } = linkTree()
+  for (const command of [
+    'ln -s ../main/Foo.kt src/build/b.png; cat /tmp/evil > src/build/b.png',
+    'cd src/main && ln -s Foo.kt x.png', // the issue comment's form
+    'ln -sf ../src/main/Foo.kt spikes/b.txt',
+    'ln src/main/Foo.kt spikes/hard.txt', // a hard link
+    'ln -t spikes src/main/Foo.kt',
+    'ln -s -t spikes ../src/main/Foo.kt',
+    'ln -s ../src/main/Foo.kt ../spikes/notes.txt spikes/',
+    `ln -s ${outside}/x spikes/y.txt`, // a link to a link into scope
+    `cp -s ${root}/src/main/Foo.kt spikes/c.txt`,
+    'cp -l src/main/Foo.kt spikes/c.txt',
+    'link src/main/Foo.kt spikes/c.txt',
+  ]) {
+    assert.equal(await kind(command), 'violation', command)
+  }
+})
+
+test('reads the attached target-directory forms of ln (#221)', async () => {
+  const { kind } = linkTree()
+  assert.equal(await kind('ln -s --target-directory=spikes ../src/main/Foo.kt; echo x > spikes/Foo.kt'), 'violation')
+  assert.equal(await kind('ln -s -tspikes ../src/main/Foo.kt; echo x > spikes/Foo.kt'), 'violation')
+})
+
+test('a write through a link whose target the command text hides is denied (#221)', async () => {
+  const { kind } = linkTree()
+  assert.equal(await kind('ln -s "$PWD/src/main/Foo.kt" spikes/p.txt; echo x > spikes/p.txt'), 'violation')
+  assert.equal(await kind('ln -s "$(pwd)/src/main" spikes/q; echo x > spikes/q/New.kt'), 'violation')
+  // Making such a link without writing through it is left to later checks.
+  assert.equal(await kind('ln -s "$HOME/notes.txt" spikes/r.txt'), 'pass')
+})
+
+test('a binary asset copied through a directory link stays an asset (#221)', async () => {
+  const { root, d } = linkTree()
+  symlinkSync('../src/res', join(root, 'spikes/res'))
+  const rule = forbidShellWritesToScopedFiles({ root, scopes: [['src/**']] })
+  const result = await rule({ kind: 'command', command: `cp ${d}/step1.png ${root}/spikes/res/new.png` })
+  assert.equal(result.kind, 'pass')
+})
+
+test('maps a write beneath a link the same command makes onto its target (#221)', async () => {
+  const { kind } = linkTree()
+  assert.equal(await kind('ln -s ../src/main spikes/d2 && echo x > spikes/d2/New.kt'), 'violation')
+  assert.equal(await kind('ln -s ../src spikes/d3; cd spikes/d3/main; echo x > New.kt'), 'violation')
+})
+
+test('allows links and writes that stay out of scope (#221)', async () => {
+  const { d, kind } = linkTree()
+  for (const command of [
+    'echo x > spikes/self.txt', // a link to an out-of-scope file
+    'ln -s notes.txt spikes/other.txt',
+    'ln -s ../../spikes/notes.txt src/build/n.txt', // into an excluded path, target out of scope
+    'echo x > spikes/new.txt',
+    `cp ${d}/step1.png src/res/real.png`, // a real binary asset still passes
+    'echo x > src/build/out.txt', // excluded, no link
+  ]) {
+    assert.equal(await kind(command), 'pass', command)
+  }
+  assert.equal(await kind('echo x > src/main/Foo.kt'), 'violation')
+})
+
+test('blocks the write tool through a link into scope; plain paths pass (#221)', async () => {
+  const { write } = linkTree()
+  for (const path of ['src/build/a.png', 'spikes/a.txt', 'spikes/dir/New.kt', 'spikes/dangling.txt']) {
+    assert.equal(await write(path), 'violation', path)
+  }
+  // Paths with no link into scope are left to the content rules.
+  for (const path of ['spikes/notes.txt', 'spikes/self.txt', 'src/main/Foo.kt', 'src/build/out.txt']) {
+    assert.equal(await write(path), 'pass', path)
+  }
 })
