@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+**A link no longer stands in for a covered file** ([#221](https://github.com/JJChill/agent-skills/issues/221), found by consuming-project's security audit of an `excludeGlobs` entry). Paths were matched as written, so a symlink at an excluded path (`**/build/**`, `spikes/**`, a binary-named file since 0.4.72) or outside the project, pointing at a covered source file, let `cat > link`, `cp … link` or an `Edit`/`Write` on the link change the source file with no TDD, boundary or purity rule judging it. `ln -s Foo.kt x.png; cat src > x.png` passed inside scoped directories too, because `x.png` was exempt as a binary asset.
+
+- **Now:**
+  - The shell-write screen matches a path where the write lands. It follows symlinks on disk, including a directory link above the file and a link to a file that doesn't exist yet, and matches against the project root's realpath as well as the root as given.
+  - A link the command makes is a write to its target. `ln` (symbolic or hard, any flag order, `-t DIR`/`-tDIR`/`--target-directory=DIR`, several sources), `link`, and `cp -s`/`cp -l` whose target is covered are denied, wherever the link goes. A write beneath a link the same command makes is matched against the link's target.
+  - When the command text hides a link's target (`ln -s "$PWD/…" x`, `$(pwd)/…`), a write through that link in the same command is denied. Making the link in a command of its own is allowed; a later write through it is then resolved on disk.
+  - A binary-named path that is a link to another file is no longer exempt as an asset. A real asset copied through a directory link stays exempt.
+  - `rsync -t` (preserve times) is no longer read as `-t DIR`.
+  - The screen also runs on write actions: an `Edit` or `Write` to a path outside every scope that is a symlink into one is denied, with a pointer to the file's own path. Other write actions pass to the content rules as before.
+- **Still open:** a write to an existing hard link, made outside the session at a path that isn't covered, whose other name is a covered file. A hard link has no target to follow.
+- **Migration:** none. `shellWriteScreen: false` turns the link checks off with the rest of the screen.
+
 ## 0.4.73
 
 **A directory named like a binary file no longer passes the shell-write screen** ([#223](https://github.com/JJChill/agent-skills/issues/223), a regression in 0.4.72 found by consuming-project's security review). 0.4.72 exempted any write target whose name ended in a binary extension, so `cp -R evil.png src/test/kotlin/`, `mkdir -p d.png && cp Foo.kt d.png`, or a `mv`/`rsync` of a directory named `*.png` put source files into content-ruled paths unjudged.
