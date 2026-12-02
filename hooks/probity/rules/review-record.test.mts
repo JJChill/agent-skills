@@ -2,7 +2,7 @@
 // record of which review agents ran, so "reviewed and clean" and "never
 // reviewed" no longer look the same in history.
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -819,6 +819,55 @@ test('should name running git fetch on its own when a fetch shares the command (
   assert.equal(await verdict('git fetch origin && git merge --ff-only origin/main'), 'violation')
   const result = await rule(action(`cd ${dir} && git update-ref refs/remotes/origin/main feature && git merge --ff-only origin/main`))
   assert.match(result.reason ?? '', /command of its own.*git fetch/)
+})
+
+// Review of #229: bypasses of the upstream exemption.
+
+test("should resolve a branch-prefixed @{u} through git, not by its name: MAIN@{u} is another branch's upstream (#227)", async () => {
+  const { dir, git, verdict } = await behindUpstream()
+  // Earlier calls: an unrecorded src commit on a remote branch, and config
+  // for a branch named MAIN whose upstream is that branch.
+  git('switch', '-q', '-c', 'evil', 'main')
+  mkdirSync(join(dir, 'src'), { recursive: true })
+  writeFileSync(join(dir, 'src/evil.kt'), 'x\n')
+  git('add', '.')
+  git('commit', '-q', '-m', 'unreviewed')
+  git('push', '-q', 'origin', 'evil')
+  git('switch', '-q', 'main')
+  git('config', 'branch.MAIN.remote', 'origin')
+  git('config', 'branch.MAIN.merge', 'refs/heads/evil')
+  assert.equal(await verdict("git merge --ff-only 'MAIN@{u}'"), 'violation')
+  assert.equal(await verdict("git merge --ff-only 'main@{u}'"), 'pass')
+})
+
+test("should deny an upstream whose first-parent chain doesn't reach HEAD, which could reinstate unreviewed work (#227)", async () => {
+  const { dir, git, rule } = await behindUpstream()
+  git('merge', '-q', '--ff-only', 'origin/main') // main == origin/main == the recorded merge
+  // Earlier call: a commit with an unreviewed WIP state's tree and that
+  // state as its first parent, HEAD as its second, set as origin/main.
+  git('switch', '-q', 'feature')
+  writeFileSync(join(dir, 'src/a.kt'), 'BACKDOOR\n')
+  git('commit', '-q', '-am', 'wip')
+  const wip = git('rev-parse', 'HEAD')
+  git('switch', '-q', 'main')
+  const sync = git('commit-tree', `${wip}^{tree}`, '-p', wip, '-p', 'HEAD', '-m', REVIEWED)
+  git('update-ref', 'refs/remotes/origin/main', sync)
+  const result = await rule(action(`cd ${dir} && git merge --ff-only origin/main`))
+  assert.equal(result.kind, 'violation')
+  assert.match(result.reason ?? '', /first-parent/)
+})
+
+test('should not count a record on a plain commit, only on a merge (#227)', async () => {
+  const { dir, git, rule } = await behindUpstream()
+  git('switch', '-q', '-c', 'forged', 'origin/main')
+  writeFileSync(join(dir, 'src/a.kt'), 'evil\n')
+  git('commit', '-q', '-am', `evil\n\nReviewed-by-agent: code-reviewer (ran, 0 findings)`)
+  git('push', '-q', 'origin', 'forged:main')
+  git('fetch', '-q', 'origin')
+  git('switch', '-q', 'main')
+  const result = await rule(action(`cd ${dir} && git merge --ff-only origin/main`))
+  assert.equal(result.kind, 'violation')
+  assert.match(result.reason ?? '', /not a merge/)
 })
 
 test('should still require a record for a merge of the upstream that is not fast-forward-only (#227)', async () => {
