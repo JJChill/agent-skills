@@ -200,11 +200,13 @@ test("validate-versions skips the upstream lookup when no version changed", (t) 
   assert.equal(result.status, 0, result.stderr);
   assert.doesNotMatch(result.stdout + result.stderr, /could not list/);
 });
+
 test("the CLI accepts matching plugin and marketplace versions", (t) => {
   const result = run(makeSandbox(t));
   assert.equal(result.status, 0, result.stdout + result.stderr);
   // The fork's validator follows this line with its release-pairing result.
   assert.equal(result.stdout.split("\n")[0], `All plugin manifests use version ${VERSION}.`);
+  assert.match(result.stdout.split("\n")[1], /^Release pairing: skipped /);
   assert.equal(result.stderr, "");
 });
 
