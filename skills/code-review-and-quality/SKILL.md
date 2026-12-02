@@ -1,6 +1,6 @@
 ---
 name: code-review-and-quality
-description: Conducts multi-axis code review. Use before merging any change. Use when reviewing code written by yourself, another agent, or a human. Use when you need to assess code quality across multiple dimensions before it enters the main branch. Use when asked to review a diff, a branch, or a pull request, even when the diff is pasted inline or you could read the changes with git yourself.
+description: Conducts multi-axis code review. Use before merging any change. Use when reviewing code written by yourself, another agent, or a human. Use when you need to assess code quality across multiple dimensions before it enters the main branch. Use when asked to review a diff, a branch, or a pull request, even when the diff is pasted inline and the review looks quick to do from reading it, or you could read the changes with git yourself.
 ---
 
 # Code Review and Quality
@@ -215,6 +215,8 @@ Check the author's verification story:
 - Is there a before/after comparison?
 ```
 
+Before you run tests or probes yourself, confirm the checkout is clean and on the reviewed ref (`git status --short` is empty and `git rev-parse HEAD` matches the PR head), and name that ref in the review. A working copy can hold uncommitted edits from another session, so evidence from it may describe code that is not in the change.
+
 ### Step 6: Write the Review Record
 
 A merge with no review fixes looks the same whether the code was reviewed and found clean or never reviewed. Close every review with a record: git trailers in the **last paragraph** of the merge commit message, one line per reviewer you considered.
@@ -386,8 +388,8 @@ For triaging `npm audit` findings and supply-chain risk (typosquatting, compromi
 ```
 ## See Also
 
-- For detailed security review guidance, see `../../references/security-checklist.md`
-- For performance review checks, see `../../references/performance-checklist.md`
+- For detailed security review guidance, see `references/shared/security-checklist.md`
+- For performance review checks, see `references/shared/performance-checklist.md`
 - For the dependency-boundary rules enforced in the Architecture axis, see `ports-and-adapters`
 - For what makes an acceptance test reviewable as a specification, see `acceptance-testing`
 
