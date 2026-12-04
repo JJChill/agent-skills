@@ -19,7 +19,11 @@
  *  - nothing in it can reach a write some other way: no other imports,
  *    aliases, attribute values, `getattr`/`exec`-style access, dunder
  *    names, f-strings, semicolons, decorators or line continuations
- *    (`BANNED_WORDS` and the checks in {@link pythonWriteTargets}).
+ *    (`BANNED_WORDS` and the checks in {@link pythonWriteTargets});
+ *  - python reads the same text the screen does: no non-ASCII code (python
+ *    normalises full-width identifiers to ASCII), no BOM or encoding
+ *    declaration, and (checked by the caller) no shell expansion of a
+ *    heredoc, here-string or `-c` argument (#148 review 2).
  *
  * Anything else returns `null`, and the screen counts every path the
  * script names, as before #148. Node and ruby scripts are never
@@ -195,14 +199,29 @@ function calleeBefore(code: string, open: number): Callee | 'result' | null {
 }
 
 /**
+ * Whether python reads this script in an encoding of its own: a BOM, or
+ * a PEP 263 declaration on one of the first two lines (`# coding: utf-7`,
+ * `# vim: set fileencoding=…`). The text the screen reads is then not the
+ * code python runs: a utf-7 comment can decode to a newline and a call
+ * (#148 review 2).
+ */
+export function declaresEncoding(script: string): boolean {
+  if (script.startsWith('\ufeff')) return true
+  return script.split('\n', 2).some((line) => /^[ \t\f]*#.*coding[:=]/.test(line))
+}
+
+/**
  * The paths an inline python script writes, or null when the screen
  * can't be sure of them; see the file comment.
  */
 export function pythonWriteTargets(script: string): string[] | null {
-  if (/\\\r?\n/.test(script)) return null
+  if (/\\\r?\n/.test(script) || declaresEncoding(script)) return null
   const lexed = lex(script)
   if (!lexed) return null
   const { code, literals } = lexed
+  // Python normalises identifiers (NFKC): a full-width `ｏｐｅｎ` is `open`,
+  // which the ASCII checks below would not see (#148 review 2).
+  if (/[^\x00-\x7f]/.test(code)) return null
   if (/[;@]|__/.test(code) || BANNED_WORDS.test(code)) return null
 
   const lines = code.split('\n')
