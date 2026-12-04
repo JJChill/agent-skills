@@ -562,6 +562,27 @@ function mentionedPaths(history: readonly SessionEvent[]): string[] {
 const identifiers = (text: string): Set<string> =>
   new Set(text.match(/[A-Za-z_][A-Za-z0-9_]{3,}/g) ?? [])
 
+const DECLARED_TYPE = /\b(?:class|interface|object)\s+([A-Za-z_][A-Za-z0-9_]*)/g
+
+/** Whether `content` declares a type (outside comments) that a command
+ *  after `lastGreen` reported unresolved. */
+function declaresUnresolvedName(
+  content: string,
+  history: readonly SessionEvent[],
+  lastGreen: SessionEvent,
+  unresolvedReferences: (command: string, output: string) => string[],
+): boolean {
+  const unresolved = new Set<string>()
+  for (const event of history.slice(history.lastIndexOf(lastGreen) + 1)) {
+    if (event.kind !== 'command') continue
+    for (const name of unresolvedReferences(event.command, 'output' in event ? (event.output ?? '') : '')) {
+      unresolved.add(name)
+    }
+  }
+  if (unresolved.size === 0) return false
+  return [...withoutComments(content).matchAll(DECLARED_TYPE)].some((match) => unresolved.has(match[1]!))
+}
+
 /**
  * Lets a TDD rule's writes through when they move existing, tested code
  * into a NEW production file under green (issue #70): extract a
@@ -592,7 +613,14 @@ const identifiers = (text: string): Set<string> =>
  *   plus `productionPattern` and `testPattern` (which paths are
  *   production sources and which are tests) and `maxSourceChars`
  *   (total source text given to the judge, default 120,000; files
- *   sharing the most identifiers with the new file come first).
+ *   sharing the most identifiers with the new file come first), and
+ *   `unresolvedReferences` (the names a command's compiler output
+ *   reported unresolved). A new file that declares a type a command
+ *   after the last green run reported unresolved is scaffolding for that
+ *   compile red, not a move (issue #226): a compile-only task isn't a
+ *   matching run, so the older green would otherwise send it here, and
+ *   the extraction judge would call its `TODO()` body new behavior. It
+ *   goes to the wrapped rule, which judges placeholders after a red.
  */
 export function withExtractionUnderGreen(
   rule: Rule,
@@ -600,6 +628,7 @@ export function withExtractionUnderGreen(
     productionPattern: RegExp
     testPattern: RegExp
     maxSourceChars?: number
+    unresolvedReferences?: (command: string, output: string) => string[]
   },
 ): Rule {
   const isProduction = (path: string) =>
@@ -623,6 +652,9 @@ export function withExtractionUnderGreen(
     const runs = history.filter((event) => isMatchingRun(event, options))
     const lastRun = runs[runs.length - 1]
     if (!lastRun || !isGreenRun(lastRun, options)) return rule(action, ctx)
+    if (options.unresolvedReferences && declaresUnresolvedName(action.content, history, lastRun, options.unresolvedReferences)) {
+      return rule(action, ctx)
+    }
 
     const wanted = identifiers(action.content)
     const sources: { path: string; content: string; overlap: number }[] = []

@@ -10,6 +10,13 @@
 - **The shim log** directory (`<tmpdir>/probity-kiro-judge`) is created with mode 0700 and used only when it is a real directory you own; the log file is never opened through a symlink. Another local user could otherwise create the directory first, or plant a symlink there, and have the shim append to a file of their choosing. A `PROBITY_KIRO_LOG` path must sit in a directory you own.
 - **Migration:** `/probity-update` refreshes the vendored shim. No config change.
 
+**A new Kotlin file named by the last compile red goes to the TDD judge, not the extraction judge** ([#226](https://github.com/JJChill/agent-skills/issues/226), seen in mysudo-core-sdk #755). A failing use-case test referenced a new fixture, `FakeSpeechModelGateway`, and the compile failed. Writing that class in `testfixtures/src/commonMain` was refused three times with "This new file moves existing code under green, but also adds behavior…": as a configurable fake, as a `TODO()` stub, and with a KDoc saying it was new. A compile-only task such as `compileTestKotlinJvm` isn't a test run the green gate counts, so `withExtractionUnderGreen` still saw the older green, asked whether the new file was a move, and blocked the `TODO()` body as new behavior.
+
+- **Now:** when a Gradle run after the last green reported a name unresolved (K2 `Unresolved reference 'Name'`, K1 `Unresolved reference: Name`), a new file declaring a class, interface or object of that name skips the extraction check and goes to the TDD judge, which allows a `TODO()` placeholder after a compile red. A name only mentioned in a comment, or in output from a command that isn't Gradle, doesn't count.
+- **Unchanged:** a new file under green that no compile red named is still checked as a move.
+- **For custom stacks:** `withExtractionUnderGreen` takes an optional `unresolvedReferences(command, output)`; the Kotlin and KMP presets pass the new `kotlinUnresolvedReferences`.
+- **Migration:** none.
+
 ## 0.4.73
 
 **A directory named like a binary file no longer passes the shell-write screen** ([#223](https://github.com/JJChill/agent-skills/issues/223), a regression in 0.4.72 found by mysudo-core's security review). 0.4.72 exempted any write target whose name ended in a binary extension, so `cp -R evil.png src/test/kotlin/`, `mkdir -p d.png && cp Foo.kt d.png`, or a `mv`/`rsync` of a directory named `*.png` put source files into content-ruled paths unjudged.

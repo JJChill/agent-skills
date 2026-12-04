@@ -40,6 +40,7 @@ import {
   KOTLIN_PRODUCTION_SOURCE_PATTERN,
   KOTLIN_TEST_SOURCE_PATTERN,
   kotlinGreenRunOptions,
+  kotlinUnresolvedReferences,
   requireGreenTestRun,
   withCharacterizationTest,
   withKotlinFastPath,
@@ -322,6 +323,7 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
               withKotlinFastPath(
                 withExtractionUnderGreen(enforceKotlinTdd(), {
                   ...kotlinGreenRunOptions(options.commitCommand ?? GRADLE_TEST_COMMAND),
+                  unresolvedReferences: kotlinUnresolvedReferences,
                   productionPattern: KOTLIN_PRODUCTION_SOURCE_PATTERN,
                   testPattern: KOTLIN_TEST_SOURCE_PATTERN,
                 }),
