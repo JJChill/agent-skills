@@ -57,6 +57,7 @@ The preset ships `withKotlinFastPath(enforceKotlinTdd())`, because Probity's bui
 - **Passes** if every behaviour in the write is already there: an extract-and-move refactor, including an interface plus its implementation, with the original still in place.
 - **Blocks by name** a move with new behaviour added, since under green no failing test justifies it.
 - **An unsure answer** falls through to the TDD judge.
+- **Skipped for scaffolding:** a new file that declares a class, interface or object which a Gradle run after that green reported unresolved (`Unresolved reference`, for example from `compileTestKotlinJvm`) goes straight to the TDD judge, which allows a `TODO()` placeholder after a compile red.
 
 **What counts as red.**
 
