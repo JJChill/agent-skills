@@ -10,7 +10,9 @@ piped payload on stdin, silently producing empty output = allow):
           equivalent claude-code payload JSON on stdout. Emits NOTHING
           (and exits 0) for non-mutating tools, so the shim can fast-allow.
           Exits 2 with a reason on stdout for a write or shell tool it
-          can't translate, which the shim blocks.
+          can't translate, which the shim blocks. An edit (str_replace)
+          whose file isn't on disk waits up to $PROBITY_KIRO_EDIT_WAIT_S
+          (default 2, at most 5) for it, then exits 2 the same way (#230).
           A transcript path, if provided via $TRANSCRIPT_TMP, is attached
           so Probity's history-based rules work under Kiro.
 
@@ -148,6 +150,46 @@ def _edit(path, cwd, ti):
     }
 
 
+DEFAULT_EDIT_WAIT_S = 2.0
+MAX_EDIT_WAIT_S = 5.0
+
+
+def edit_wait_seconds():
+    """How long an edit waits for its file: $PROBITY_KIRO_EDIT_WAIT_S,
+    default 2, at most 5 (it counts against the hook's 60 s)."""
+    try:
+        seconds = float(os.environ.get("PROBITY_KIRO_EDIT_WAIT_S") or DEFAULT_EDIT_WAIT_S)
+    except ValueError:
+        return DEFAULT_EDIT_WAIT_S
+    if not math.isfinite(seconds):
+        return DEFAULT_EDIT_WAIT_S
+    return min(max(seconds, 0.0), MAX_EDIT_WAIT_S)
+
+
+def _edit_target_missing(path, cwd):
+    """The reason to block an edit whose file isn't on disk, or None (#230).
+
+    Probity judges an Edit by reading the file and applying the
+    replacement, and refuses one it can't read ("invalid hook payload:
+    could not read …: ENOENT"), before any rule or scope applies. Under
+    Kiro the file can be on its way: Kiro's write tool returns before its
+    write reaches disk (#780), and the hooks of calls made in one turn can
+    run before any of them does. So the shim waits briefly for the file.
+    If it still isn't there, the edit stays blocked, since the content it
+    changes can't be judged, with a reason that says why."""
+    full = path if os.path.isabs(path) else os.path.join(cwd, path)
+    deadline = time.monotonic() + edit_wait_seconds()
+    while not os.path.exists(full):
+        if time.monotonic() >= deadline:
+            return (
+                f"Probity: {path} isn't on disk yet, so the shim can't read the text this edit changes "
+                "and blocks it. A write to it may still be landing, or a command in the same turn may be "
+                "creating it. Retry the edit once the file exists, or write the whole file with fs_write."
+            )
+        time.sleep(0.05)
+    return None
+
+
 def cmd_event():
     try:
         event = json.load(sys.stdin)
@@ -181,6 +223,10 @@ def cmd_event():
         target = ti.get("targetFile") or ti.get("path") or ""
         payload = {"tool_name": "Bash", "tool_input": {"command": f"rm -- {_quote(target)}"}, "cwd": cwd}
     elif tool in REPLACE_TOOLS:
+        missing = _edit_target_missing(ti.get("path", ""), cwd)
+        if missing:
+            sys.stdout.write(missing)
+            return 2
         payload = _edit(ti.get("path", ""), cwd, ti)
     elif tool in APPEND_TOOLS:
         path = ti.get("path", "")
@@ -192,6 +238,10 @@ def cmd_event():
     elif tool in WRITE_TOOLS:
         path = ti.get("path", "")
         if ti.get("command") == "strReplace":
+            missing = _edit_target_missing(path, cwd)
+            if missing:
+                sys.stdout.write(missing)
+                return 2
             payload = _edit(path, cwd, ti)
         elif ti.get("command") == "insert":
             # insert ADDS to an existing file; a Write of only the introduced
