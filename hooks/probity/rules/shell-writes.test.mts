@@ -383,3 +383,114 @@ test('a link that lands outside the project keeps today\'s judgement (#221)', as
   assert.equal((await judge('echo x > src/build/out.txt')).kind, 'pass', 'excluded link to an outside file')
   await blockedAs(judge, 'echo x > src/core/Link.kt', 'src/core/Link.kt')
 })
+
+// Issue #148: an inline script that read a covered file and wrote somewhere
+// else was refused as a write to the covered file, because every path a
+// script with any write call named counted as written. Now the write calls'
+// own targets count, when the script text shows them.
+const FEATURE = 'src/features/login.feature'
+const heredoc = (...lines: string[]) => ["python3 -I - <<'EOF'", ...lines, 'EOF'].join('\n')
+
+test('an inline script that only reads a covered file and writes elsewhere is allowed (#148)', async () => {
+  for (const read of [
+    `text = open('${FEATURE}').read()`,
+    `text = open('${FEATURE}', 'r').read()`,
+    `text = open('${FEATURE}', 'rb').read().decode()`,
+    `text = open('${FEATURE}', mode='r', encoding='utf-8').read()`,
+    `text = open('${FEATURE}', encoding='utf-8', errors='replace').read()`,
+    `from pathlib import Path\ntext = Path('${FEATURE}').read_text()`,
+    `from pathlib import Path\nsrc = Path('${FEATURE}')\nwith src.open() as f:\n    text = f.read()`,
+  ]) {
+    await assertAllowed(heredoc('import json', read, "with open('/tmp/scenarios.json', 'w') as out:", '    json.dump(text.splitlines(), out)'))
+  }
+  await assertAllowed(heredoc(`text = open('${FEATURE}').read()`, "out = '/tmp/copy.feature'", "open(out, 'w').write(text)"))
+  await assertAllowed(`node -e "const fs = require('fs'); fs.writeFileSync('/tmp/a.txt', fs.readFileSync('src/a.ts', 'utf8'))"`)
+  await assertAllowed(`ruby -e "File.write('/tmp/a.txt', File.read('src/a.rb'))"`)
+})
+
+test('each script write call to a covered file is still refused (#148)', async () => {
+  const python: string[] = [
+    `open('${FEATURE}', 'w').write(text)`,
+    `open('${FEATURE}', 'a').write(text)`,
+    `open('${FEATURE}', 'x').write(text)`,
+    `open('${FEATURE}', 'r+').write(text)`,
+    `open('${FEATURE}', mode='wb').write(text.encode())`,
+    `import io\nio.open('${FEATURE}', 'w').write(text)`,
+    `from pathlib import Path\nPath('${FEATURE}').write_text(text)`,
+    `from pathlib import Path\nPath('${FEATURE}').write_bytes(text.encode())`,
+    `from pathlib import Path\nwith Path('${FEATURE}').open('w') as f:\n    f.write(text)`,
+    `import shutil\nshutil.copy('/tmp/new.feature', '${FEATURE}')`,
+    `import shutil\nshutil.copyfile('/tmp/new.feature', '${FEATURE}')`,
+    `import shutil\nshutil.move('${FEATURE}', '/tmp/old.feature')`,
+    `import os\nos.replace('/tmp/new.feature', '${FEATURE}')`,
+    `import os\nos.rename('${FEATURE}', '/tmp/old.feature')`,
+    `import os\nos.remove('${FEATURE}')`,
+    `import os\nos.unlink('${FEATURE}')`,
+    `from pathlib import Path\nPath('${FEATURE}').unlink()`,
+  ]
+  for (const write of python) {
+    await assertBlocked(heredoc("text = open('/tmp/notes.txt').read()", write), FEATURE)
+  }
+  for (const command of [
+    `node -e "const fs = require('fs'); fs.writeFileSync('src/a.ts', fs.readFileSync('/tmp/a', 'utf8'))"`,
+    `node -e "require('fs').appendFileSync('src/a.ts', 'x')"`,
+    `node -e "require('fs').renameSync('src/a.ts', '/tmp/a.ts')"`,
+    `node -e "require('fs').promises.writeFile('src/a.ts', 'x')"`,
+    `ruby -e "File.write('src/a.ts', File.read('/tmp/a'))"`,
+  ]) {
+    await assertBlocked(command, 'src/a.ts')
+  }
+  // The command's own redirect still counts.
+  await assertBlocked(heredoc(`print(open('${FEATURE}').read().upper())`).replace("- <<'EOF'", `- > ${FEATURE} <<'EOF'`), FEATURE)
+  await assertBlocked(`python3 -c "print(open('/tmp/x').read())" >> src/a.ts`, 'src/a.ts')
+})
+
+test('a script that reads one covered file and writes another names only the written one (#148)', async () => {
+  const result = await verdict(heredoc(`text = open('${FEATURE}').read()`, "open('src/features/copy.feature', 'w').write(text)"))
+  assert.equal(result.kind, 'violation')
+  const reason = (result as { reason: string }).reason
+  assert.match(reason, /src\/features\/copy\.feature/)
+  assert.doesNotMatch(reason, /login\.feature/)
+})
+
+test('a .feature file edited by a python heredoc is still refused (#148)', async () => {
+  await assertBlocked(heredoc(
+    'from pathlib import Path',
+    `p = Path('${FEATURE}')`,
+    "p.write_text(p.read_text().replace('Given a user', 'Given a signed-in user'))",
+  ), FEATURE)
+  await assertBlocked(heredoc(
+    `path = '${FEATURE}'`,
+    'with open(path) as f:',
+    '    text = f.read()',
+    "with open(path, 'w') as f:",
+    "    f.write(text.replace('Scenario:', 'Scenario Outline:'))",
+  ), FEATURE)
+})
+
+test('a script whose write target or mode the text does not show is still refused, naming the read route (#148)', async () => {
+  for (const command of [
+    heredoc(`text = open('${FEATURE}').read()`, "mode = 'w' if text else 'r'", `open('${FEATURE}', mode).write(text)`),
+    heredoc('import sys', `text = open('${FEATURE}').read()`, "open(sys.argv[1], 'w').write(text)"),
+    heredoc('import os', `text = open('${FEATURE}').read()`, "open(os.path.join('/tmp', 'x'), 'w').write(text)"),
+    heredoc(`text = open('${FEATURE}').read()`, "out = '/tmp/a'", "out = '/tmp/b'", "open(out, 'w').write(text)"),
+    heredoc(`text = open('${FEATURE}').read()`, "for out in ['/tmp/a']:", "    open(out, 'w').write(text)"),
+    heredoc(`text = open('${FEATURE}').read()`, "open(f'/tmp/{text[:3]}', 'w').write(text)"),
+  ]) {
+    const result = await verdict(command)
+    assert.equal(result.kind, 'violation', command)
+    const reason = (result as { reason: string }).reason
+    assert.match(reason, /login\.feature/, command)
+    assert.match(reason, /Read tool/, command)
+    assert.match(reason, /copy/, command)
+  }
+  // The #79 case: the target comes from sys.argv, so it is still found.
+  assert.ok(shellWritePaths(`f=${FEATURE}\npython3 - "$f" <<'EOF'\nimport sys\np = sys.argv[1]\nopen(p, 'w').write('x')\nEOF`, ROOT)
+    .includes(`${ROOT}/${FEATURE}`))
+})
+
+test('a write the screen could read from the script does not carry the read-route hint (#148)', async () => {
+  const result = await verdict(heredoc(`open('${FEATURE}', 'w').write('x')`))
+  assert.equal(result.kind, 'violation')
+  assert.doesNotMatch((result as { reason: string }).reason, /Read tool/)
+})

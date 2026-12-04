@@ -216,7 +216,7 @@ Every preset puts `forbidShellWritesToScopedFiles` ([`rules/shell-writes.ts`](..
 - `sed -i` and `perl -i`.
 - `cp`/`mv`/`install`/`ln`/`rsync` destinations, `dd of=` and `truncate`.
 - Patches from `git apply` or `patch` (a heredoc or a patch file).
-- `python`/`node`/`ruby`/`perl`/`bun`/`deno`/`php` scripts given inline (`-c`, `-e`, a heredoc) that call a file-writing API. For such a script, any scoped path the command mentions counts, because the script can name its target through a variable or an argument. A script that reads a scoped file and writes a report elsewhere is therefore denied too; print the report to stdout instead.
+- `python`/`node`/`ruby`/`perl`/`bun`/`deno`/`php` scripts given inline (`-c`, `-e`, a heredoc) that call a file-writing API. For a python, node, bun, deno or ruby script, the paths its write calls target count: `open` with a mode containing `w`, `a`, `x` or `+`, `write_text`/`write_bytes`, `shutil` copies and moves, `os.replace`/`rename`/`remove`/`unlink`, `Path.unlink`, node's `writeFile`/`appendFile`/`rename`/`copyFile`, ruby's `File.write`. A script that reads a scoped file (`open(p)`, `'r'`, `'rb'`, `read_text()`) and writes elsewhere passes. When a write's target or mode is computed (a variable from `sys.argv`, `os.path.join`, an f-string, a mode in a variable), and for perl and php, any scoped path the command mentions counts, as the script can name its target through a variable or an argument; the denial then suggests reading the file with the Read tool, or reading a copy made outside the covered paths.
 
 It follows shell variables, `for` loop variables and `cd` within the command, and resolves relative paths from the session's cwd when the hook passes it (`probity-claude` and the Kiro shim do).
 
