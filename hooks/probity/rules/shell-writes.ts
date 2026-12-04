@@ -5,7 +5,7 @@ import type { Action, RuleEntry, RuleResult } from '@nizos/probity'
 import type { Rule } from '@nizos/probity'
 
 import { landedWithin } from './landing.js'
-import { pythonWriteTargets } from './inline-script.js'
+import { declaresEncoding, pythonWriteTargets } from './inline-script.js'
 import { buildMatcher, isRuleBlock } from './scoping.js'
 
 /**
@@ -73,6 +73,22 @@ const SCRIPT_WRITE_APIS = [
 ]
 
 type Heredoc = { body: string; expands: boolean }
+
+/** Every run of path characters holding a `/` or `.`, with each of its
+ *  tails that still does (`+ACI-src/a.kt` yields `src/a.kt`). Runs over
+ *  1,024 characters are cut there. */
+function pathTails(script: string): string[] {
+  const found: string[] = []
+  for (const match of script.matchAll(/[\w./~-]+/g)) {
+    const run = match[0].slice(0, 1024)
+    for (let at = 0; at < run.length; at++) {
+      const tail = run.slice(at)
+      if (!/[/.]/.test(tail)) break
+      found.push(tail)
+    }
+  }
+  return found
+}
 
 /** Every quoted string in a script, read quote by quote (so an empty
  *  `''` doesn't shift the pairing), escapes kept as written. */
@@ -622,9 +638,16 @@ function scanShellWrites(command: string, cwd: string): {
       const inline = args.flatMap((arg, at) => (/^-[a-zA-Z]*[ce]$/.test(arg) ? [args[at + 1] ?? ''] : []))
       const script = [...simple.stdin, ...inline].join('\n')
       if (!SCRIPT_WRITE_APIS.some((api) => api.test(script))) continue
+      // Text the shell expands (an unquoted heredoc, a here-string, a -c
+      // argument) can turn into code python runs and the screen never
+      // reads (#148 review 2).
+      const expanded =
+        simple.substitutions.length > 0 ||
+        simple.expandingStdin.some((text) => /[$`]/.test(text)) ||
+        inline.some((text) => /[$`]/.test(text))
       // Only a python script the screen fully reads is narrowed to its
       // write calls' targets (#148); see inline-script.ts.
-      const targets = /^python/.test(name) ? pythonWriteTargets(script) : null
+      const targets = /^python/.test(name) && !expanded ? pythonWriteTargets(script) : null
       if (targets) {
         targets.forEach(add)
         continue
@@ -634,6 +657,11 @@ function scanShellWrites(command: string, cwd: string): {
       const before = found.length
       for (const literal of script.matchAll(/(['"])([^'"\n]+)\1/g)) add(literal[2]!)
       quotedStrings(script).forEach(add)
+      // When python or the shell may not run the text as written (a
+      // utf-7 comment, a `$(…)` that prints code), a path can appear
+      // unquoted or with a prefix: count every path-like run, and each
+      // of its tails.
+      if (expanded || declaresEncoding(script)) pathTails(script).forEach(add)
       args.filter((arg) => !arg.startsWith('-') && !inline.includes(arg)).forEach(add)
       for (const values of vars.values()) values.forEach(add)
       for (const path of found.slice(before)) guessed.add(path)
