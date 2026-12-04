@@ -5,6 +5,7 @@ import type { Action, RuleEntry, RuleResult } from '@nizos/probity'
 import type { Rule } from '@nizos/probity'
 
 import { landedWithin } from './landing.js'
+import { pythonWriteTargets } from './inline-script.js'
 import { buildMatcher, isRuleBlock } from './scoping.js'
 
 /**
@@ -26,11 +27,11 @@ import { buildMatcher, isRuleBlock } from './scoping.js'
  * `find -exec`/`xargs`, or to a path computed at run time. Those still
  * pass; see hooks/PROBITY.md.
  *
- * An inline script (`python3 - <<'EOF'`, `node -e`, `ruby -e`) counts
- * as writing the paths its write calls target: a read of a covered file
- * is not a write (#148). When a target or mode is computed, every path
- * the script names counts, as before, and the denial says how to read
- * the file instead.
+ * An inline python script (`python3 - <<'EOF'`, `python3 -c`) the
+ * screen fully reads counts as writing only the paths its write calls
+ * target: a read of a covered file is not a write (#148). Any other
+ * script that calls a file-writing API counts every path it names, and
+ * the denial says how to read the file instead; see inline-script.ts.
  */
 
 const SEPARATORS = new Set([';', '&&', '||', '|', '|&', '&', '(', ')', '\n', ';;'])
@@ -71,211 +72,24 @@ const SCRIPT_WRITE_APIS = [
   /\bopen\s*\([^,)]+,\s*(?:mode\s*=\s*)?[A-Za-z_]\w*\s*[,)]/,
 ]
 
-/**
- * The paths an inline script's write calls target (issue #148), or
- * `null` when the text doesn't show them: a target or mode computed at
- * run time, a call it can't read, or a write API the interpreter's table
- * doesn't cover. `null` keeps the old reading, where every path the
- * script names counts as written.
- */
-type Call = { receiver?: string; args: string[] }
-type Site = { pattern: RegExp; targets: (call: Call, script: string) => (string | null)[] }
-
-/** The top-level, comma-separated arguments of the call whose `(` is at `open`. */
-function callArgs(script: string, open: number): string[] | null {
-  const args: string[] = []
-  let depth = 0
-  let quote = ''
-  let start = open + 1
-  for (let i = open; i < script.length; i++) {
-    const c = script[i]!
-    if (quote) {
-      if (c === '\\') i++
-      else if (c === quote) quote = ''
-      continue
-    }
-    if (c === "'" || c === '"' || c === '`') quote = c
-    else if (c === '(' || c === '[' || c === '{') depth++
-    else if (c === ')' || c === ']' || c === '}') {
-      if (--depth === 0) {
-        const last = script.slice(start, i).trim()
-        if (last || args.length) args.push(last)
-        return args
-      }
-    } else if (c === ',' && depth === 1) {
-      args.push(script.slice(start, i).trim())
-      start = i + 1
-    }
-  }
-  return null
-}
-
-const positional = (call: Call, at: number) => call.args.filter((arg) => !/^\w+\s*=[^=]/.test(arg))[at]
-const keyword = (call: Call, name: string) =>
-  call.args.map((arg) => new RegExp(`^${name}\\s*=\\s*([\\s\\S]+)$`).exec(arg)?.[1]).find(Boolean)
-
-const STRING_LITERAL = /^[rRbBuU]{0,2}(['"`])([^'"`\\$]*)\1$/
-const PATH_CALL = /^(?:pathlib\.)?(?:Pure|Posix|Windows)?Path\s*\(([\s\S]*)\)$/
-
-/** A path expression's literal value, through `Path(…)` and one plain
- *  assignment of a name; `null` for anything computed. */
-function literalPath(expression: string | undefined, script: string, depth = 0): string | null {
-  if (expression === undefined || depth > 4) return null
-  const text = expression.trim()
-  const literal = STRING_LITERAL.exec(text)
-  if (literal) return literal[2]!
-  const path = PATH_CALL.exec(text)
-  if (path) return literalPath(path[1], script, depth + 1)
-  if (!/^[A-Za-z_]\w*$/.test(text)) return null
-  if (boundOtherwise(text, script)) return null
-  const assignments = [...script.matchAll(new RegExp(`^[ \\t]*(?:(?:const|let|var)\\s+)?${text}\\s*=(?!=)\\s*(.+?);?[ \\t]*$`, 'gm'))]
-  if (assignments.length !== 1) return null
-  return literalPath(assignments[0]![1], script, depth + 1)
-}
-
-/** Whether `name` is bound other than by one plain assignment: a loop,
- *  `with … as`, an import, a parameter, tuple unpacking, or an augmented
- *  or walrus assignment. Its value is then unknown. */
-function boundOtherwise(name: string, script: string): boolean {
-  const word = `\\b${name}\\b`
-  const patterns = [
-    `\\bfor\\b[\\w\\s,()]*${word}[\\w\\s,()]*\\b(?:in|of)\\b`,
-    `\\bas\\s+${name}\\b`,
-    `\\bimport\\b[^\\n]*${word}`,
-    `${word}\\s*(?:[-+*/%|&^@]|//|\\*\\*|<<|>>|:)=`,
-    `\\b(?:def|function)\\b[^(\\n]*\\([^)]*${word}`,
-    `\\blambda\\b[^:\\n]*${word}`,
-    `\\([^()\\n]*${word}[^()\\n]*\\)\\s*=>`,
-    `${word}\\s*=>`,
-  ]
-  if (patterns.some((pattern) => new RegExp(pattern).test(script))) return true
-  // Tuple unpacking: `a, name = …` or `(name, b) = …` at a statement's start.
-  for (const match of script.matchAll(/^[ \t]*(?:(?:const|let|var)\s+)?([\w\s,()[\]{}]*,[\w\s,()[\]{}]*?)\s*=(?!=)/gm)) {
-    if (new RegExp(word).test(match[1]!)) return true
-  }
-  return false
-}
-
-/** A literal mode's verdict: true for a write mode, false for a read,
- *  null when the mode is computed. A missing mode is a read. */
-function writeMode(mode: string | undefined, script: string): boolean | null {
-  if (mode === undefined) return false
-  const literal = STRING_LITERAL.exec(mode.trim())
-  if (!literal) {
-    const named = literalPath(mode, script)
-    return named === null ? null : /[wax+]/.test(named)
-  }
-  return /[wax+]/.test(literal[2]!)
-}
-
-const both = (call: Call, script: string) =>
-  [literalPath(positional(call, 0), script), literalPath(positional(call, 1), script)]
-const first = (call: Call, script: string) => [literalPath(positional(call, 0), script)]
-const second = (call: Call, script: string) => [literalPath(positional(call, 1), script)]
-
-/** An open call's targets: none for a read, the path for a write, `null` for a computed mode. */
-const opened = (path: string | undefined, mode: string | undefined, script: string) => {
-  const write = writeMode(mode, script)
-  if (write === null) return [null]
-  return write ? [literalPath(path, script)] : []
-}
-
-// Table order matters: a call claimed by an earlier site is skipped by
-// later ones (`os.unlink` before the `.unlink` of a Path).
-const PYTHON_SITES: Site[] = [
-  {
-    // builtin open, io.open, codecs.open
-    pattern: /(?<![\w.])(?:(?:io|codecs|builtins)\.)?open\s*\(/g,
-    targets: (call, script) =>
-      opened(positional(call, 0) ?? keyword(call, 'file'), keyword(call, 'mode') ?? positional(call, 1), script),
-  },
-  {
-    // os.open(path, flags): a write when the flags can write.
-    pattern: /\bos\.open\s*\(/g,
-    targets: (call, script) => {
-      const flags = positional(call, 1) ?? keyword(call, 'flags') ?? ''
-      if (/O_(?:WRONLY|RDWR|CREAT|APPEND|TRUNC)\b/.test(flags)) return first(call, script)
-      return /^(?:os\.)?O_RDONLY$/.test(flags.trim()) ? [] : [null]
-    },
-  },
-  { pattern: /\bos\.(?:replace|rename)\s*\(/g, targets: both },
-  { pattern: /\bos\.(?:remove|unlink)\s*\(/g, targets: first },
-  { pattern: /\bshutil\.copy\w*\s*\(/g, targets: second },
-  { pattern: /\bshutil\.move\s*\(/g, targets: both },
-  {
-    // Path.open(mode)
-    pattern: /\.open\s*\(/g,
-    targets: (call, script) =>
-      call.receiver === undefined ? [null] : opened(call.receiver, keyword(call, 'mode') ?? positional(call, 0), script),
-  },
-  { pattern: /\.(?:write_text|write_bytes|unlink)\s*\(/g, targets: (call, script) => [literalPath(call.receiver, script)] },
-  { pattern: /\.rename\s*\(/g, targets: (call, script) => {
-    // Path.rename(target) takes one argument; other renames (a data
-    // frame's columns=…) are not file writes the text can place.
-    const args = call.args.filter((arg) => !/^\w+\s*=[^=]/.test(arg))
-    return args.length === 1 ? [literalPath(call.receiver, script), literalPath(args[0], script)] : [null]
-  } },
-  { pattern: /\bfileinput\.\w+\s*\(/g, targets: (call) => (call.args.some((arg) => /\binplace\b/.test(arg)) ? [null] : []) },
-]
-
-const NODE_SITES: Site[] = [
-  { pattern: /\b(?:writeFile|appendFile|createWriteStream|writeTextFile|unlink|rm)(?:Sync)?\s*\(/g, targets: first },
-  { pattern: /\bcopyFile(?:Sync)?\s*\(/g, targets: second },
-  { pattern: /\brename(?:Sync)?\s*\(/g, targets: both },
-  { pattern: /\bopen(?:Sync)?\s*\(/g, targets: (call, script) => opened(positional(call, 0), positional(call, 1), script) },
-  { pattern: /\bBun\.write\s*\(/g, targets: first },
-]
-
-const RUBY_SITES: Site[] = [
-  { pattern: /\b(?:File|IO)\.write\s*\(/g, targets: first },
-  { pattern: /\bFile\.open\s*\(/g, targets: (call, script) => opened(positional(call, 0), positional(call, 1), script) },
-  { pattern: /\bFileUtils\.(?:cp|copy)\s*\(/g, targets: second },
-  { pattern: /\bFileUtils\.(?:mv|move)\s*\(/g, targets: both },
-]
-
-function scriptSites(interpreter: string): Site[] | undefined {
-  if (/^python/.test(interpreter)) return PYTHON_SITES
-  if (/^(?:node|nodejs|bun|deno)$/.test(interpreter)) return NODE_SITES
-  if (interpreter === 'ruby') return RUBY_SITES
-  return undefined
-}
-
-/** The receiver expression before the `.` at `dot`: a name or a literal
- *  `Path('…')` call, not an attribute (`self.path`). */
-function receiverBefore(script: string, dot: number): string | undefined {
-  const before = script.slice(0, dot)
-  const match = /(?<![\w.])((?:pathlib\.)?(?:Pure|Posix|Windows)?Path\s*\(\s*[rRbBuU]{0,2}(['"])[^'"\n]*\2\s*\)|[A-Za-z_]\w*)\s*$/.exec(before)
-  return match?.[1]
-}
-
-function scriptWriteTargets(interpreter: string, script: string): string[] | null {
-  const sites = scriptSites(interpreter)
-  if (!sites) return null
-  const targets: string[] = []
-  let rest = script
-  const claimed: [number, number][] = []
-  for (const site of sites) {
-    for (const match of script.matchAll(site.pattern)) {
-      const start = match.index!
-      if (claimed.some(([from, to]) => start >= from && start < to)) continue
-      const open = start + match[0].length - 1
-      const args = callArgs(script, open)
-      if (!args) return null
-      const receiver = match[0].startsWith('.') ? receiverBefore(script, start) : undefined
-      for (const target of site.targets({ receiver, args }, script)) {
-        if (target === null) return null
-        targets.push(target)
-      }
-      claimed.push([start, open])
-      rest = rest.slice(0, start) + ' '.repeat(open - start) + rest.slice(open)
-    }
-  }
-  // A write API the table didn't read: fall back.
-  if (SCRIPT_WRITE_APIS.some((api) => api.test(rest))) return null
-  return targets
-}
-
 type Heredoc = { body: string; expands: boolean }
+
+/** Every quoted string in a script, read quote by quote (so an empty
+ *  `''` doesn't shift the pairing), escapes kept as written. */
+function quotedStrings(script: string): string[] {
+  const found: string[] = []
+  for (let i = 0; i < script.length; i++) {
+    const quote = script[i]!
+    if (quote !== "'" && quote !== '"' && quote !== '`') continue
+    let j = i + 1
+    for (; j < script.length && script[j] !== quote && script[j] !== '\n'; j++) {
+      if (script[j] === '\\') j++
+    }
+    if (j > i + 1) found.push(script.slice(i + 1, j))
+    i = j
+  }
+  return found
+}
 type Token = { kind: 'word'; text: string; heredoc?: Heredoc; substitutions: string[] } | { kind: 'op'; text: string }
 
 export type SimpleCommand = {
@@ -808,7 +622,9 @@ function scanShellWrites(command: string, cwd: string): {
       const inline = args.flatMap((arg, at) => (/^-[a-zA-Z]*[ce]$/.test(arg) ? [args[at + 1] ?? ''] : []))
       const script = [...simple.stdin, ...inline].join('\n')
       if (!SCRIPT_WRITE_APIS.some((api) => api.test(script))) continue
-      const targets = scriptWriteTargets(name, script)
+      // Only a python script the screen fully reads is narrowed to its
+      // write calls' targets (#148); see inline-script.ts.
+      const targets = /^python/.test(name) ? pythonWriteTargets(script) : null
       if (targets) {
         targets.forEach(add)
         continue
@@ -817,6 +633,7 @@ function scanShellWrites(command: string, cwd: string): {
       // counts, and the denial says how to read a covered file instead.
       const before = found.length
       for (const literal of script.matchAll(/(['"])([^'"\n]+)\1/g)) add(literal[2]!)
+      quotedStrings(script).forEach(add)
       args.filter((arg) => !arg.startsWith('-') && !inline.includes(arg)).forEach(add)
       for (const values of vars.values()) values.forEach(add)
       for (const path of found.slice(before)) guessed.add(path)
@@ -913,7 +730,7 @@ export function forbidShellWritesToScopedFiles(options: {
         'script) skips those rules. Make the change with the Edit or ' +
         'Write tool (in Kiro, the write tool) so the rules can judge it.' +
         (named.length
-          ? ` The script's write target or mode is computed, so every path it names counts as written. ` +
+          ? ` Probity can't tell from the script which files it writes, so every path it names counts as written. ` +
             `If it only reads ${named.join(', ')}, read that with the Read tool, or copy it outside ` +
             'the covered paths first (cp to /tmp) and have the script read the copy.'
           : ''),

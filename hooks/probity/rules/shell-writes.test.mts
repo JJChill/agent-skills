@@ -404,8 +404,23 @@ test('an inline script that only reads a covered file and writes elsewhere is al
     await assertAllowed(heredoc('import json', read, "with open('/tmp/scenarios.json', 'w') as out:", '    json.dump(text.splitlines(), out)'))
   }
   await assertAllowed(heredoc(`text = open('${FEATURE}').read()`, "out = '/tmp/copy.feature'", "open(out, 'w').write(text)"))
-  await assertAllowed(`node -e "const fs = require('fs'); fs.writeFileSync('/tmp/a.txt', fs.readFileSync('src/a.ts', 'utf8'))"`)
-  await assertAllowed(`ruby -e "File.write('/tmp/a.txt', File.read('src/a.rb'))"`)
+  await assertAllowed(heredoc(`text = open('${FEATURE}').read()`, "print(text.upper(), file=open('/tmp/a.txt', 'a'))"))
+  await assertAllowed(heredoc('import json, re', `text = open('${FEATURE}').read()`,
+    "names = re.findall(r'Scenario: (.*)', text)", "json.dump(sorted(names), open('/tmp/names.json', 'w'), indent=2)"))
+  await assertAllowed(`python3 -c "print(1)\nopen('/tmp/a', 'w').write(open('${FEATURE}').read())"`)
+})
+
+// #148 review: node and ruby scripts are never narrowed, so a script that
+// reads a covered file and writes elsewhere is still refused, with the hint.
+test('a node or ruby script that writes anything still counts every path it names (#148 review)', async () => {
+  for (const command of [
+    `node -e "const fs = require('fs'); fs.writeFileSync('/tmp/a.txt', fs.readFileSync('src/a.ts', 'utf8'))"`,
+    `ruby -e "File.write('/tmp/a.txt', File.read('src/a.rb'))"`,
+  ]) {
+    const result = await verdict(command)
+    assert.equal(result.kind, 'violation', command)
+    assert.match((result as { reason: string }).reason, /Read tool/, command)
+  }
 })
 
 test('each script write call to a covered file is still refused (#148)', async () => {
@@ -493,4 +508,69 @@ test('a write the screen could read from the script does not carry the read-rout
   const result = await verdict(heredoc(`open('${FEATURE}', 'w').write('x')`))
   assert.equal(result.kind, 'violation')
   assert.doesNotMatch((result as { reason: string }).reason, /Read tool/)
+})
+
+// The #148 review's confirmed bypasses of 5b6ec74: each script holds one
+// write the old table recognised (W), which made the table trust the rest.
+// Each must be refused. F is the covered file.
+const F = FEATURE
+const W = "open('/tmp/o', 'w').write('')"
+const py = (...lines: string[]) => heredoc(W, ...lines)
+
+test('#148 review: a write through a link the script makes is refused', async () => {
+  await assertBlocked(py('import os', `os.symlink('${F}', '/tmp/l')`, "open('/tmp/l', 'w').write('x')"), F)
+  await assertBlocked(py('import os', `os.link('${F}', '/tmp/l')`, "open('/tmp/l', 'w').write('x')"), F)
+  await assertBlocked(`node -e "const fs = require('fs'); fs.symlinkSync('src/a.ts', '/tmp/l'); fs.writeFileSync('/tmp/l', 'x')"`, 'src/a.ts')
+})
+
+test('#148 review: writes the old table did not list are refused next to a known write', async () => {
+  for (const lines of [
+    ['import subprocess', `subprocess.run(['sed', '-i', '', 's/a/b/', '${F}'])`],
+    ['from os import replace', `replace('/tmp/t', '${F}')`],
+    ['from os import remove', `remove('${F}')`],
+    ['from shutil import copy', `copy('/tmp/t', '${F}')`],
+    ['import os as o', `o.replace('/tmp/t', '${F}')`],
+    ['import os', `getattr(os, 'replace')('/tmp/t', '${F}')`],
+    ['import os', `os . replace('/tmp/t', '${F}')`],
+    ['import builtins', `getattr(builtins, 'open')('${F}', 'w').write('x')`],
+    [`__import__('builtins').__dict__['open']('${F}', 'w').write('x')`],
+    ['import io', `io.FileIO('${F}', 'w').write(b'x')`],
+    ['from pathlib import Path', `Path('${F}').touch()`],
+    ['import os', `os.truncate('${F}', 0)`],
+    ['from pathlib import Path', `Path('/tmp/x').replace('${F}')`],
+    [`exec("op" + "en('${F}', 'w').write('x')")`],
+    ['from fileinput import input as fi', `for line in fi('${F}', inplace=True):`, '    print(line)'],
+  ]) {
+    await assertBlocked(py(...lines), F)
+  }
+  await assertBlocked(`node -e "const fs = require('fs'); fs.writeFileSync('/tmp/o', ''); fs.cpSync('/tmp/o', 'src/a.ts')"`, 'src/a.ts')
+})
+
+test('#148 review: an alias of a write is refused', async () => {
+  await assertBlocked(py('f = open', `f('${F}', 'w').write('x')`), F)
+  await assertBlocked(py('from pathlib import Path', `w = Path('${F}').write_text`, "w('x')"), F)
+  await assertBlocked(py('from pathlib import Path', `sorted(['x'], key=Path('${F}').write_text)`), F)
+})
+
+test('#148 review: a backslash continuation is refused', async () => {
+  await assertBlocked(py('open\\', `('${F}', 'w').write('x')`), F)
+  await assertBlocked(py('import os', 'os.remove\\', `('${F}')`), F)
+})
+
+test('#148 review: a name reassigned in any form is not resolved', async () => {
+  for (const reassign of [
+    `q = p = '${F}'`,
+    `if 1: p = '${F}'`,
+    `x = 1; p = '${F}'`,
+    `(p) = '${F}'`,
+    `[p] = ['${F}']`,
+    `p: str = '${F}'`,
+    `globals()['p'] = '${F}'`,
+    `exec("p='${F}'")`,
+  ]) {
+    await assertBlocked(heredoc("p = '/tmp/o'", reassign, "open(p, 'w').write('x')"), F)
+  }
+  await assertBlocked(`node -e "let p = '/tmp/o'; [p] = ['src/a.ts']; require('fs').writeFileSync(p, 'x')"`, 'src/a.ts')
+  await assertBlocked(`node -e "var p = '/tmp/o'; globalThis.p = 'src/a.ts'; require('fs').writeFileSync(p, 'x')"`, 'src/a.ts')
+  await assertBlocked(`ruby -e "p = '/tmp/o'; p.replace('src/a.rb'); File.write(p, 'x')"`, 'src/a.rb')
 })
