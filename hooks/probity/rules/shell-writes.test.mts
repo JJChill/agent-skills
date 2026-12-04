@@ -574,3 +574,34 @@ test('#148 review: a name reassigned in any form is not resolved', async () => {
   await assertBlocked(`node -e "var p = '/tmp/o'; globalThis.p = 'src/a.ts'; require('fs').writeFileSync(p, 'x')"`, 'src/a.ts')
   await assertBlocked(`ruby -e "p = '/tmp/o'; p.replace('src/a.rb'); File.write(p, 'x')"`, 'src/a.rb')
 })
+
+// #148 review 2: three bypasses of 87b59b5's allowlist, each next to an
+// ordinary write W that trips the gate.
+const wide = (text: string) => [...text].map((c) => String.fromCodePoint(c.charCodeAt(0) + 0xfee0)).join('')
+
+test('#148 review 2: full-width identifiers, which Python normalises to ASCII, are refused', async () => {
+  await assertBlocked(py(`f = ${wide('open')}('${F}', 'w')`, "f.write('x')"), F)
+  await assertBlocked(heredoc("p = '/tmp/o'", `${wide('p')} = '${F}'`, "open(p, 'w').write('x')"), F)
+  await assertBlocked(py('import os', `${wide('os')}.${wide('remove')}('${F}')`), F)
+  await assertBlocked(py(`${wide('exec')}("open('${F}', 'w').write('x')")`), F)
+})
+
+test('#148 review 2: a script with an encoding declaration or a BOM is refused', async () => {
+  const utf7 = `#+AAo-open(+ACI-${F}+ACI-,+ACI-w+ACI-).write(+ACI-x+ACI-)`
+  await assertBlocked(heredoc('# coding: utf-7', W, utf7), F)
+  await assertBlocked(heredoc('#!/usr/bin/env python3', '# -*- coding: utf-7 -*-', W, utf7), F)
+  await assertBlocked(heredoc('# vim: set fileencoding=unicode_escape :', W, `#\\x0aopen(\\x22${F}\\x22, \\x22w\\x22).write(\\x22x\\x22)`), F)
+  await assertBlocked(heredoc(`\ufeff${W}`, `open('${F}', 'w').write('x')`), F)
+})
+
+test('#148 review 2: a script the shell expands before python runs is refused', async () => {
+  const payload = `$(printf 'open("%s", "w").write("x")' ${F})`
+  await assertBlocked(['python3 - <<EOF', W, payload, 'EOF'].join('\n'), F)
+  await assertBlocked(['python3 - <<EOF', W, `\`printf 'open("%s", "w").write("x")' ${F}\``, 'EOF'].join('\n'), F)
+  await assertBlocked(`python3 - <<< "${W}\n${payload}"`, F)
+  await assertBlocked(`python3 -c "${W}\n${payload}"`, F)
+})
+
+test('#148 review 2: a quoted heredoc with a literal $ in a string is still narrowed', async () => {
+  await assertAllowed(heredoc(`text = open('${FEATURE}').read()`, "open('/tmp/price.txt', 'w').write('$5 ' + text)"))
+})
