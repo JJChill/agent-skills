@@ -64,6 +64,7 @@ import math
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -370,17 +371,24 @@ def log_path():
 
 
 def write_log(path, record):
-    """Appends one line; a log that can't be written only loses the record."""
+    """Appends one line; a log that can't be written only loses the record.
+    The default directory sits in the shared temp directory, so it is
+    created private (0700), used only when it is a real directory this user
+    owns (lstat), and the log file is never opened through a symlink (#216)."""
     if not path:
         return
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        directory = os.path.dirname(path) or "."
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        info = os.lstat(directory)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            return
         try:
             if os.path.getsize(path) > LOG_LIMIT:
                 os.replace(path, path + ".1")
         except OSError:
             pass
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             os.write(fd, (json.dumps(record) + "\n").encode())
         finally:
