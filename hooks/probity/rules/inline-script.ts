@@ -23,9 +23,9 @@
  *  - python reads the same text the screen does: no non-ASCII code (python
  *    normalises full-width identifiers to ASCII), no BOM or encoding
  *    declaration, no lone carriage return (a line break to python, #148
- *    review 3), and (checked by the caller) a single source with no shell
- *    expansion of a heredoc, here-string or `-c` argument (#148 reviews 2
- *    and 4).
+ *    review 3), and (checked by the caller) a single source that python
+ *    runs as its script, with no shell expansion of a heredoc,
+ *    here-string or `-c` argument (#148 reviews 2, 4 and 5).
  *
  * Anything else returns `null`, and the screen counts every path the
  * script names, as before #148. Node and ruby scripts are never
