@@ -24,9 +24,12 @@
 # cleanly). We attach a transduced transcript so history-based rules
 # (green-gate, TDD) work, then convert a deny response into `exit 2`.
 #
-# Fail-safe posture: a genuine rule violation blocks (exit 2). Shim-internal
-# errors (bad JSON) warn on STDERR and ALLOW (exit 0) so a tooling bug never
+# Fail-safe posture: a genuine rule violation blocks (exit 2). An event the
+# shim can't parse warns on STDERR and ALLOWS (exit 0) so a tooling bug never
 # wedges the session; the commit green-gate remains the correctness backstop.
+# Once a call is known to need judging, every failure blocks: a call the
+# translator can't express, Probity running past the deadline, and Probity
+# or the shim's run step failing without a verdict (#213).
 # A missing Probity install is different: allowing would switch every rule off
 # without a trace (issue #90). In a worktree without node_modules the shim
 # uses the main worktree's install; when Probity is installed nowhere it
@@ -133,7 +136,8 @@ fi
 DEADLINE="$(printf '%s' "$EVENT" | python3 "$TRANSLATE" deadline)"
 stage deadline
 RESPONSE="$(printf '%s' "$PAYLOAD" | PROBITY_KIRO_STAGES="$STAGES" python3 "$TRANSLATE" run "${DEADLINE:-0}" "$PROBITY" --agent claude-code 2>/dev/null)"
-if [ $? -eq 124 ]; then
+RAN=$?
+if [ "$RAN" -eq 124 ]; then
   printf '%s\n' "${RESPONSE:-Probity took longer than ${DEADLINE}s to judge this call, so the shim blocks it. Retry it.}" >&2
   exit 2
 fi
@@ -141,6 +145,12 @@ REASON="$(printf '%s' "$RESPONSE" | python3 "$TRANSLATE" reason)"
 
 if [ -n "$REASON" ]; then
   printf '%s\n' "$REASON" >&2
+  exit 2
+fi
+# Probity, or the shim's run step, failed without a verdict: allowing would
+# skip every rule (#213).
+if [ "$RAN" -ne 0 ]; then
+  echo "Probity: Probity ended with exit $RAN and gave no verdict, so the shim blocks this call. Retry it; if this keeps happening, check the Probity install in $ROOT. The shim log records each outcome." >&2
   exit 2
 fi
 
