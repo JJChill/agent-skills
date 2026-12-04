@@ -30,6 +30,8 @@ piped payload on stdin, silently producing empty output = allow):
           (event `PreToolUse`) drops an agent hook's timeout_ms, runs the
           hook for at most 60 s and then lets the call through, so the shim
           stops at $PROBITY_KIRO_TIMEOUT_S (default 55) and blocks instead.
+          A value that isn't a number, is at or below 0, or is 60 or more
+          can't stop a call in time, so it gives the default.
 
   run SECONDS CMD...
           Run CMD with stdin passed through, for at most SECONDS (0: no
@@ -40,6 +42,8 @@ piped payload on stdin, silently producing empty output = allow):
           answers and skips to. Past the deadline, CMD's process group gets
           SIGTERM, then SIGKILL a second later, and the reason, naming the
           judge it was waiting on, is written to stdout with exit 124.
+          An error of the shim's own also writes a reason and exits 124,
+          so the call is blocked rather than let through (#213).
           Every run appends one line to $PROBITY_KIRO_LOG (default
           <tmpdir>/probity-kiro-judge/shim-log.jsonl; "off" disables it):
           the tool and file, the outcome, the reason for a block, and each
@@ -56,6 +60,7 @@ piped payload on stdin, silently producing empty output = allow):
 """
 import glob
 import json
+import math
 import os
 import re
 import signal
@@ -272,13 +277,30 @@ def cmd_transcript_path():
     return 0
 
 
+DEFAULT_TIMEOUT_S = 55
+KIRO_HOOK_LIMIT_S = 60
+
+
+def timeout_seconds(raw):
+    """$PROBITY_KIRO_TIMEOUT_S as a number of seconds: the default when it
+    is unset, not a number, not finite, at or below 0, or not below Kiro's
+    60 s, since none of those can stop a call before Kiro lets it through."""
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_TIMEOUT_S
+    if not math.isfinite(seconds) or seconds <= 0 or seconds >= KIRO_HOOK_LIMIT_S:
+        return DEFAULT_TIMEOUT_S
+    return int(seconds) if seconds.is_integer() else seconds
+
+
 def cmd_deadline():
     try:
         event = json.load(sys.stdin)
     except Exception:
         event = {}
     if isinstance(event, dict) and event.get("hook_event_name") == "PreToolUse":
-        sys.stdout.write(os.environ.get("PROBITY_KIRO_TIMEOUT_S") or "55")
+        sys.stdout.write(str(timeout_seconds(os.environ.get("PROBITY_KIRO_TIMEOUT_S"))))
     return 0
 
 
@@ -296,8 +318,12 @@ def read_events(path):
                     event = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(event, dict) and isinstance(event.get("judge"), str) \
-                        and isinstance(event.get("at"), (int, float)):
+                if not isinstance(event, dict):
+                    continue
+                # JSON allows NaN and Infinity, which round() can't convert.
+                at = event.get("at")
+                if isinstance(event.get("judge"), str) and isinstance(at, (int, float)) \
+                        and math.isfinite(at):
                     events.append(event)
     except OSError:
         pass
@@ -375,11 +401,33 @@ def deny_reason(out):
 
 
 def cmd_run(argv):
+    """Runs Probity; an error of the shim's own blocks the call as a timeout
+    does (exit 124 and a reason), since an empty exit 1 let it through (#213)."""
+    try:
+        return _run(argv)
+    except Exception as error:
+        message = (f"Probity: the Kiro shim failed before Probity gave a verdict "
+                   f"({type(error).__name__}: {error}), so it blocks this call. Retry it; "
+                   "if this keeps happening, report the message.")
+        try:
+            write_log(log_path(), {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                   "outcome": "shim-error", "reason": message[:LOG_REASON_LIMIT]})
+        except Exception:
+            pass
+        sys.stdout.write(message + "\n")
+        return 124
+
+
+def _run(argv):
     seconds, command = float(argv[0]), argv[1:]
+    if not math.isfinite(seconds) or not command:
+        raise ValueError(f"bad run arguments: {argv!r}")
     hook_started = os.environ.get("PROBITY_KIRO_HOOK_STARTED")
     try:
         started = float(hook_started) if hook_started else time.time()
     except ValueError:
+        started = time.time()
+    if not math.isfinite(started):
         started = time.time()
     data = sys.stdin.buffer.read()
     try:
@@ -408,10 +456,11 @@ def cmd_run(argv):
         name, _, at = item.partition("=")
         try:
             stages[name] = ms(float(at.replace(",", ".")))
-        except ValueError:
+        except (ValueError, OverflowError):
             continue
     if stages:
         record["stages"] = stages
+    process = None
     try:
         record["probityStartMs"] = ms(time.time())
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -452,6 +501,12 @@ def cmd_run(argv):
         sys.stdout.buffer.write(out)
         return process.returncode
     finally:
+        # An error of the shim's own must not leave Probity or its judges running.
+        if process is not None and process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
         try:
             os.unlink(status_path)
         except OSError:
