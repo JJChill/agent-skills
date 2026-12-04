@@ -30,8 +30,8 @@ piped payload on stdin, silently producing empty output = allow):
           (event `PreToolUse`) drops an agent hook's timeout_ms, runs the
           hook for at most 60 s and then lets the call through, so the shim
           stops at $PROBITY_KIRO_TIMEOUT_S (default 55) and blocks instead.
-          A value that isn't a number, is at or below 0, or is 60 or more
-          can't stop a call in time, so it gives the default.
+          A value that isn't a number, is at or below 0, or is above 57
+          can't block a call in time, so it gives the default.
 
   run SECONDS CMD...
           Run CMD with stdin passed through, for at most SECONDS (0: no
@@ -279,18 +279,24 @@ def cmd_transcript_path():
 
 
 DEFAULT_TIMEOUT_S = 55
-KIRO_HOOK_LIMIT_S = 60
+# kiro-cli 3.x lets a call through once its hook has run 60 s. Past the
+# deadline the shim still sends SIGTERM, waits up to 1 s, sends SIGKILL,
+# then reads the judge events and writes the log and the block reason, so
+# the block can land a second or two after the deadline. 57 keeps that
+# inside 60 s with a little margin for a loaded machine.
+MAX_TIMEOUT_S = 57
 
 
 def timeout_seconds(raw):
     """$PROBITY_KIRO_TIMEOUT_S as a number of seconds: the default when it
-    is unset, not a number, not finite, at or below 0, or not below Kiro's
-    60 s, since none of those can stop a call before Kiro lets it through."""
+    is unset, not a number, not finite, at or below 0, or above
+    MAX_TIMEOUT_S, since none of those can block a call before Kiro lets it
+    through."""
     try:
         seconds = float(raw)
     except (TypeError, ValueError):
         return DEFAULT_TIMEOUT_S
-    if not math.isfinite(seconds) or seconds <= 0 or seconds >= KIRO_HOOK_LIMIT_S:
+    if not math.isfinite(seconds) or seconds <= 0 or seconds > MAX_TIMEOUT_S:
         return DEFAULT_TIMEOUT_S
     return int(seconds) if seconds.is_integer() else seconds
 
@@ -356,7 +362,7 @@ def timeout_message(seconds, events, started, now, log_path=None):
         parts.append("No kiroJudge or claudeJudge had been asked yet: the time went to Probity's "
                      "startup and rules, or to a judge that doesn't report itself.")
     parts.append("Retry it; if this keeps happening, use a faster judge or raise "
-                 "PROBITY_KIRO_TIMEOUT_S (below 60).")
+                 "PROBITY_KIRO_TIMEOUT_S (57 at most).")
     if log_path:
         parts.append(f"Timings: {log_path}.")
     return " ".join(parts)
