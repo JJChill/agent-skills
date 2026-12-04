@@ -605,3 +605,20 @@ test('#148 review 2: a script the shell expands before python runs is refused', 
 test('#148 review 2: a quoted heredoc with a literal $ in a string is still narrowed', async () => {
   await assertAllowed(heredoc(`text = open('${FEATURE}').read()`, "open('/tmp/price.txt', 'w').write('$5 ' + text)"))
 })
+
+// #148 review 3: python ends a line at a lone carriage return too, so a
+// comment the screen read to the next \n hid a call after the \r.
+test('#148 review 3: a call after a lone carriage return in a comment is refused', async () => {
+  await assertBlocked(heredoc(`${W} # c\ropen('${F}', 'w').write('x')`), F)
+  await assertBlocked(heredoc('import os', `${W} # c\ros.remove('${F}')`), F)
+  await assertBlocked(`python3 -c "${W} # c\ropen('${F}', 'w').write('x')"`, F)
+})
+
+test('#148 review 3: an encoding declaration on a line a lone carriage return starts is refused', async () => {
+  const utf7 = `x = 1 #+AAo-open(+ACI-${F}+ACI-,+ACI-w+ACI-).write(+ACI-x+ACI-)`
+  await assertBlocked(heredoc(`#\r# coding: utf-7\r${W}\r${utf7}`), F)
+})
+
+test('#148 review 3: CRLF line endings are not lone carriage returns', async () => {
+  await assertAllowed(heredoc(`text = open('${FEATURE}').read()\r`, "open('/tmp/copy.txt', 'w').write(text)\r"))
+})

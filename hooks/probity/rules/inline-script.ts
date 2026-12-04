@@ -22,7 +22,8 @@
  *    (`BANNED_WORDS` and the checks in {@link pythonWriteTargets});
  *  - python reads the same text the screen does: no non-ASCII code (python
  *    normalises full-width identifiers to ASCII), no BOM or encoding
- *    declaration, and (checked by the caller) no shell expansion of a
+ *    declaration, no lone carriage return (a line break to python, #148
+ *    review 3), and (checked by the caller) no shell expansion of a
  *    heredoc, here-string or `-c` argument (#148 review 2).
  *
  * Anything else returns `null`, and the screen counts every path the
@@ -198,16 +199,27 @@ function calleeBefore(code: string, open: number): Callee | 'result' | null {
   }
 }
 
+/** Python ends a source line at `\r\n`, `\n` or a lone `\r`. */
+const PYTHON_LINE_BREAK = /\r\n|\r|\n/
+
+/** Whether a script holds a lone carriage return, which python reads as a
+ *  line break but the screen's `\n`-based reading doesn't (#148 review 3).
+ *  One at the very end hides nothing, and is where a CRLF heredoc's last
+ *  line leaves its `\r` once the shell's closing newline is dropped. */
+export function hasLoneCarriageReturn(script: string): boolean {
+  return /\r(?!\n|$)/.test(script)
+}
+
 /**
  * Whether python reads this script in an encoding of its own: a BOM, or
- * a PEP 263 declaration on one of the first two lines (`# coding: utf-7`,
- * `# vim: set fileencoding=…`). The text the screen reads is then not the
- * code python runs: a utf-7 comment can decode to a newline and a call
- * (#148 review 2).
+ * a PEP 263 declaration on one of the first two lines, split as python
+ * splits them (`# coding: utf-7`, `# vim: set fileencoding=…`). The text
+ * the screen reads is then not the code python runs: a utf-7 comment can
+ * decode to a newline and a call (#148 review 2).
  */
 export function declaresEncoding(script: string): boolean {
   if (script.startsWith('\ufeff')) return true
-  return script.split('\n', 2).some((line) => /^[ \t\f]*#.*coding[:=]/.test(line))
+  return script.split(PYTHON_LINE_BREAK, 2).some((line) => /^[ \t\f]*#.*coding[:=]/.test(line))
 }
 
 /**
@@ -215,7 +227,7 @@ export function declaresEncoding(script: string): boolean {
  * can't be sure of them; see the file comment.
  */
 export function pythonWriteTargets(script: string): string[] | null {
-  if (/\\\r?\n/.test(script) || declaresEncoding(script)) return null
+  if (/\\\r?\n/.test(script) || hasLoneCarriageReturn(script) || declaresEncoding(script)) return null
   const lexed = lex(script)
   if (!lexed) return null
   const { code, literals } = lexed
