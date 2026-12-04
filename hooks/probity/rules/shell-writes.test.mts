@@ -645,3 +645,25 @@ test('#148 review 4: a single-source read-only script is still narrowed', async 
   await assertAllowed(`python3 -c "open('/tmp/copy.txt', 'w').write(open('${FEATURE}').read())"`)
   await assertAllowed(`python3 - <<< "open('/tmp/copy.txt', 'w').write(open('${FEATURE}').read())"`)
 })
+
+// #148 review 5: narrow only text python runs. With a `<` input file, a
+// pipe into python, or a script-path operand, python runs something the
+// screen can't see, and the heredoc is only its stdin (or ignored).
+const READ_ONLY_BODY = [`text = open('${F}').read()`, "open('/tmp/copy.txt', 'w').write(text)"]
+
+test('#148 review 5: a heredoc python does not run as its script is not narrowed', async () => {
+  for (const first of [
+    "python3 - <<'EOF' < /tmp/x.py",
+    "cat /tmp/x.py | python3 - <<'EOF'",
+    "python3 /tmp/x.py <<'EOF'",
+    "python3 -m some.module <<'EOF'",
+  ]) {
+    await assertBlocked([first, ...READ_ONLY_BODY, 'EOF'].join('\n'), F)
+  }
+})
+
+test('#148 review 5: arguments after - or -c are the script\'s, and still narrow', async () => {
+  await assertAllowed(["python3 -I - /tmp/out.txt <<'EOF'", ...READ_ONLY_BODY, 'EOF'].join('\n'))
+  await assertAllowed(`python3 -W ignore -c "open('/tmp/copy.txt', 'w').write(open('${F}').read())" extra-arg`)
+  await assertAllowed(["python3 <<'EOF'", ...READ_ONLY_BODY, 'EOF'].join('\n'))
+})

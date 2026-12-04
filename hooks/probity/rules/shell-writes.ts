@@ -74,6 +74,23 @@ const SCRIPT_WRITE_APIS = [
 
 type Heredoc = { body: string; expands: boolean }
 
+/**
+ * Whether a python command's arguments run the inline text: `-c` (what
+ * follows is the script's argv), `-` or no operand at all (the script is
+ * stdin). A script path or `-m module` runs something else. `-W` and
+ * `-X` take a value (#148 review 5).
+ */
+function runsInlineScript(args: string[]): boolean {
+  for (let at = 0; at < args.length; at++) {
+    const arg = args[at]!
+    if (/^-[a-zA-Z]*c$/.test(arg) || arg === '-') return true
+    if (/^-[a-zA-Z]*m$/.test(arg)) return false
+    if (arg === '-W' || arg === '-X') at++
+    else if (!arg.startsWith('-')) return false
+  }
+  return true
+}
+
 /** Every run of path characters holding a `/` or `.`, with each of its
  *  tails that still does (`+ACI-src/a.kt` yields `src/a.kt`). Runs over
  *  1,024 characters are cut there. */
@@ -650,9 +667,13 @@ function scanShellWrites(command: string, cwd: string): {
       // ''' string in one that hides the real write in another (#148
       // review 4), so only a single-source script is narrowed.
       const singleSource = simple.stdin.length + inline.length === 1
+      // And only text python runs (#148 review 5): with a `<` input file, a
+      // pipe into it, or a script or module operand, python runs something
+      // the screen can't see.
+      const runsInline = !simple.inputFiles.length && !simple.pipedFrom && runsInlineScript(args)
       // Only a python script the screen fully reads is narrowed to its
       // write calls' targets (#148); see inline-script.ts.
-      const targets = /^python/.test(name) && !expanded && singleSource ? pythonWriteTargets(script) : null
+      const targets = /^python/.test(name) && !expanded && singleSource && runsInline ? pythonWriteTargets(script) : null
       if (targets) {
         targets.forEach(add)
         continue
