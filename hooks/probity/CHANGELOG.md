@@ -17,6 +17,14 @@
 - **For custom stacks:** `withExtractionUnderGreen` takes an optional `unresolvedReferences(command, output)`; the Kotlin and KMP presets pass the new `kotlinUnresolvedReferences`.
 - **Migration:** none.
 
+**Paths are matched where they really land, so a symlink at an excluded path can't stand in for an in-scope file** ([#221](https://github.com/JJChill/agent-skills/issues/221)). The shell-write screen and Probity's `files` scoping matched a path as written. After `ln -s ../../sdk/core/src/commonMain/Foo.kt build/a.png`, a write to `build/a.png`, from the shell or with Edit or Write, changed `Foo.kt` without the TDD, boundary or purity rules seeing it, since `**/build/**` is excluded by default.
+
+- **Now:** a written path is resolved before it is matched. An existing path resolves through `realpath`. A symlink resolves to its target, dangling or not, through any chain. A new file resolves its parent directory and keeps its name. When the landing is inside the project it is judged there; a landing outside the project is matched as written, as before.
+- **Where:** the shell-write screen resolves each path a command writes. For Edit, Write and NotebookEdit calls, `probity-claude` (used by Claude Code and the Kiro shim) hands Probity the landed `file_path`, so every files-scoped rule and the config-edit guard judge the real file. A setup that runs the bare `probity` bin without `probity-claude` still matches the path as written.
+- **A binary-named link** (`a.png`) that lands on source is no longer exempt as a binary asset.
+- **Not added:** a refusal of `ln -s` from an excluded path to an in-scope file. Creating the link writes nothing, and every write through it is now judged as its target.
+- **Migration:** none; `probity-claude` and the screen ship in the package.
+
 ## 0.4.73
 
 **A directory named like a binary file no longer passes the shell-write screen** ([#223](https://github.com/JJChill/agent-skills/issues/223), a regression in 0.4.72 found by consuming-project's security review). 0.4.72 exempted any write target whose name ended in a binary extension, so `cp -R evil.png src/test/kotlin/`, `mkdir -p d.png && cp Foo.kt d.png`, or a `mv`/`rsync` of a directory named `*.png` put source files into content-ruled paths unjudged.

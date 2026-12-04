@@ -11,7 +11,8 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { PROBITY_MAX_TRANSCRIPT_BYTES, activeConfig, afterState, debugArgs, isInstallCommand, preparePayload, probityDirectory, subagentTranscript, targetsConfig, transcriptTail, withoutRequestBlobs } from './probity-claude.mjs'
+import { PROBITY_MAX_TRANSCRIPT_BYTES, activeConfig, afterState, debugArgs, isInstallCommand, landedInput, preparePayload, probityDirectory, subagentTranscript, targetsConfig, transcriptTail, withoutRequestBlobs } from './probity-claude.mjs'
+import { landedWithin } from '../rules/landing.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const WRAPPER = join(HERE, 'probity-claude.mjs')
@@ -568,4 +569,74 @@ test('end to end: when the edit check cannot run, Probity still judges the edit'
   } finally {
     chmodSync(dir, 0o755)
   }
+})
+
+// Issue #221: Probity matches a tool write's file_path against the files
+// globs as written, so a symlink at an excluded path stood in for the
+// in-scope file a write through it lands on. The wrapper hands Probity the
+// path where the write really lands.
+const SCOPED_CONFIG = `import { defineConfig } from '@nizos/probity'
+export default defineConfig({
+  rules: [{
+    files: ['src/**', '!**/build/**'],
+    rules: [function scoped(action) { return { kind: 'violation', reason: 'judged ' + action.path } }],
+  }],
+})
+`
+
+function linkProject(t) {
+  const { dir, run } = configProject(t, SCOPED_CONFIG)
+  mkdirSync(join(dir, 'src/core'), { recursive: true })
+  mkdirSync(join(dir, 'src/build'), { recursive: true })
+  writeFileSync(join(dir, 'src/core/Foo.kt'), 'class Foo\n')
+  writeFileSync(join(dir, 'src/build/gen.kt'), 'class Gen\n')
+  symlinkSync('../core/Foo.kt', join(dir, 'src/build/a.png'))
+  symlinkSync('a.png', join(dir, 'src/build/b.txt'))
+  symlinkSync('../core/New.kt', join(dir, 'src/build/new.png'))
+  symlinkSync('../core', join(dir, 'src/build/gen-dir'))
+  const outside = realpathSync(tempDir(t))
+  writeFileSync(join(outside, 'notes.txt'), 'x\n')
+  symlinkSync(join(outside, 'notes.txt'), join(dir, 'src/build/out.txt'))
+  return { dir, run }
+}
+
+const write = (file_path) => ({ tool_name: 'Write', tool_input: { file_path, content: 'class X\n' } })
+const edit = (file_path) => ({ tool_name: 'Edit', tool_input: { file_path, old_string: 'Foo', new_string: 'Bar' } })
+
+test('end to end: a tool write through an excluded symlink is judged as the in-scope file (#221)', (t) => {
+  const { dir, run } = linkProject(t)
+  assert.equal(run(write(join(dir, 'src/build/a.png'))), `Probity: judged ${join(dir, 'src/core/Foo.kt')}`)
+  assert.equal(run(edit('src/build/a.png')), `Probity: judged ${join(dir, 'src/core/Foo.kt')}`)
+  // A plain excluded file is still excluded.
+  assert.equal(run(write(join(dir, 'src/build/gen.kt'))), null)
+})
+
+test('landedInput follows chains, dangling links and symlinked directories, and leaves outside landings alone (#221)', (t) => {
+  const { dir } = linkProject(t)
+  const landed = (file_path, key = 'file_path') => {
+    const payload = { cwd: dir, tool_name: 'Write', tool_input: { [key]: file_path, content: 'x' } }
+    return JSON.parse(landedInput(JSON.stringify(payload), dir, landedWithin)).tool_input[key]
+  }
+  assert.equal(landed(join(dir, 'src/build/b.txt')), join(dir, 'src/core/Foo.kt'), 'chain')
+  assert.equal(landed(join(dir, 'src/build/new.png')), join(dir, 'src/core/New.kt'), 'dangling link')
+  assert.equal(landed(join(dir, 'src/build/gen-dir/New.kt')), join(dir, 'src/core/New.kt'), 'new file under a linked directory')
+  assert.equal(landed('src/build/gen-dir/Foo.kt'), join(dir, 'src/core/Foo.kt'), 'relative path')
+  assert.equal(landed(join(dir, 'src/build/b.txt'), 'notebook_path'), join(dir, 'src/core/Foo.kt'), 'notebook_path')
+  assert.equal(landed(join(dir, 'src/build/out.txt')), join(dir, 'src/build/out.txt'), 'lands outside the project')
+  assert.equal(landed(join(dir, 'src/build/gen.kt')), join(dir, 'src/build/gen.kt'), 'plain file')
+  const unchanged = JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'ls' } })
+  assert.equal(landedInput(unchanged, dir, landedWithin), unchanged)
+  assert.equal(landedInput('not json', dir, landedWithin), 'not json')
+})
+
+test('landedInput keeps the spelling of a symlinked project root (#221)', (t) => {
+  const real = realpathSync(tempDir(t))
+  mkdirSync(join(real, 'project/src'), { recursive: true })
+  const alias = join(realpathSync(tempDir(t)), 'alias')
+  symlinkSync(join(real, 'project'), alias)
+  symlinkSync('src', join(real, 'project/link'))
+  const payload = { cwd: alias, tool_name: 'Write', tool_input: { file_path: join(alias, 'link/A.kt'), content: 'x' } }
+  assert.equal(JSON.parse(landedInput(JSON.stringify(payload), alias, landedWithin)).tool_input.file_path, join(alias, 'src/A.kt'))
+  const plain = JSON.stringify({ ...payload, tool_input: { ...payload.tool_input, file_path: join(alias, 'src/A.kt') } })
+  assert.equal(landedInput(plain, alias, landedWithin), plain)
 })
