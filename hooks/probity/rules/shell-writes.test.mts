@@ -622,3 +622,26 @@ test('#148 review 3: an encoding declaration on a line a lone carriage return st
 test('#148 review 3: CRLF line endings are not lone carriage returns', async () => {
   await assertAllowed(heredoc(`text = open('${FEATURE}').read()\r`, "open('/tmp/copy.txt', 'w').write(text)\r"))
 })
+
+// #148 review 4: python runs one source (the -c argument, else the last
+// heredoc), but the screen read every heredoc and -c argument joined, so
+// one source could open a ''' string that hid the real write in another.
+test('#148 review 4: a script with two heredocs is refused', async () => {
+  await assertBlocked(
+    ["python3 - <<'A' <<'B'", "x = '''", 'A', 'import os', `os.remove('${F}') #'''`, `${W}`, 'B'].join('\n'),
+    F,
+  )
+})
+
+test('#148 review 4: a -c script beside a heredoc is refused', async () => {
+  await assertBlocked(
+    [`python3 -c "import os\nos.remove('${F}') #'''\n${W}" <<'EOF'`, "x = '''", 'EOF'].join('\n'),
+    F,
+  )
+})
+
+test('#148 review 4: a single-source read-only script is still narrowed', async () => {
+  await assertAllowed(heredoc(`text = open('${FEATURE}').read()`, "open('/tmp/copy.txt', 'w').write(text)"))
+  await assertAllowed(`python3 -c "open('/tmp/copy.txt', 'w').write(open('${FEATURE}').read())"`)
+  await assertAllowed(`python3 - <<< "open('/tmp/copy.txt', 'w').write(open('${FEATURE}').read())"`)
+})
