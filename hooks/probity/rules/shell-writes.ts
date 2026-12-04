@@ -5,7 +5,7 @@ import type { Action, RuleEntry, RuleResult } from '@nizos/probity'
 import type { Rule } from '@nizos/probity'
 
 import { landedWithin } from './landing.js'
-import { declaresEncoding, pythonWriteTargets } from './inline-script.js'
+import { declaresEncoding, hasLoneCarriageReturn, pythonWriteTargets } from './inline-script.js'
 import { buildMatcher, isRuleBlock } from './scoping.js'
 
 /**
@@ -661,7 +661,7 @@ function scanShellWrites(command: string, cwd: string): {
       // utf-7 comment, a `$(…)` that prints code), a path can appear
       // unquoted or with a prefix: count every path-like run, and each
       // of its tails.
-      if (expanded || declaresEncoding(script)) pathTails(script).forEach(add)
+      if (expanded || declaresEncoding(script) || hasLoneCarriageReturn(script)) pathTails(script).forEach(add)
       args.filter((arg) => !arg.startsWith('-') && !inline.includes(arg)).forEach(add)
       for (const values of vars.values()) values.forEach(add)
       for (const path of found.slice(before)) guessed.add(path)
