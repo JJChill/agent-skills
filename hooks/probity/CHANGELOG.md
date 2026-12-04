@@ -7,6 +7,7 @@
 - **Now:** an error in the run step blocks the call with a reason naming the error, as a timeout does, and logs it as `shim-error`. The shim also blocks when Probity exits non-zero without a deny, which it used to allow. A call the shim doesn't need to judge (a read, or an event it can't parse) is still let through.
 - **`PROBITY_KIRO_TIMEOUT_S`** that isn't a number, is at or below 0, or is 60 or more gives the 55 s default, since none of those can stop a call before kiro-cli 3.x lets it through at 60 s.
 - **Judge events** whose `at` isn't a finite number are ignored.
+- **The shim log** directory (`<tmpdir>/probity-kiro-judge`) is created with mode 0700 and used only when it is a real directory you own; the log file is never opened through a symlink. Another local user could otherwise create the directory first, or plant a symlink there, and have the shim append to a file of their choosing. A `PROBITY_KIRO_LOG` path must sit in a directory you own.
 - **Migration:** `/probity-update` refreshes the vendored shim. No config change.
 
 ## 0.4.73
