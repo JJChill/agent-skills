@@ -155,7 +155,8 @@ def deadline(value):
 
 
 check("the 3.x deadline defaults to 55 s", deadline(None) == "55", deadline(None))
-for value, expected in (("1", "1"), ("2.5", "2.5"), ("59", "59"), ("0", "55"), ("-3", "55"),
+for value, expected in (("1", "1"), ("2.5", "2.5"), ("57", "57"), ("57.5", "55"), ("58", "55"), ("59.9", "55"),
+                        ("0", "55"), ("-3", "55"),
                         ("60", "55"), ("600", "55"), ("soon", "55"), ("nan", "55"), ("inf", "55"), ("", "55")):
     check(f"PROBITY_KIRO_TIMEOUT_S={value!r} gives a {expected} s deadline", deadline(value) == expected, deadline(value))
 
