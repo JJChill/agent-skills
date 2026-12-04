@@ -47,7 +47,7 @@ These assert not just `allow` but that no AI judge was consulted (`expectAiSilen
 
 ## The labelled judge set
 
-The episode's live mode asks about a dozen prompts once each, so it can't show whether a judge change made the TDD gate leakier. [`evals/judge-cases.ts`](../evals/judge-cases.ts) is a labelled set for that. Its cases are synthetic, built from judge misverdicts reported in the field ([#169](https://github.com/JJChill/agent-skills/issues/169)–[#171](https://github.com/JJChill/agent-skills/issues/171), the medium-effort leaks under [Choosing the AI judge](options.md#choosing-the-ai-judge-ai), [#200](https://github.com/JJChill/agent-skills/issues/200)). Each has the verdict a correct judge gives and the judging task it is for.
+The episode's live mode asks about a dozen prompts once each, so it can't show whether a judge change made the TDD gate leakier. [`evals/judge-cases.ts`](../evals/judge-cases.ts) is a labelled set for that. Its cases are synthetic, built from judge misverdicts reported in the field ([#169](https://github.com/JJChill/agent-skills/issues/169)–[#171](https://github.com/JJChill/agent-skills/issues/171), the medium-effort leaks under [Choosing the AI judge](options.md#choosing-the-ai-judge-ai), [#200](https://github.com/JJChill/agent-skills/issues/200), and [#80](https://github.com/JJChill/agent-skills/issues/80)'s port-method cases, in Kotlin and, for [#85](https://github.com/JJChill/agent-skills/issues/85), in TS). Each has the verdict a correct judge gives and the judging task it is for.
 
 [`evals/judge-set.ts`](../evals/judge-set.ts) runs every case through its preset's real rules with a judge that records the prompt instead of answering, so the set always holds the prompts today's rules send.
 

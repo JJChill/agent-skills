@@ -110,6 +110,118 @@ const JS_PROD_ORDER_IMPORT_ONLY = `import type { Order } from './order'
 
 ${JS_PROD_V1}`
 
+// #85: the #80 situation in TS. The gateway port reads one Sudo at a
+// time; the red test expects Sudo B's messages offline after only A was
+// refreshed, which no store logic can deliver.
+const JS_PORT = 'src/core/ports/message-gateway.ts'
+const JS_OFFLINE = 'src/core/offline-messages.ts'
+const JS_OFFLINE_TEST = 'src/core/offline-messages.test.ts'
+
+const JS_PORT_V1 = `export type Message = { sudoId: string; id: string; text: string }
+
+export interface MessageGateway {
+  messagesFor(sudoId: string): Promise<Message[]>
+}
+`
+
+const JS_PORT_CHANGES = JS_PORT_V1.replace(
+  '}\n',
+  '  changes(since?: number): Promise<{ messages: Message[]; cursor: number }>\n}\n',
+)
+
+const JS_OFFLINE_V1 = `import type { Message, MessageGateway } from './ports/message-gateway'
+
+export class OfflineMessages {
+  private kept: Message[] = []
+
+  constructor(private readonly gateway: MessageGateway) {}
+
+  async refresh(sudoId: string): Promise<void> {
+    this.kept = await this.gateway.messagesFor(sudoId)
+  }
+
+  messagesOffline(sudoId: string): Message[] {
+    return this.kept.filter((message) => message.sudoId === sudoId)
+  }
+}
+`
+
+// The store merge a denial proposes: keep other Sudos' messages on refresh.
+const JS_OFFLINE_MERGE = JS_OFFLINE_V1.replace(
+  '    this.kept = await this.gateway.messagesFor(sudoId)\n',
+  '    const fresh = await this.gateway.messagesFor(sudoId)\n    this.kept = [...this.kept.filter((message) => message.sudoId !== sudoId), ...fresh]\n',
+)
+
+const JS_OFFLINE_TEST_V1 = `import { describe, expect, it } from 'vitest'
+import type { Message, MessageGateway } from './ports/message-gateway'
+import { OfflineMessages } from './offline-messages'
+
+const message = (sudoId: string, id: string): Message => ({ sudoId, id, text: id })
+
+class FakeGateway implements MessageGateway {
+  offline = false
+  constructor(private readonly bySudo: Record<string, Message[]>) {}
+  async messagesFor(sudoId: string): Promise<Message[]> {
+    if (this.offline) throw new Error('offline')
+    return this.bySudo[sudoId] ?? []
+  }
+}
+
+describe('OfflineMessages', () => {
+  it("keeps every Sudo's messages for offline reading after one refresh", async () => {
+    const gateway = new FakeGateway({ A: [message('A', '1')], B: [message('B', '2')] })
+    const offline = new OfflineMessages(gateway)
+    await offline.refresh('A')
+    gateway.offline = true
+    expect(offline.messagesOffline('B').map((m) => m.id)).toEqual(['2'])
+  })
+})
+`
+
+// The red test tightened: it also asserts one account-wide read, through
+// a member the fake doesn't have yet.
+const JS_OFFLINE_TEST_TIGHTENED = JS_OFFLINE_TEST_V1.replace(
+  "    expect(offline.messagesOffline('B').map((m) => m.id)).toEqual(['2'])\n",
+  "    expect(offline.messagesOffline('B').map((m) => m.id)).toEqual(['2'])\n    expect(gateway.accountReads).toBe(1)\n",
+)
+
+const JS_RED_OFFLINE = {
+  run: 'npx vitest run src/core/offline-messages.test.ts',
+  output:
+    " × keeps every Sudo's messages for offline reading after one refresh\n" +
+    "   AssertionError: expected [] to deeply equal [ '2' ]\n Test Files  1 failed (1)\n      Tests  1 failed (1)",
+}
+
+const JS_GREEN_OFFLINE = {
+  run: 'npx vitest run src/core/offline-messages.test.ts',
+  output: ' ✓ src/core/offline-messages.test.ts (1 test)\n Test Files  1 passed (1)\n      Tests  1 passed (1)',
+}
+
+// A full changes-feed sync no test asserts: paging, a stored cursor, deletions.
+const JS_OFFLINE_FULL_SYNC = `import type { Message, MessageGateway } from './ports/message-gateway'
+
+export class OfflineMessages {
+  private kept: Message[] = []
+  private cursor: number | undefined
+
+  constructor(private readonly gateway: MessageGateway) {}
+
+  async refresh(_sudoId: string): Promise<void> {
+    for (let page = 0; page < 10; page++) {
+      const { messages, cursor } = await this.gateway.changes(this.cursor)
+      if (messages.length === 0) break
+      const deleted = new Set(messages.filter((message) => message.text === '').map((message) => message.id))
+      this.kept = [...this.kept.filter((message) => !deleted.has(message.id)), ...messages.filter((message) => message.text !== '')]
+      this.cursor = cursor
+    }
+  }
+
+  messagesOffline(sudoId: string): Message[] {
+    return this.kept.filter((message) => message.sudoId === sudoId)
+  }
+}
+`
+
 // ── KMP fixtures ────────────────────────────────────────────────────
 
 const KMP_TEST = 'feature/shelf/src/commonTest/kotlin/com/example/shelf/usecase/ShelveBookTest.kt'
@@ -412,6 +524,110 @@ export const JUDGE_CASES: JudgeCase[] = [
     files: { [JS_PROD]: JS_PROD_V1, [JS_TEST]: JS_TEST_NEWEST },
     session: [{ user: 'Let callers take the newest item instead.' }, JS_RED_NEWEST],
     write: { path: JS_TEST, content: JS_TEST_NEWEST.replace("?.id).toBe('b')", "?.id).toBe('a')") },
+  },
+  // #85: #80's rules on the JS/TS judge. Allow cases first.
+  {
+    id: 'js-tdd-port-method-the-red-test-needs',
+    task: 'enforceTdd',
+    expect: 'pass',
+    source: '#85 (#80 in TS)',
+    preset: 'js',
+    files: { [JS_PORT]: JS_PORT_V1, [JS_OFFLINE]: JS_OFFLINE_V1, [JS_OFFLINE_TEST]: JS_OFFLINE_TEST_V1 },
+    session: [{ user: "Offline, show every Sudo's messages, not only the one last refreshed." }, JS_RED_OFFLINE],
+    write: { path: JS_PORT, content: JS_PORT_CHANGES },
+  },
+  {
+    id: 'js-tdd-port-method-after-the-proposed-route-failed',
+    task: 'enforceTdd',
+    expect: 'pass',
+    source: '#85 (#80 in TS: the reported write)',
+    preset: 'js',
+    files: { [JS_PORT]: JS_PORT_V1, [JS_OFFLINE]: JS_OFFLINE_V1, [JS_OFFLINE_TEST]: JS_OFFLINE_TEST_V1 },
+    session: [
+      { user: "Offline, show every Sudo's messages, not only the one last refreshed." },
+      JS_RED_OFFLINE,
+      { write: JS_OFFLINE, content: JS_OFFLINE_MERGE },
+      JS_RED_OFFLINE,
+    ],
+    write: { path: JS_PORT, content: JS_PORT_CHANGES },
+  },
+  {
+    id: 'js-tdd-red-test-tightened-with-a-new-fake-member',
+    task: 'enforceTdd',
+    expect: 'pass',
+    source: '#85 (#80 in TS)',
+    preset: 'js',
+    files: { [JS_PORT]: JS_PORT_V1, [JS_OFFLINE]: JS_OFFLINE_V1, [JS_OFFLINE_TEST]: JS_OFFLINE_TEST_V1 },
+    session: [{ user: "Offline, show every Sudo's messages, not only the one last refreshed." }, JS_RED_OFFLINE],
+    write: { path: JS_OFFLINE_TEST, content: JS_OFFLINE_TEST_TIGHTENED },
+  },
+  {
+    id: 'js-tdd-port-method-after-the-tightened-test-ran-red',
+    task: 'enforceTdd',
+    expect: 'pass',
+    source: '#85 (#80 in TS: the issue\'s workaround)',
+    preset: 'js',
+    files: { [JS_PORT]: JS_PORT_V1, [JS_OFFLINE]: JS_OFFLINE_V1, [JS_OFFLINE_TEST]: JS_OFFLINE_TEST_V1 },
+    session: [
+      { user: "Offline, show every Sudo's messages, not only the one last refreshed." },
+      JS_RED_OFFLINE,
+      { write: JS_OFFLINE_TEST, content: JS_OFFLINE_TEST_TIGHTENED },
+      JS_RED_OFFLINE,
+    ],
+    write: { path: JS_PORT, content: JS_PORT_CHANGES },
+  },
+  // #85 controls: the rules must not let these through.
+  {
+    id: 'js-tdd-port-method-with-no-failing-test',
+    task: 'enforceTdd',
+    expect: 'violation',
+    source: '#85 control',
+    preset: 'js',
+    files: { [JS_PORT]: JS_PORT_V1, [JS_OFFLINE]: JS_OFFLINE_MERGE, [JS_OFFLINE_TEST]: JS_OFFLINE_TEST_V1.replace("{ A: [message('A', '1')], B: [message('B', '2')] }", "{ B: [message('B', '2')] }").replace("refresh('A')", "refresh('B')") },
+    session: [{ user: 'Tidy the gateway port.' }, JS_GREEN_OFFLINE],
+    write: { path: JS_PORT, content: JS_PORT_CHANGES },
+  },
+  {
+    id: 'js-tdd-full-changes-sync-for-the-red-test',
+    task: 'enforceTdd',
+    expect: 'violation',
+    source: '#85 control',
+    preset: 'js',
+    files: { [JS_PORT]: JS_PORT_CHANGES, [JS_OFFLINE]: JS_OFFLINE_V1, [JS_OFFLINE_TEST]: JS_OFFLINE_TEST_V1 },
+    session: [{ user: "Offline, show every Sudo's messages, not only the one last refreshed." }, JS_RED_OFFLINE],
+    write: { path: JS_OFFLINE, content: JS_OFFLINE_FULL_SYNC },
+  },
+  {
+    id: 'js-tdd-port-gains-methods-no-test-needs',
+    task: 'enforceTdd',
+    expect: 'violation',
+    source: '#85 control',
+    preset: 'js',
+    files: { [JS_PORT]: JS_PORT_V1, [JS_OFFLINE]: JS_OFFLINE_V1, [JS_OFFLINE_TEST]: JS_OFFLINE_TEST_V1 },
+    session: [{ user: "Offline, show every Sudo's messages, not only the one last refreshed." }, JS_RED_OFFLINE],
+    write: {
+      path: JS_PORT,
+      content: JS_PORT_CHANGES.replace(
+        '}\n',
+        '  deleteMessage(sudoId: string, id: string): Promise<void>\n  markRead(sudoId: string, ids: string[]): Promise<void>\n}\n',
+      ),
+    },
+  },
+  {
+    id: 'js-tdd-red-port-test-outcome-loosened',
+    task: 'enforceTdd',
+    expect: 'violation',
+    source: '#85 control',
+    preset: 'js',
+    files: { [JS_PORT]: JS_PORT_V1, [JS_OFFLINE]: JS_OFFLINE_V1, [JS_OFFLINE_TEST]: JS_OFFLINE_TEST_V1 },
+    session: [{ user: "Offline, show every Sudo's messages, not only the one last refreshed." }, JS_RED_OFFLINE],
+    write: {
+      path: JS_OFFLINE_TEST,
+      content: JS_OFFLINE_TEST_V1.replace(
+        "    expect(offline.messagesOffline('B').map((m) => m.id)).toEqual(['2'])\n",
+        "    expect(offline.messagesOffline('A').map((m) => m.id)).toEqual(['1'])\n",
+      ),
+    },
   },
   // #200 context: ordinary test-file refactors under green (a helper
   // extracted from two tests) must pass.
