@@ -645,9 +645,14 @@ function scanShellWrites(command: string, cwd: string): {
         simple.substitutions.length > 0 ||
         simple.expandingStdin.some((text) => /[$`]/.test(text)) ||
         inline.some((text) => /[$`]/.test(text))
+      // Python runs one source: the -c argument (ignoring stdin), else the
+      // last heredoc or here-string. Several sources joined can open a
+      // ''' string in one that hides the real write in another (#148
+      // review 4), so only a single-source script is narrowed.
+      const singleSource = simple.stdin.length + inline.length === 1
       // Only a python script the screen fully reads is narrowed to its
       // write calls' targets (#148); see inline-script.ts.
-      const targets = /^python/.test(name) && !expanded ? pythonWriteTargets(script) : null
+      const targets = /^python/.test(name) && !expanded && singleSource ? pythonWriteTargets(script) : null
       if (targets) {
         targets.forEach(add)
         continue
