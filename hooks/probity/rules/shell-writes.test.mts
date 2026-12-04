@@ -3,7 +3,7 @@
 // every content rule, so a command that writes a path some files-scoped
 // block covers is denied with a redirect to the write tool.
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -312,4 +312,74 @@ test('blocks a directory with a binary-looking name (#223)', async () => {
 test('a tee to several binary-named paths is still screened (#223)', async () => {
   const { kind } = assetTree()
   assert.equal(await kind('echo x | tee /tmp/elsewhere.log src/b.png'), 'violation')
+})
+
+// Issue #221: a symlink at an excluded path can point at an in-scope file,
+// and a write through it lands there. The screen judges each path where it
+// really lands. The project is a temp dir as mkdtemp names it (on macOS
+// under /var, a symlink to /private/var), so the root's own spelling is
+// exercised too.
+function linkTree() {
+  const root = mkdtempSync(join(tmpdir(), 'probity-links-'))
+  const outside = mkdtempSync(join(tmpdir(), 'probity-outside-'))
+  mkdirSync(join(root, 'src/core'), { recursive: true })
+  mkdirSync(join(root, 'src/build'), { recursive: true })
+  mkdirSync(join(root, 'spikes'), { recursive: true })
+  writeFileSync(join(root, 'src/core/Foo.kt'), 'class Foo\n')
+  writeFileSync(join(root, 'src/build/gen.kt'), 'class Gen\n')
+  writeFileSync(join(outside, 'notes.txt'), 'x\n')
+  writeFileSync(join(outside, 'pic.png'), 'bytes')
+  symlinkSync('../core/Foo.kt', join(root, 'src/build/a.png'))
+  symlinkSync('a.png', join(root, 'src/build/b.txt'))
+  symlinkSync('../core/New.kt', join(root, 'src/build/new.png'))
+  symlinkSync('../core', join(root, 'src/build/gen-dir'))
+  symlinkSync('../src/core/Foo.kt', join(root, 'spikes/Foo.kt'))
+  symlinkSync(join(outside, 'notes.txt'), join(root, 'src/build/out.txt'))
+  symlinkSync(join(outside, 'notes.txt'), join(root, 'src/core/Link.kt'))
+  const screen = forbidShellWritesToScopedFiles({ root, scopes: [['src/**', '!**/build/**', '!spikes/**']] })
+  const judge = async (command: string) => screen({ kind: 'command', command })
+  return { root, outside, judge }
+}
+
+async function blockedAs(judge: (command: string) => Promise<{ kind: string }>, command: string, path: string) {
+  const result = await judge(command)
+  assert.equal(result.kind, 'violation', command)
+  assert.match((result as unknown as { reason: string }).reason, new RegExp(`writes ${path.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`), command)
+}
+
+test('a shell write through an excluded symlink is judged as the in-scope file it lands on (#221)', async () => {
+  const { judge, outside } = linkTree()
+  await blockedAs(judge, 'echo x > src/build/a.png', 'src/core/Foo.kt')
+  await blockedAs(judge, 'echo x | tee -a src/build/a.png', 'src/core/Foo.kt')
+  await blockedAs(judge, 'echo x > spikes/Foo.kt', 'src/core/Foo.kt')
+  // A binary-named link is not a binary asset when it lands on source.
+  await blockedAs(judge, `cp ${outside}/pic.png src/build/a.png`, 'src/core/Foo.kt')
+})
+
+test('a plain excluded file is still excluded (#221)', async () => {
+  const { judge } = linkTree()
+  assert.equal((await judge('echo x > src/build/gen.kt')).kind, 'pass')
+  assert.equal((await judge("sed -i 's/a/b/' src/build/gen.kt")).kind, 'pass')
+})
+
+test('a symlink chain is followed to its end (#221)', async () => {
+  const { judge } = linkTree()
+  await blockedAs(judge, 'echo x >> src/build/b.txt', 'src/core/Foo.kt')
+})
+
+test('a dangling symlink is judged as the file a write through it would create (#221)', async () => {
+  const { judge } = linkTree()
+  await blockedAs(judge, 'echo x > src/build/new.png', 'src/core/New.kt')
+})
+
+test('a new file under a symlinked directory is judged where it lands (#221)', async () => {
+  const { judge, root } = linkTree()
+  await blockedAs(judge, 'echo x > src/build/gen-dir/New.kt', 'src/core/New.kt')
+  await blockedAs(judge, `echo x > ${root}/src/build/gen-dir/Foo.kt`, 'src/core/Foo.kt')
+})
+
+test('a link that lands outside the project keeps today\'s judgement (#221)', async () => {
+  const { judge } = linkTree()
+  assert.equal((await judge('echo x > src/build/out.txt')).kind, 'pass', 'excluded link to an outside file')
+  await blockedAs(judge, 'echo x > src/core/Link.kt', 'src/core/Link.kt')
 })

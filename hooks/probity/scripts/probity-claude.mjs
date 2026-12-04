@@ -310,24 +310,62 @@ export function probityDirectory(payload, projectDir) {
 }
 
 /**
- * `shellWritePaths` from the package's shell-write screen: the
- * TypeScript source when it is there (this repository, loaded through
- * jiti, as Probity loads configs), else the built module an installed
- * package ships. Null when neither loads.
+ * A module of the package's rules: the TypeScript source when it is
+ * there (this repository, loaded through jiti, as Probity loads
+ * configs), else the built module an installed package ships. Null when
+ * neither loads.
  */
-async function loadShellWritePaths() {
-  const source = fileURLToPath(new URL('../rules/shell-writes.ts', import.meta.url))
-  const built = new URL('../dist/rules/shell-writes.js', import.meta.url)
+async function loadRulesModule(name) {
+  const source = fileURLToPath(new URL(`../rules/${name}.ts`, import.meta.url))
+  const built = new URL(`../dist/rules/${name}.js`, import.meta.url)
   try {
     if (existsSync(source)) {
       const { createJiti } = await import('jiti')
-      return (await createJiti(import.meta.url).import(source)).shellWritePaths ?? null
+      return await createJiti(import.meta.url).import(source)
     }
-    if (existsSync(fileURLToPath(built))) return (await import(built.href)).shellWritePaths ?? null
+    if (existsSync(fileURLToPath(built))) return await import(built.href)
   } catch {
-    // Without the parser, Probity still runs in workDir as before.
+    // Without it, Probity still runs as before.
   }
   return null
+}
+
+/** `shellWritePaths` from the package's shell-write screen, or null. */
+async function loadShellWritePaths() {
+  return (await loadRulesModule('shell-writes'))?.shellWritePaths ?? null
+}
+
+/**
+ * The stdin to hand Probity with a tool write's `file_path` (or
+ * `notebook_path`) replaced by where the write really lands, when that
+ * is inside `root` (issue #221). Probity matches the path against the
+ * `files` globs as written, so a symlink at an excluded path stood in
+ * for the in-scope file it points at. A landing outside `root`, a path
+ * that lands where it says, and input that isn't a JSON payload pass
+ * through unchanged. `landedWithin` is rules/landing.ts's.
+ */
+export function landedInput(input, root, landedWithin) {
+  let payload
+  try {
+    payload = JSON.parse(input)
+  } catch {
+    return input
+  }
+  const toolInput = payload?.tool_input
+  if (!toolInput || typeof toolInput !== 'object') return input
+  const base = typeof payload.cwd === 'string' && isAbsolute(payload.cwd) ? payload.cwd : root
+  let changed = false
+  const next = { ...toolInput }
+  for (const key of ['file_path', 'notebook_path']) {
+    const file = toolInput[key]
+    if (typeof file !== 'string' || file === '') continue
+    const absolute = isAbsolute(file) ? file : resolve(base, file)
+    const landed = landedWithin(root, absolute)
+    if (landed === absolute) continue
+    next[key] = landed
+    changed = true
+  }
+  return changed ? JSON.stringify({ ...payload, tool_input: next }) : input
 }
 
 /**
@@ -577,6 +615,11 @@ async function main() {
   }
   const projectDir = process.cwd()
   const workDir = probityDirectory(payload, projectDir) ?? projectDir
+  // A tool write is judged, config guard included, where it lands (#221).
+  const toolFile = [payload?.tool_input?.file_path, payload?.tool_input?.notebook_path].some((value) => typeof value === 'string')
+  const landedWithin = toolFile ? (await loadRulesModule('landing'))?.landedWithin : undefined
+  const judgedInput = landedWithin ? landedInput(input, workDir, landedWithin) : input
+  const judged = judgedInput === input ? payload : JSON.parse(judgedInput)
 
   // In-process config checks load the worktree's config too.
   const env = withPackageFallback(process.env, projectDir)
@@ -600,7 +643,7 @@ async function main() {
   // A crash here would exit non-zero, which Claude Code treats as
   // "proceed": when the check itself cannot run, leave it to Probity.
   const config = activeConfig(workDir, args)
-  if (targetsConfig(payload, config)) {
+  if (targetsConfig(judged, config)) {
     try {
       if (await configLoadError(probity.root, config)) {
         // Broken already: let the fix through to the normal permission flow.
@@ -608,7 +651,7 @@ async function main() {
         cleanup()
         process.exit(0)
       }
-      const after = afterState(payload, config)
+      const after = afterState(judged, config)
       const error = after === null ? null : await configLoadError(probity.root, config, after)
       if (error) {
         process.stdout.write(denyResponse(brokenEditReason(config, error)))
@@ -628,7 +671,7 @@ async function main() {
   // first deny stands; otherwise workDir's answer does.
   const shellWritePaths = payload?.tool_name === 'Bash' ? await loadShellWritePaths() : null
   const dirs = [workDir, ...writtenTrees(payload, projectDir, workDir, shellWritePaths)]
-  const runs = await Promise.all(dirs.map((dir) => runProbity(probity.bin, args, dir, runEnv, input)))
+  const runs = await Promise.all(dirs.map((dir) => runProbity(probity.bin, args, dir, runEnv, judgedInput)))
   cleanup()
   const run = runs.find((candidate) => isDeny(candidate.stdout)) ?? runs[0]
   let stdout = run.stdout
