@@ -45,6 +45,14 @@
 - **Unchanged:** the shim's other reads already treat a missing file as new: `fs_append` judges the appended text alone, and an `insert` judges the inserted text. Rules read files through Probity, which reports a missing file as absent, not as an error.
 - **Migration:** `/probity-update` refreshes the vendored shim.
 
+
+**An inline script that only reads a covered file is not taken for a write** ([#148](https://github.com/JJChill/agent-skills/issues/148)). A heredoc like `python3 -I - <<'EOF'` that read a covered file with `open(path)` and wrote its output elsewhere was refused as "This shell command writes <file>, which Probity's content rules cover": once a script called any write API, every path it named counted as written.
+
+- **Now:** for python, node, bun, deno and ruby scripts, the paths their write calls target count, as does the command's own redirect. Write calls: `open` with a mode containing `w`, `a`, `x` or `+` (builtin, `io`, `codecs`, `Path.open`, `os.open` with write flags), `write_text`, `write_bytes`, `shutil` copies and moves, `os.replace`, `os.rename`, `os.remove`, `os.unlink`, `Path.unlink` and `Path.rename`; node's `writeFile`, `appendFile`, `createWriteStream`, `copyFile`, `rename`, `unlink`, `rm` and `open`; ruby's `File.write`, `File.open` with a write mode and `FileUtils` copies and moves. A target is read from a string literal, `Path('…')`, or a name assigned once to one of those. `open(path)`, `'r'`, `'rb'` and `read_text()` are reads.
+- **Still refused, with a new hint:** when a write's target or mode is computed (`sys.argv`, `os.path.join`, an f-string, a name assigned twice or bound by a loop, a mode in a variable), or the script is perl or php, every path it names still counts. The denial now says to read the file with the Read tool, or to copy it outside the covered paths and read the copy.
+- **Newly screened:** python scripts that only delete (`os.remove`, `os.unlink`, `Path.unlink`), write through `Path.open('w')`, or pass `open` a mode held in a variable, and node scripts that only call `fs.unlink(…)`. These used to pass unscreened.
+- **Migration:** none.
+
 ## 0.4.73
 
 **A directory named like a binary file no longer passes the shell-write screen** ([#223](https://github.com/JJChill/agent-skills/issues/223), a regression in 0.4.72 found by consuming-project's security review). 0.4.72 exempted any write target whose name ended in a binary extension, so `cp -R evil.png src/test/kotlin/`, `mkdir -p d.png && cp Foo.kt d.png`, or a `mv`/`rsync` of a directory named `*.png` put source files into content-ruled paths unjudged.
