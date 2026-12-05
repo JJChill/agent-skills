@@ -26,6 +26,8 @@ A `{ files, rules }` block's `files` list accepts `!`-prefixed globs as negation
 
 The KMP, Kotlin and JS presets take `excludeGlobs` (default `['spikes/**', '**/build/**']`), which appends a `!` negation for each glob to *every* files-scoped block the preset wires. A throwaway spike or generated build output is then never claimed by the TDD gate, the boundary rules or any other write-scoped rule, without hand-editing each block. It doesn't affect flat rules that aren't files-scoped (the commit gates). `excludeGlobs: []` turns it off.
 
+A path is matched where a write to it really lands: through a symlink (or a chain of them, or a symlinked directory), the file it points at, when that is inside the project. A link at an excluded path that points at an in-scope file is judged as that file, by the shell-write screen and, for Edit and Write calls through `probity-claude` (Claude Code and the Kiro shim), by every rule. A link that lands outside the project is matched as written.
+
 ## Adapters only an app can exercise (`harnessGlobs`)
 
 Some adapters can't be tested in a plain test process. The iOS Keychain, for one, refuses an unsigned Kotlin/Native simulator test (errSecNotAvailable), so a Keychain adapter's real behaviour only shows inside a signed app. A project then runs a shared contract in a device harness app that logs the names of the checks that fail ([#94](https://github.com/JJChill/agent-skills/issues/94)). The KMP and Kotlin presets support that loop:

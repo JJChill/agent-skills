@@ -4,6 +4,7 @@ import { basename, isAbsolute, join, posix, relative, resolve } from 'node:path'
 import type { Action, RuleEntry, RuleResult } from '@nizos/probity'
 import type { Rule } from '@nizos/probity'
 
+import { landedWithin } from './landing.js'
 import { buildMatcher, isRuleBlock } from './scoping.js'
 
 /**
@@ -602,7 +603,9 @@ function within(base: string, absolute: string): string | undefined {
  * The `root`-relative POSIX paths a shell command run in `cwd` (default:
  * `root`) writes inside `root`; see {@link shellWritePaths}. A path under
  * a worktree the command creates counts relative to that worktree's
- * root, since it is a checkout of the same repository (issue #101).
+ * root, since it is a checkout of the same repository (issue #101). A
+ * path counts where it lands: through a symlink, the file it points at,
+ * when that is inside `root` (issue #221).
  */
 export function shellWriteTargets(command: string, root: string, cwd: string = root): string[] {
   return scanShellTargets(command, root, cwd).targets
@@ -614,10 +617,13 @@ function scanShellTargets(command: string, root: string, cwd: string): { targets
   const inside: string[] = []
   const assetTargets = new Set<string>()
   for (const absolute of paths) {
-    const rel = within(root, absolute) ?? worktrees.map((tree) => within(tree, absolute)).find(Boolean)
+    // Judged where the write lands (#221): a symlink at an excluded path
+    // can point at an in-scope file.
+    const landed = landedWithin(root, absolute)
+    const rel = within(root, landed) ?? worktrees.map((tree) => within(tree, absolute)).find(Boolean)
     if (!rel) continue
     inside.push(rel)
-    if (assets.has(absolute)) assetTargets.add(rel)
+    if (assets.has(absolute) && BINARY_ASSET.test(landed)) assetTargets.add(rel)
   }
   return { targets: [...new Set(inside)], assets: assetTargets }
 }
