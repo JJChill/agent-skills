@@ -192,3 +192,110 @@ test('the extraction judge call is labelled as its own judging task', async () =
   await withJudgeTask('enforceTdd', () => s.rule(s.action, ctx))
   assert.deepEqual(tasks, ['extractionUnderGreen'])
 })
+
+// Issue #226 (mysudo-core-sdk #755): a failing use-case test referenced a new
+// fixture, FakeSpeechModelGateway, and the compile failed. A compile-only task
+// (compileTestKotlinJvm) is not a matching test run, so the wrapper saw the
+// older green, asked the extraction judge whether the new fixture was a move,
+// and blocked its TODO() stub as "new behavior". A new file declaring a class
+// the latest compile red reported unresolved is scaffolding for that red: the
+// TDD judge, which authorises a TODO() placeholder after a compile red, decides.
+async function kotlinExtraction(history: SessionEvent[], content: string) {
+  const { kotlinGreenRunOptions, kotlinUnresolvedReferences, KOTLIN_PRODUCTION_SOURCE_PATTERN, KOTLIN_TEST_SOURCE_PATTERN } =
+    await import('./kotlin.ts')
+  const port = '/repo/core/src/commonMain/kotlin/app/SpeechModelGateway.kt'
+  let wrappedCalls = 0
+  let judged = 0
+  const wrapped: Rule = async function enforceKotlinTdd() {
+    wrappedCalls++
+    return { kind: 'pass', reason: 'TODO() placeholder after a compile red' }
+  }
+  const ctx = {
+    history: async () => [read(port), ...history],
+    readFile: async (path: string) =>
+      path === port
+        ? { kind: 'present', content: 'interface SpeechModelGateway {\n    suspend fun transcribe(audio: ByteArray): String\n}\n' }
+        : { kind: 'absent' },
+    agent: {
+      reason: async () => {
+        judged++
+        return { kind: 'violation', reason: 'A new implementation of SpeechModelGateway, not moved logic: transcribe throws NotImplementedError. Finding: new behavior' }
+      },
+    },
+  } as unknown as RuleContext
+  const rule = withExtractionUnderGreen(wrapped, {
+    ...kotlinGreenRunOptions(),
+    unresolvedReferences: kotlinUnresolvedReferences,
+    productionPattern: KOTLIN_PRODUCTION_SOURCE_PATTERN,
+    testPattern: KOTLIN_TEST_SOURCE_PATTERN,
+  })
+  const result = await rule(
+    { kind: 'write', path: '/repo/testfixtures/src/commonMain/kotlin/app/FakeSpeechModelGateway.kt', content },
+    ctx,
+  )
+  return { result, judged, wrappedCalls }
+}
+
+const FAKE_STUB =
+  'package app\n\n/** A new fake for the failing TranscribeUseCaseTest. */\n' +
+  'class FakeSpeechModelGateway : SpeechModelGateway {\n    override suspend fun transcribe(audio: ByteArray): String = TODO()\n}\n'
+const COMPILE_COMMAND = './gradlew :feature:speech:compileTestKotlinJvm'
+const compileOutput = (name: string, k1 = false) =>
+  '> Task :feature:speech:compileTestKotlinJvm FAILED\n' +
+  (k1
+    ? `e: /repo/feature/speech/src/commonTest/kotlin/app/TranscribeUseCaseTest.kt: (12, 23): Unresolved reference: ${name}\n`
+    : `e: file:///repo/feature/speech/src/commonTest/kotlin/app/TranscribeUseCaseTest.kt:12:23 Unresolved reference '${name}'.\n`) +
+  'BUILD FAILED in 4s'
+const compileRed = (name: string, k1 = false): SessionEvent => ({
+  kind: 'command',
+  command: COMPILE_COMMAND,
+  output: compileOutput(name, k1),
+})
+
+test('a new class the latest compile red reported unresolved goes to the TDD judge, not the extraction judge', async () => {
+  const { result, judged, wrappedCalls } = await kotlinExtraction([green, compileRed('FakeSpeechModelGateway')], FAKE_STUB)
+  assert.equal(judged, 0, 'the extraction judge is not asked')
+  assert.equal(wrappedCalls, 1)
+  assert.equal(result.kind, 'pass')
+})
+
+test('the K1 compiler message "Unresolved reference: Name" counts too', async () => {
+  const { judged, wrappedCalls } = await kotlinExtraction([green, compileRed('FakeSpeechModelGateway', true)], FAKE_STUB)
+  assert.equal(judged, 0)
+  assert.equal(wrappedCalls, 1)
+})
+
+test('kotlinUnresolvedReferences reads both compiler formats from a Gradle run, and nothing else', async () => {
+  const { kotlinUnresolvedReferences } = await import('./kotlin.ts')
+  const output =
+    "e: file:///a/T.kt:1:2 Unresolved reference 'FakeClock'.\n" +
+    'e: /a/T.kt: (3, 4): Unresolved reference: FakeStore\n' +
+    'e: /a/T.kt: (5, 6): Type mismatch: inferred type is Int but String was expected\n'
+  assert.deepEqual(kotlinUnresolvedReferences(COMPILE_COMMAND, output).sort(), ['FakeClock', 'FakeStore'])
+  assert.deepEqual(kotlinUnresolvedReferences(COMPILE_COMMAND, 'BUILD SUCCESSFUL in 3s'), [])
+  // Text that only quotes a compiler message is not a compile red.
+  assert.deepEqual(kotlinUnresolvedReferences(`echo "${output}"`, output), [])
+})
+
+// Genuine moves keep the extraction check.
+test('a new file whose classes no compile red named is still judged as a move', async () => {
+  for (const [name, history] of [
+    ['no compile red', [green]],
+    ['the red named another class', [green, compileRed('FakeClock')]],
+    ['the red came before the last green', [compileRed('FakeSpeechModelGateway'), green]],
+  ] as const) {
+    const { result, judged, wrappedCalls } = await kotlinExtraction([...history], FAKE_STUB)
+    assert.equal(judged, 1, name)
+    assert.equal(wrappedCalls, 0, name)
+    assert.equal(result.kind, 'violation', name)
+    assert.match(result.kind === 'violation' ? result.reason : '', /moves existing code under green/, name)
+  }
+})
+
+test('a name in the compile red that the new file only mentions in a comment does not skip the move check', async () => {
+  const content =
+    '// Replaces class FakeSpeechModelGateway from the old module.\n' +
+    'class SpeechGatewayAdapter : SpeechModelGateway {\n    override suspend fun transcribe(audio: ByteArray): String = TODO()\n}\n'
+  const { judged } = await kotlinExtraction([green, compileRed('FakeSpeechModelGateway')], content)
+  assert.equal(judged, 1)
+})

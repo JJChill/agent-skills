@@ -64,6 +64,7 @@ import {
   KOTLIN_PRODUCTION_SOURCE_PATTERN,
   KOTLIN_TEST_SOURCE_PATTERN,
   kotlinGreenRunOptions,
+  kotlinUnresolvedReferences,
   MOCKING_LIBRARY_IMPORTS,
   requireGreenTestRun,
   withCharacterizationTest,
@@ -442,6 +443,7 @@ export function kmpRuleEntries(root: string, options: KmpPresetOptions = {}): Ru
               withKotlinFastPath(
                 withExtractionUnderGreen(enforceKotlinTdd(), {
                   ...kotlinGreenRunOptions(),
+                  unresolvedReferences: kotlinUnresolvedReferences,
                   productionPattern: KOTLIN_PRODUCTION_SOURCE_PATTERN,
                   testPattern: KOTLIN_TEST_SOURCE_PATTERN,
                 }),
