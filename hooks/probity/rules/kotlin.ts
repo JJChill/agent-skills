@@ -946,6 +946,29 @@ export function kotlinGreenRunOptions(command: RegExp = GRADLE_TEST_COMMAND): Gr
   }
 }
 
+// K2: `Unresolved reference 'Name'.`; K1: `Unresolved reference: Name`.
+const UNRESOLVED_REFERENCE = /\bUnresolved reference(?::\s*|\s+')([A-Za-z_][A-Za-z0-9_]*)/g
+
+/** One simple shell command that runs Gradle, whatever its tasks. */
+function isGradleInvocation(simpleCommand: string): boolean {
+  const words = simpleCommand.trim().split(/\s+/).filter(Boolean)
+  if (words[0] === 'env') words.shift()
+  while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]!)) words.shift()
+  return /^(?:\.\/|[\w./-]*\/)?gradlew?$/.test(words[0] ?? '')
+}
+
+/**
+ * The names a Gradle run's Kotlin compiler reported unresolved, for
+ * `withExtractionUnderGreen` (issue #226): a new file declaring one of
+ * them is scaffolding for that compile red, not a move. Any Gradle
+ * invocation counts, compile-only tasks included; other commands (an
+ * `echo` quoting a compiler message) report nothing.
+ */
+export function kotlinUnresolvedReferences(command: string, output: string): string[] {
+  if (!splitTopLevelCommands(command).some(isGradleInvocation)) return []
+  return [...new Set([...output.matchAll(UNRESOLVED_REFERENCE)].map((match) => match[1]!))]
+}
+
 const DEFAULT_GRADLE_GREEN_REASON =
   'Accepted Gradle verification tasks: test/test...Test, build, or check ' +
   '(including module-qualified tasks, allTests/jvmTest and Kotlin ' +
