@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+**The Kiro shim no longer lets a call through when its own run step fails** ([#213](https://github.com/JJChill/agent-skills/issues/213), [#216](https://github.com/JJChill/agent-skills/issues/216)). The step that runs Probity had no handler for an unexpected error: it exited 1 with nothing on stdout, and the shim blocked only on a timeout or a deny reason, so the call was allowed with no rule judging it. Known triggers: a non-numeric `PROBITY_KIRO_TIMEOUT_S`, a temp directory that can't be written, and a judge event with `"at": NaN` or `Infinity`.
+
+- **Now:** an error in the run step blocks the call with a reason naming the error, as a timeout does, and logs it as `shim-error`. The shim also blocks when Probity exits non-zero without a deny, which it used to allow. A call the shim doesn't need to judge (a read, or an event it can't parse) is still let through.
+- **`PROBITY_KIRO_TIMEOUT_S`** that isn't a number, is at or below 0, or is above 57 gives the 55 s default. kiro-cli 3.x lets a call through once its hook has run 60 s, and after the deadline the shim still needs a second or two to stop Probity (SIGTERM, up to 1 s, then SIGKILL) and write the log and the block reason.
+- **Judge events** whose `at` isn't a finite number are ignored.
+- **The shim log** directory (`<tmpdir>/probity-kiro-judge`) is created with mode 0700 and used only when it is a real directory you own; the log file is never opened through a symlink. Another local user could otherwise create the directory first, or plant a symlink there, and have the shim append to a file of their choosing. A `PROBITY_KIRO_LOG` path must sit in a directory you own.
+- **Migration:** `/probity-update` refreshes the vendored shim. No config change.
+
 ## 0.4.73
 
 **A directory named like a binary file no longer passes the shell-write screen** ([#223](https://github.com/JJChill/agent-skills/issues/223), a regression in 0.4.72 found by mysudo-core's security review). 0.4.72 exempted any write target whose name ended in a binary extension, so `cp -R evil.png src/test/kotlin/`, `mkdir -p d.png && cp Foo.kt d.png`, or a `mv`/`rsync` of a directory named `*.png` put source files into content-ruled paths unjudged.
