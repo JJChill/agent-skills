@@ -5,6 +5,7 @@ import type { Action, RuleEntry, RuleResult } from '@nizos/probity'
 import type { Rule } from '@nizos/probity'
 
 import { landedWithin } from './landing.js'
+import { declaresEncoding, hasLoneCarriageReturn, pythonWriteTargets } from './inline-script.js'
 import { buildMatcher, isRuleBlock } from './scoping.js'
 
 /**
@@ -25,6 +26,12 @@ import { buildMatcher, isRuleBlock } from './scoping.js'
  * script file named on the command line (`python3 tool.py`), through
  * `find -exec`/`xargs`, or to a path computed at run time. Those still
  * pass; see hooks/PROBITY.md.
+ *
+ * An inline python script (`python3 - <<'EOF'`, `python3 -c`) the
+ * screen fully reads counts as writing only the paths its write calls
+ * target: a read of a covered file is not a write (#148). Any other
+ * script that calls a file-writing API counts every path it names, and
+ * the denial says how to read the file instead; see inline-script.ts.
  */
 
 const SEPARATORS = new Set([';', '&&', '||', '|', '|&', '&', '(', ')', '\n', ';;'])
@@ -57,9 +64,65 @@ const SCRIPT_WRITE_APIS = [
   // Perl, PHP
   /\bopen\s*\(?\s*(?:my\s+)?[$\w]+\s*,\s*['"]?\+?>/,
   /\bfile_put_contents\s*\(/,
+  // Python deletions, Path.open with a write mode, and an open whose
+  // mode is a name, which may hold a write mode (#148)
+  /\bos\.(?:remove|unlink)\s*\(/,
+  /\.unlink\s*\(/,
+  /\.open\s*\(\s*(?:mode\s*=\s*)?['"][^'"]*[wax+]/,
+  /\bopen\s*\([^,)]+,\s*(?:mode\s*=\s*)?[A-Za-z_]\w*\s*[,)]/,
 ]
 
 type Heredoc = { body: string; expands: boolean }
+
+/**
+ * Whether a python command's arguments run the inline text: `-c` (what
+ * follows is the script's argv), `-` or no operand at all (the script is
+ * stdin). A script path or `-m module` runs something else. `-W` and
+ * `-X` take a value (#148 review 5).
+ */
+function runsInlineScript(args: string[]): boolean {
+  for (let at = 0; at < args.length; at++) {
+    const arg = args[at]!
+    if (/^-[a-zA-Z]*c$/.test(arg) || arg === '-') return true
+    if (/^-[a-zA-Z]*m$/.test(arg)) return false
+    if (arg === '-W' || arg === '-X') at++
+    else if (!arg.startsWith('-')) return false
+  }
+  return true
+}
+
+/** Every run of path characters holding a `/` or `.`, with each of its
+ *  tails that still does (`+ACI-src/a.kt` yields `src/a.kt`). Runs over
+ *  1,024 characters are cut there. */
+function pathTails(script: string): string[] {
+  const found: string[] = []
+  for (const match of script.matchAll(/[\w./~-]+/g)) {
+    const run = match[0].slice(0, 1024)
+    for (let at = 0; at < run.length; at++) {
+      const tail = run.slice(at)
+      if (!/[/.]/.test(tail)) break
+      found.push(tail)
+    }
+  }
+  return found
+}
+
+/** Every quoted string in a script, read quote by quote (so an empty
+ *  `''` doesn't shift the pairing), escapes kept as written. */
+function quotedStrings(script: string): string[] {
+  const found: string[] = []
+  for (let i = 0; i < script.length; i++) {
+    const quote = script[i]!
+    if (quote !== "'" && quote !== '"' && quote !== '`') continue
+    let j = i + 1
+    for (; j < script.length && script[j] !== quote && script[j] !== '\n'; j++) {
+      if (script[j] === '\\') j++
+    }
+    if (j > i + 1) found.push(script.slice(i + 1, j))
+    i = j
+  }
+  return found
+}
 type Token = { kind: 'word'; text: string; heredoc?: Heredoc; substitutions: string[] } | { kind: 'op'; text: string }
 
 export type SimpleCommand = {
@@ -467,9 +530,17 @@ const WORKTREE_ADD_VALUE_FLAGS = new Set(['-b', '-B', '--reason'])
  * checkout of the same repository, which doesn't exist yet when the hook
  * runs.
  */
-function scanShellWrites(command: string, cwd: string): { paths: string[]; worktrees: string[]; assets: Set<string> } {
+function scanShellWrites(command: string, cwd: string): {
+  paths: string[]
+  worktrees: string[]
+  assets: Set<string>
+  /** Paths counted only because a script whose write target the text
+   *  doesn't show names them (#148). */
+  guessed: Set<string>
+} {
   const vars = new Map<string, string[]>()
   const found: string[] = []
+  const guessed = new Set<string>()
   // A binary-named path is a binary asset only when every write to it
   // is known to put one file there (#223): a redirect, or a copy whose
   // sources are all binary-named regular files. A directory named
@@ -584,14 +655,47 @@ function scanShellWrites(command: string, cwd: string): { paths: string[]; workt
       const inline = args.flatMap((arg, at) => (/^-[a-zA-Z]*[ce]$/.test(arg) ? [args[at + 1] ?? ''] : []))
       const script = [...simple.stdin, ...inline].join('\n')
       if (!SCRIPT_WRITE_APIS.some((api) => api.test(script))) continue
+      // Text the shell expands (an unquoted heredoc, a here-string, a -c
+      // argument) can turn into code python runs and the screen never
+      // reads (#148 review 2).
+      const expanded =
+        simple.substitutions.length > 0 ||
+        simple.expandingStdin.some((text) => /[$`]/.test(text)) ||
+        inline.some((text) => /[$`]/.test(text))
+      // Python runs one source: the -c argument (ignoring stdin), else the
+      // last heredoc or here-string. Several sources joined can open a
+      // ''' string in one that hides the real write in another (#148
+      // review 4), so only a single-source script is narrowed.
+      const singleSource = simple.stdin.length + inline.length === 1
+      // And only text python runs (#148 review 5): with a `<` input file, a
+      // pipe into it, or a script or module operand, python runs something
+      // the screen can't see.
+      const runsInline = !simple.inputFiles.length && !simple.pipedFrom && runsInlineScript(args)
+      // Only a python script the screen fully reads is narrowed to its
+      // write calls' targets (#148); see inline-script.ts.
+      const targets = /^python/.test(name) && !expanded && singleSource && runsInline ? pythonWriteTargets(script) : null
+      if (targets) {
+        targets.forEach(add)
+        continue
+      }
+      // The write target isn't in the text: every path the script names
+      // counts, and the denial says how to read a covered file instead.
+      const before = found.length
       for (const literal of script.matchAll(/(['"])([^'"\n]+)\1/g)) add(literal[2]!)
+      quotedStrings(script).forEach(add)
+      // When python or the shell may not run the text as written (a
+      // utf-7 comment, a `$(…)` that prints code), a path can appear
+      // unquoted or with a prefix: count every path-like run, and each
+      // of its tails.
+      if (expanded || declaresEncoding(script) || hasLoneCarriageReturn(script)) pathTails(script).forEach(add)
       args.filter((arg) => !arg.startsWith('-') && !inline.includes(arg)).forEach(add)
       for (const values of vars.values()) values.forEach(add)
+      for (const path of found.slice(before)) guessed.add(path)
     }
   }
   const assets = new Set([...assetWrites].filter((path) =>
     BINARY_ASSET.test(path) && !otherWrites.has(path) && !isDirectory(path)))
-  return { paths: [...new Set(found)], worktrees, assets }
+  return { paths: [...new Set(found)], worktrees, assets, guessed }
 }
 
 function within(base: string, absolute: string): string | undefined {
@@ -611,11 +715,17 @@ export function shellWriteTargets(command: string, root: string, cwd: string = r
   return scanShellTargets(command, root, cwd).targets
 }
 
-/** {@link shellWriteTargets}, plus which of them are binary assets (#219, #223). */
-function scanShellTargets(command: string, root: string, cwd: string): { targets: string[]; assets: Set<string> } {
-  const { paths, worktrees, assets } = scanShellWrites(command, cwd)
+/** {@link shellWriteTargets}, plus which of them are binary assets (#219, #223)
+ *  and which a script only names (#148). */
+function scanShellTargets(command: string, root: string, cwd: string): {
+  targets: string[]
+  assets: Set<string>
+  guessed: Set<string>
+} {
+  const { paths, worktrees, assets, guessed } = scanShellWrites(command, cwd)
   const inside: string[] = []
   const assetTargets = new Set<string>()
+  const guessedTargets = new Set<string>()
   for (const absolute of paths) {
     // Judged where the write lands (#221): a symlink at an excluded path
     // can point at an in-scope file.
@@ -624,8 +734,9 @@ function scanShellTargets(command: string, root: string, cwd: string): { targets
     if (!rel) continue
     inside.push(rel)
     if (assets.has(absolute) && BINARY_ASSET.test(landed)) assetTargets.add(rel)
+    if (guessed.has(absolute)) guessedTargets.add(rel)
   }
-  return { targets: [...new Set(inside)], assets: assetTargets }
+  return { targets: [...new Set(inside)], assets: assetTargets, guessed: guessedTargets }
 }
 
 /** The directory a command runs in: the hook's `PROBITY_SESSION_CWD` when absolute, else `root`. */
@@ -658,11 +769,12 @@ export function forbidShellWritesToScopedFiles(options: {
   const matchers = options.scopes.map((globs) => buildMatcher(globs))
   return function forbidShellWritesToScopedFiles(action: Action): RuleResult {
     if (action.kind !== 'command') return { kind: 'pass' }
-    const { targets, assets } = scanShellTargets(action.command, root, sessionCwd(root))
+    const { targets, assets, guessed } = scanShellTargets(action.command, root, sessionCwd(root))
     const scoped = targets.filter((path) =>
       !assets.has(path) && matchers.some((matches) => matches(path) || matches(join(root, path))),
     )
     if (!scoped.length) return { kind: 'pass' }
+    const named = scoped.filter((path) => guessed.has(path))
     return {
       kind: 'violation',
       reason:
@@ -670,7 +782,12 @@ export function forbidShellWritesToScopedFiles(options: {
         'content rules cover. A file changed from the shell (a redirect, ' +
         'sed -i, perl -i, tee, cp/mv, a patch, or a python/node/ruby ' +
         'script) skips those rules. Make the change with the Edit or ' +
-        'Write tool (in Kiro, the write tool) so the rules can judge it.',
+        'Write tool (in Kiro, the write tool) so the rules can judge it.' +
+        (named.length
+          ? ` Probity can't tell from the script which files it writes, so every path it names counts as written. ` +
+            `If it only reads ${named.join(', ')}, read that with the Read tool, or copy it outside ` +
+            'the covered paths first (cp to /tmp) and have the script read the copy.'
+          : ''),
     }
   }
 }
