@@ -107,6 +107,16 @@ with tempfile.TemporaryDirectory() as tmp:
     res, payload = shim("edit_code", {"path": path})
     check("a write tool the shim can't translate is blocked", res.returncode == 2 and payload is None and "can't judge" in res.stderr, res.stderr)
 
+    # #230: an edit to a file not on disk yet is blocked by the shim, with a
+    # reason that says so, rather than by Probity as an invalid payload.
+    os.environ["PROBITY_KIRO_EDIT_WAIT_S"] = "0.2"
+    try:
+        res, payload = shim("str_replace", {"path": str(project / "build" / "lag.txt"), "oldStr": "a", "newStr": "b"})
+    finally:
+        del os.environ["PROBITY_KIRO_EDIT_WAIT_S"]
+    check("an edit to a file not on disk yet is blocked with a plain reason, without asking Probity",
+          res.returncode == 2 and payload is None and "isn't on disk yet" in res.stderr, res.stderr)
+
     # kiro-cli 3.x drops an agent hook's timeout_ms and lets a call through
     # when the hook runs past 60 s; the shim blocks before that.
     (bin_dir / "probity-claude").write_text("#!/bin/sh\nsleep 5\n")
