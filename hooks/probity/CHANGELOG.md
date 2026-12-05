@@ -38,6 +38,13 @@
 - **Not measured yet:** no judge was run for this change. `npm test` checks only that each case reaches the `enforceTdd` judge. The live before-and-after measurement is for the owner: `npm run eval:judge -- --judge claude --model claude-opus-5-5 --repeat 5 --show leaks` on this change, and again with the three rules taken out of `JS_TDD_ADDENDUM` for the before numbers (the cases don't exist in 0.4.73).
 - **Migration:** none.
 
+**The Kiro shim says plainly when an edit's file isn't on disk yet, after waiting briefly for it** ([#230](https://github.com/JJChill/agent-skills/issues/230)). In a mysudo-core-sdk Kiro 3.8.1 session, an edit to a file a shell `printf` had just created was denied as "invalid hook payload: could not read /tmp/780-lag/a.txt: ENOENT". A second edit, under `ui/features/email/build/`, was denied the same way. Neither file is in any rule's scope.
+
+- **Why:** Probity's claude-code adapter judges an Edit by reading the file and applying the replacement (`applyEdit` in `@nizos/probity`), and refuses an edit it can't read before any rule or scope applies. Under Kiro the file can still be on its way. Kiro's write tool returns before its write reaches disk (mysudo-core-sdk #780). The shim log also shows each denied edit hooked in the same second as a shell call of the same turn, so a command creating the file may not have run yet.
+- **Now:** for a `str_replace` (or a 2.x `strReplace`) whose file isn't on disk, the shim waits up to 2 s for it (`PROBITY_KIRO_EDIT_WAIT_S`, at most 5). A file that lands in that time is judged as usual. One that doesn't is still blocked, since the text the edit changes can't be judged. The reason now says the file isn't on disk yet, and suggests retrying once it exists or writing the whole file with `fs_write`.
+- **Unchanged:** the shim's other reads already treat a missing file as new: `fs_append` judges the appended text alone, and an `insert` judges the inserted text. Rules read files through Probity, which reports a missing file as absent, not as an error.
+- **Migration:** `/probity-update` refreshes the vendored shim.
+
 ## 0.4.73
 
 **A directory named like a binary file no longer passes the shell-write screen** ([#223](https://github.com/JJChill/agent-skills/issues/223), a regression in 0.4.72 found by mysudo-core's security review). 0.4.72 exempted any write target whose name ended in a binary extension, so `cp -R evil.png src/test/kotlin/`, `mkdir -p d.png && cp Foo.kt d.png`, or a `mv`/`rsync` of a directory named `*.png` put source files into content-ruled paths unjudged.

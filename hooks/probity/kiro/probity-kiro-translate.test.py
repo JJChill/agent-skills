@@ -230,6 +230,68 @@ with tempfile.TemporaryDirectory() as home:
             os.environ["HOME"] = old_home
     check("the event's session_id wins over KIRO_SESSION_ID (a subagent's own history)", found.endswith("sess_child/messages.jsonl"))
 
+
+# #230: Probity judges an Edit by reading the file and applying the
+# replacement (apply-edit.js), so an edit to a file not on disk yet (a
+# Kiro write still landing, #780, or a command in the same turn that
+# creates it) was denied as "invalid hook payload: could not read …:
+# ENOENT", even for a file no rule covers. The shim waits briefly for the
+# file, then blocks with a reason that says what happened.
+def event_with_code(event):
+    old_in, old_out = sys.stdin, sys.stdout
+    sys.stdin, sys.stdout = io.StringIO(json.dumps(event)), io.StringIO()
+    try:
+        code = translate.cmd_event()
+        return code, sys.stdout.getvalue()
+    finally:
+        sys.stdin, sys.stdout = old_in, old_out
+
+
+import threading
+import time
+
+os.environ["PROBITY_KIRO_EDIT_WAIT_S"] = "0.3"
+with tempfile.TemporaryDirectory() as d:
+    missing = os.path.join(d, "build", "lag.txt")
+    for event in (
+        {"tool_name": "str_replace", "tool_input": {"path": missing, "oldStr": "a", "newStr": "b"}, "cwd": d},
+        {"tool_name": "fs_write", "tool_input": {"command": "strReplace", "path": missing, "oldStr": "a", "newStr": "b"}, "cwd": d},
+        {"tool_name": "str_replace", "tool_input": {"path": "build/lag.txt", "oldStr": "a", "newStr": "b"}, "cwd": d},
+    ):
+        started = time.monotonic()
+        code, out = event_with_code(event)
+        waited = time.monotonic() - started
+        check(f"an edit to a file not on disk is blocked with a plain reason ({event['tool_name']}, {event['tool_input']['path']})",
+              code == 2 and "isn't on disk yet" in out and "lag.txt" in out and "fs_write" in out)
+        check("...after waiting for it, but not much longer", 0.25 <= waited < 1.5)
+
+    # A file that lands during the wait is judged as usual.
+    late = os.path.join(d, "late.txt")
+    os.environ["PROBITY_KIRO_EDIT_WAIT_S"] = "2"
+
+    def land():
+        time.sleep(0.2)
+        with open(late, "w") as handle:
+            handle.write("a\n")
+
+    writer = threading.Thread(target=land)
+    writer.start()
+    code, out = event_with_code({"tool_name": "str_replace", "tool_input": {"path": late, "oldStr": "a", "newStr": "b"}, "cwd": d})
+    writer.join()
+    payload = json.loads(out) if code == 0 and out else {}
+    check("an edit to a file that lands during the wait is translated as usual",
+          code == 0 and payload.get("tool_name") == "Edit" and payload["tool_input"]["file_path"] == late)
+
+    # An existing file isn't waited on.
+    started = time.monotonic()
+    code, out = event_with_code({"tool_name": "str_replace", "tool_input": {"path": late, "oldStr": "a", "newStr": "b"}, "cwd": d})
+    check("an edit to an existing file doesn't wait", code == 0 and time.monotonic() - started < 0.2)
+
+    for value, expected in (("", 2.0), ("soon", 2.0), ("-1", 0.0), ("0.5", 0.5), ("60", 5.0), ("nan", 2.0)):
+        os.environ["PROBITY_KIRO_EDIT_WAIT_S"] = value
+        check(f"PROBITY_KIRO_EDIT_WAIT_S={value!r} waits {expected} s", translate.edit_wait_seconds() == expected)
+del os.environ["PROBITY_KIRO_EDIT_WAIT_S"]
+
 if failures:
     print(f"\n{len(failures)} check(s) failed")
     raise SystemExit(1)
