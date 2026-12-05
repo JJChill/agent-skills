@@ -25,6 +25,19 @@
 - **Not added:** a refusal of `ln -s` from an excluded path to an in-scope file. Creating the link writes nothing, and every write through it is now judged as its target.
 - **Migration:** none; `probity-claude` and the screen ship in the package.
 
+
+**The JS/TS TDD judge gets the #80 rules** ([#85](https://github.com/JJChill/agent-skills/issues/85), JS/TS half). 0.4.18 gave the Kotlin/KMP judge three rules after #80, and 0.4.26 gave them to the Swift judge. The JS/TS judge (`JS_TDD_ADDENDUM`, used by `enforceJsTdd()` and the JS preset) still had none, so a TS project could hit the #80 failure: a new port method a red test needs denied as over-implementation, a store fix that was already tried proposed again, and tightening a red test called retrofitting.
+
+- **Now:** `JS_TDD_ADDENDUM` has the three rules, worded for TS interfaces, fakes and spies:
+  - **A port method can be the minimal green.** When no method of the interfaces the code under test depends on can deliver the data a test asserts, adding the one that can, its result type and the fake's implementation is the minimal green. The judge doesn't deny it over its signature (`since?: number`, an ignored cursor). The code behind it is still held to the test's assertions.
+  - **A tried route is ruled out.**
+  - **Tightening a red test is part of the red step; weakening it is denied.** As in the Swift wording, the added assertion may name a fake or port member that doesn't exist yet. The failure that follows (under vitest a `TypeError` or `undefined`, or a type-check error) doesn't replace the earlier assertion failure as the red.
+- **Eval cases:** eight JS cases in `evals/judge-cases.ts`, a TS replica of the #145 situation (a gateway interface that reads one Sudo at a time, a test expecting another Sudo's messages offline):
+  - must be allowed: the port method after the first red; the port method after the proposed store merge was written and the test still failed (the reported write); the red test tightened with a new spy member; the port method after the tightened test ran red;
+  - must stay denied: the port method with no failing test, after a green run; a full changes-feed sync (paging, stored cursor, deletions) for the red test; the port gaining two methods no test needs; the red test's asserted outcome replaced by one current code passes.
+- **Not measured yet:** no judge was run for this change. `npm test` checks only that each case reaches the `enforceTdd` judge. The live before-and-after measurement is for the owner: `npm run eval:judge -- --judge claude --model claude-opus-5-5 --repeat 5 --show leaks` on this change, and again with the three rules taken out of `JS_TDD_ADDENDUM` for the before numbers (the cases don't exist in 0.4.73).
+- **Migration:** none.
+
 ## 0.4.73
 
 **A directory named like a binary file no longer passes the shell-write screen** ([#223](https://github.com/JJChill/agent-skills/issues/223), a regression in 0.4.72 found by consuming-project's security review). 0.4.72 exempted any write target whose name ended in a binary extension, so `cp -R evil.png src/test/kotlin/`, `mkdir -p d.png && cp Foo.kt d.png`, or a `mv`/`rsync` of a directory named `*.png` put source files into content-ruled paths unjudged.
