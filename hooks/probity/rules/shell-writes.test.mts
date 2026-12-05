@@ -383,3 +383,287 @@ test('a link that lands outside the project keeps today\'s judgement (#221)', as
   assert.equal((await judge('echo x > src/build/out.txt')).kind, 'pass', 'excluded link to an outside file')
   await blockedAs(judge, 'echo x > src/core/Link.kt', 'src/core/Link.kt')
 })
+
+// Issue #148: an inline script that read a covered file and wrote somewhere
+// else was refused as a write to the covered file, because every path a
+// script with any write call named counted as written. Now the write calls'
+// own targets count, when the script text shows them.
+const FEATURE = 'src/features/login.feature'
+const heredoc = (...lines: string[]) => ["python3 -I - <<'EOF'", ...lines, 'EOF'].join('\n')
+
+test('an inline script that only reads a covered file and writes elsewhere is allowed (#148)', async () => {
+  for (const read of [
+    `text = open('${FEATURE}').read()`,
+    `text = open('${FEATURE}', 'r').read()`,
+    `text = open('${FEATURE}', 'rb').read().decode()`,
+    `text = open('${FEATURE}', mode='r', encoding='utf-8').read()`,
+    `text = open('${FEATURE}', encoding='utf-8', errors='replace').read()`,
+    `from pathlib import Path\ntext = Path('${FEATURE}').read_text()`,
+    `from pathlib import Path\nsrc = Path('${FEATURE}')\nwith src.open() as f:\n    text = f.read()`,
+  ]) {
+    await assertAllowed(heredoc('import json', read, "with open('/tmp/scenarios.json', 'w') as out:", '    json.dump(text.splitlines(), out)'))
+  }
+  await assertAllowed(heredoc(`text = open('${FEATURE}').read()`, "out = '/tmp/copy.feature'", "open(out, 'w').write(text)"))
+  await assertAllowed(heredoc(`text = open('${FEATURE}').read()`, "print(text.upper(), file=open('/tmp/a.txt', 'a'))"))
+  await assertAllowed(heredoc('import json, re', `text = open('${FEATURE}').read()`,
+    "names = re.findall(r'Scenario: (.*)', text)", "json.dump(sorted(names), open('/tmp/names.json', 'w'), indent=2)"))
+  await assertAllowed(`python3 -c "print(1)\nopen('/tmp/a', 'w').write(open('${FEATURE}').read())"`)
+})
+
+// #148 review: node and ruby scripts are never narrowed, so a script that
+// reads a covered file and writes elsewhere is still refused, with the hint.
+test('a node or ruby script that writes anything still counts every path it names (#148 review)', async () => {
+  for (const command of [
+    `node -e "const fs = require('fs'); fs.writeFileSync('/tmp/a.txt', fs.readFileSync('src/a.ts', 'utf8'))"`,
+    `ruby -e "File.write('/tmp/a.txt', File.read('src/a.rb'))"`,
+  ]) {
+    const result = await verdict(command)
+    assert.equal(result.kind, 'violation', command)
+    assert.match((result as { reason: string }).reason, /Read tool/, command)
+  }
+})
+
+test('each script write call to a covered file is still refused (#148)', async () => {
+  const python: string[] = [
+    `open('${FEATURE}', 'w').write(text)`,
+    `open('${FEATURE}', 'a').write(text)`,
+    `open('${FEATURE}', 'x').write(text)`,
+    `open('${FEATURE}', 'r+').write(text)`,
+    `open('${FEATURE}', mode='wb').write(text.encode())`,
+    `import io\nio.open('${FEATURE}', 'w').write(text)`,
+    `from pathlib import Path\nPath('${FEATURE}').write_text(text)`,
+    `from pathlib import Path\nPath('${FEATURE}').write_bytes(text.encode())`,
+    `from pathlib import Path\nwith Path('${FEATURE}').open('w') as f:\n    f.write(text)`,
+    `import shutil\nshutil.copy('/tmp/new.feature', '${FEATURE}')`,
+    `import shutil\nshutil.copyfile('/tmp/new.feature', '${FEATURE}')`,
+    `import shutil\nshutil.move('${FEATURE}', '/tmp/old.feature')`,
+    `import os\nos.replace('/tmp/new.feature', '${FEATURE}')`,
+    `import os\nos.rename('${FEATURE}', '/tmp/old.feature')`,
+    `import os\nos.remove('${FEATURE}')`,
+    `import os\nos.unlink('${FEATURE}')`,
+    `from pathlib import Path\nPath('${FEATURE}').unlink()`,
+  ]
+  for (const write of python) {
+    await assertBlocked(heredoc("text = open('/tmp/notes.txt').read()", write), FEATURE)
+  }
+  for (const command of [
+    `node -e "const fs = require('fs'); fs.writeFileSync('src/a.ts', fs.readFileSync('/tmp/a', 'utf8'))"`,
+    `node -e "require('fs').appendFileSync('src/a.ts', 'x')"`,
+    `node -e "require('fs').renameSync('src/a.ts', '/tmp/a.ts')"`,
+    `node -e "require('fs').promises.writeFile('src/a.ts', 'x')"`,
+    `ruby -e "File.write('src/a.ts', File.read('/tmp/a'))"`,
+  ]) {
+    await assertBlocked(command, 'src/a.ts')
+  }
+  // The command's own redirect still counts.
+  await assertBlocked(heredoc(`print(open('${FEATURE}').read().upper())`).replace("- <<'EOF'", `- > ${FEATURE} <<'EOF'`), FEATURE)
+  await assertBlocked(`python3 -c "print(open('/tmp/x').read())" >> src/a.ts`, 'src/a.ts')
+})
+
+test('a script that reads one covered file and writes another names only the written one (#148)', async () => {
+  const result = await verdict(heredoc(`text = open('${FEATURE}').read()`, "open('src/features/copy.feature', 'w').write(text)"))
+  assert.equal(result.kind, 'violation')
+  const reason = (result as { reason: string }).reason
+  assert.match(reason, /src\/features\/copy\.feature/)
+  assert.doesNotMatch(reason, /login\.feature/)
+})
+
+test('a .feature file edited by a python heredoc is still refused (#148)', async () => {
+  await assertBlocked(heredoc(
+    'from pathlib import Path',
+    `p = Path('${FEATURE}')`,
+    "p.write_text(p.read_text().replace('Given a user', 'Given a signed-in user'))",
+  ), FEATURE)
+  await assertBlocked(heredoc(
+    `path = '${FEATURE}'`,
+    'with open(path) as f:',
+    '    text = f.read()',
+    "with open(path, 'w') as f:",
+    "    f.write(text.replace('Scenario:', 'Scenario Outline:'))",
+  ), FEATURE)
+})
+
+test('a script whose write target or mode the text does not show is still refused, naming the read route (#148)', async () => {
+  for (const command of [
+    heredoc(`text = open('${FEATURE}').read()`, "mode = 'w' if text else 'r'", `open('${FEATURE}', mode).write(text)`),
+    heredoc('import sys', `text = open('${FEATURE}').read()`, "open(sys.argv[1], 'w').write(text)"),
+    heredoc('import os', `text = open('${FEATURE}').read()`, "open(os.path.join('/tmp', 'x'), 'w').write(text)"),
+    heredoc(`text = open('${FEATURE}').read()`, "out = '/tmp/a'", "out = '/tmp/b'", "open(out, 'w').write(text)"),
+    heredoc(`text = open('${FEATURE}').read()`, "for out in ['/tmp/a']:", "    open(out, 'w').write(text)"),
+    heredoc(`text = open('${FEATURE}').read()`, "open(f'/tmp/{text[:3]}', 'w').write(text)"),
+  ]) {
+    const result = await verdict(command)
+    assert.equal(result.kind, 'violation', command)
+    const reason = (result as { reason: string }).reason
+    assert.match(reason, /login\.feature/, command)
+    assert.match(reason, /Read tool/, command)
+    assert.match(reason, /copy/, command)
+  }
+  // The #79 case: the target comes from sys.argv, so it is still found.
+  assert.ok(shellWritePaths(`f=${FEATURE}\npython3 - "$f" <<'EOF'\nimport sys\np = sys.argv[1]\nopen(p, 'w').write('x')\nEOF`, ROOT)
+    .includes(`${ROOT}/${FEATURE}`))
+})
+
+test('a write the screen could read from the script does not carry the read-route hint (#148)', async () => {
+  const result = await verdict(heredoc(`open('${FEATURE}', 'w').write('x')`))
+  assert.equal(result.kind, 'violation')
+  assert.doesNotMatch((result as { reason: string }).reason, /Read tool/)
+})
+
+// The #148 review's confirmed bypasses of 5b6ec74: each script holds one
+// write the old table recognised (W), which made the table trust the rest.
+// Each must be refused. F is the covered file.
+const F = FEATURE
+const W = "open('/tmp/o', 'w').write('')"
+const py = (...lines: string[]) => heredoc(W, ...lines)
+
+test('#148 review: a write through a link the script makes is refused', async () => {
+  await assertBlocked(py('import os', `os.symlink('${F}', '/tmp/l')`, "open('/tmp/l', 'w').write('x')"), F)
+  await assertBlocked(py('import os', `os.link('${F}', '/tmp/l')`, "open('/tmp/l', 'w').write('x')"), F)
+  await assertBlocked(`node -e "const fs = require('fs'); fs.symlinkSync('src/a.ts', '/tmp/l'); fs.writeFileSync('/tmp/l', 'x')"`, 'src/a.ts')
+})
+
+test('#148 review: writes the old table did not list are refused next to a known write', async () => {
+  for (const lines of [
+    ['import subprocess', `subprocess.run(['sed', '-i', '', 's/a/b/', '${F}'])`],
+    ['from os import replace', `replace('/tmp/t', '${F}')`],
+    ['from os import remove', `remove('${F}')`],
+    ['from shutil import copy', `copy('/tmp/t', '${F}')`],
+    ['import os as o', `o.replace('/tmp/t', '${F}')`],
+    ['import os', `getattr(os, 'replace')('/tmp/t', '${F}')`],
+    ['import os', `os . replace('/tmp/t', '${F}')`],
+    ['import builtins', `getattr(builtins, 'open')('${F}', 'w').write('x')`],
+    [`__import__('builtins').__dict__['open']('${F}', 'w').write('x')`],
+    ['import io', `io.FileIO('${F}', 'w').write(b'x')`],
+    ['from pathlib import Path', `Path('${F}').touch()`],
+    ['import os', `os.truncate('${F}', 0)`],
+    ['from pathlib import Path', `Path('/tmp/x').replace('${F}')`],
+    [`exec("op" + "en('${F}', 'w').write('x')")`],
+    ['from fileinput import input as fi', `for line in fi('${F}', inplace=True):`, '    print(line)'],
+  ]) {
+    await assertBlocked(py(...lines), F)
+  }
+  await assertBlocked(`node -e "const fs = require('fs'); fs.writeFileSync('/tmp/o', ''); fs.cpSync('/tmp/o', 'src/a.ts')"`, 'src/a.ts')
+})
+
+test('#148 review: an alias of a write is refused', async () => {
+  await assertBlocked(py('f = open', `f('${F}', 'w').write('x')`), F)
+  await assertBlocked(py('from pathlib import Path', `w = Path('${F}').write_text`, "w('x')"), F)
+  await assertBlocked(py('from pathlib import Path', `sorted(['x'], key=Path('${F}').write_text)`), F)
+})
+
+test('#148 review: a backslash continuation is refused', async () => {
+  await assertBlocked(py('open\\', `('${F}', 'w').write('x')`), F)
+  await assertBlocked(py('import os', 'os.remove\\', `('${F}')`), F)
+})
+
+test('#148 review: a name reassigned in any form is not resolved', async () => {
+  for (const reassign of [
+    `q = p = '${F}'`,
+    `if 1: p = '${F}'`,
+    `x = 1; p = '${F}'`,
+    `(p) = '${F}'`,
+    `[p] = ['${F}']`,
+    `p: str = '${F}'`,
+    `globals()['p'] = '${F}'`,
+    `exec("p='${F}'")`,
+  ]) {
+    await assertBlocked(heredoc("p = '/tmp/o'", reassign, "open(p, 'w').write('x')"), F)
+  }
+  await assertBlocked(`node -e "let p = '/tmp/o'; [p] = ['src/a.ts']; require('fs').writeFileSync(p, 'x')"`, 'src/a.ts')
+  await assertBlocked(`node -e "var p = '/tmp/o'; globalThis.p = 'src/a.ts'; require('fs').writeFileSync(p, 'x')"`, 'src/a.ts')
+  await assertBlocked(`ruby -e "p = '/tmp/o'; p.replace('src/a.rb'); File.write(p, 'x')"`, 'src/a.rb')
+})
+
+// #148 review 2: three bypasses of 87b59b5's allowlist, each next to an
+// ordinary write W that trips the gate.
+const wide = (text: string) => [...text].map((c) => String.fromCodePoint(c.charCodeAt(0) + 0xfee0)).join('')
+
+test('#148 review 2: full-width identifiers, which Python normalises to ASCII, are refused', async () => {
+  await assertBlocked(py(`f = ${wide('open')}('${F}', 'w')`, "f.write('x')"), F)
+  await assertBlocked(heredoc("p = '/tmp/o'", `${wide('p')} = '${F}'`, "open(p, 'w').write('x')"), F)
+  await assertBlocked(py('import os', `${wide('os')}.${wide('remove')}('${F}')`), F)
+  await assertBlocked(py(`${wide('exec')}("open('${F}', 'w').write('x')")`), F)
+})
+
+test('#148 review 2: a script with an encoding declaration or a BOM is refused', async () => {
+  const utf7 = `#+AAo-open(+ACI-${F}+ACI-,+ACI-w+ACI-).write(+ACI-x+ACI-)`
+  await assertBlocked(heredoc('# coding: utf-7', W, utf7), F)
+  await assertBlocked(heredoc('#!/usr/bin/env python3', '# -*- coding: utf-7 -*-', W, utf7), F)
+  await assertBlocked(heredoc('# vim: set fileencoding=unicode_escape :', W, `#\\x0aopen(\\x22${F}\\x22, \\x22w\\x22).write(\\x22x\\x22)`), F)
+  await assertBlocked(heredoc(`\ufeff${W}`, `open('${F}', 'w').write('x')`), F)
+})
+
+test('#148 review 2: a script the shell expands before python runs is refused', async () => {
+  const payload = `$(printf 'open("%s", "w").write("x")' ${F})`
+  await assertBlocked(['python3 - <<EOF', W, payload, 'EOF'].join('\n'), F)
+  await assertBlocked(['python3 - <<EOF', W, `\`printf 'open("%s", "w").write("x")' ${F}\``, 'EOF'].join('\n'), F)
+  await assertBlocked(`python3 - <<< "${W}\n${payload}"`, F)
+  await assertBlocked(`python3 -c "${W}\n${payload}"`, F)
+})
+
+test('#148 review 2: a quoted heredoc with a literal $ in a string is still narrowed', async () => {
+  await assertAllowed(heredoc(`text = open('${FEATURE}').read()`, "open('/tmp/price.txt', 'w').write('$5 ' + text)"))
+})
+
+// #148 review 3: python ends a line at a lone carriage return too, so a
+// comment the screen read to the next \n hid a call after the \r.
+test('#148 review 3: a call after a lone carriage return in a comment is refused', async () => {
+  await assertBlocked(heredoc(`${W} # c\ropen('${F}', 'w').write('x')`), F)
+  await assertBlocked(heredoc('import os', `${W} # c\ros.remove('${F}')`), F)
+  await assertBlocked(`python3 -c "${W} # c\ropen('${F}', 'w').write('x')"`, F)
+})
+
+test('#148 review 3: an encoding declaration on a line a lone carriage return starts is refused', async () => {
+  const utf7 = `x = 1 #+AAo-open(+ACI-${F}+ACI-,+ACI-w+ACI-).write(+ACI-x+ACI-)`
+  await assertBlocked(heredoc(`#\r# coding: utf-7\r${W}\r${utf7}`), F)
+})
+
+test('#148 review 3: CRLF line endings are not lone carriage returns', async () => {
+  await assertAllowed(heredoc(`text = open('${FEATURE}').read()\r`, "open('/tmp/copy.txt', 'w').write(text)\r"))
+})
+
+// #148 review 4: python runs one source (the -c argument, else the last
+// heredoc), but the screen read every heredoc and -c argument joined, so
+// one source could open a ''' string that hid the real write in another.
+test('#148 review 4: a script with two heredocs is refused', async () => {
+  await assertBlocked(
+    ["python3 - <<'A' <<'B'", "x = '''", 'A', 'import os', `os.remove('${F}') #'''`, `${W}`, 'B'].join('\n'),
+    F,
+  )
+})
+
+test('#148 review 4: a -c script beside a heredoc is refused', async () => {
+  await assertBlocked(
+    [`python3 -c "import os\nos.remove('${F}') #'''\n${W}" <<'EOF'`, "x = '''", 'EOF'].join('\n'),
+    F,
+  )
+})
+
+test('#148 review 4: a single-source read-only script is still narrowed', async () => {
+  await assertAllowed(heredoc(`text = open('${FEATURE}').read()`, "open('/tmp/copy.txt', 'w').write(text)"))
+  await assertAllowed(`python3 -c "open('/tmp/copy.txt', 'w').write(open('${FEATURE}').read())"`)
+  await assertAllowed(`python3 - <<< "open('/tmp/copy.txt', 'w').write(open('${FEATURE}').read())"`)
+})
+
+// #148 review 5: narrow only text python runs. With a `<` input file, a
+// pipe into python, or a script-path operand, python runs something the
+// screen can't see, and the heredoc is only its stdin (or ignored).
+const READ_ONLY_BODY = [`text = open('${F}').read()`, "open('/tmp/copy.txt', 'w').write(text)"]
+
+test('#148 review 5: a heredoc python does not run as its script is not narrowed', async () => {
+  for (const first of [
+    "python3 - <<'EOF' < /tmp/x.py",
+    "cat /tmp/x.py | python3 - <<'EOF'",
+    "python3 /tmp/x.py <<'EOF'",
+    "python3 -m some.module <<'EOF'",
+  ]) {
+    await assertBlocked([first, ...READ_ONLY_BODY, 'EOF'].join('\n'), F)
+  }
+})
+
+test('#148 review 5: arguments after - or -c are the script\'s, and still narrow', async () => {
+  await assertAllowed(["python3 -I - /tmp/out.txt <<'EOF'", ...READ_ONLY_BODY, 'EOF'].join('\n'))
+  await assertAllowed(`python3 -W ignore -c "open('/tmp/copy.txt', 'w').write(open('${F}').read())" extra-arg`)
+  await assertAllowed(["python3 <<'EOF'", ...READ_ONLY_BODY, 'EOF'].join('\n'))
+})
