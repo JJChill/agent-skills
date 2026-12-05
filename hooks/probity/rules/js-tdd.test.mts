@@ -80,3 +80,35 @@ test('the JS TDD addendum allows a type-only fix for a type-check failure', () =
   assert.match(JS_TDD_ADDENDUM, /at least as strong/)
   assert.match(JS_TDD_ADDENDUM, /runtime behavior/)
 })
+
+// Issue #85: the three #80 rules the Kotlin/KMP (0.4.18) and Swift
+// (0.4.26) addenda have, worded for TS interfaces and ports.
+test('the JS TDD judge treats a missing port method as a possible minimal green (#85)', async () => {
+  for (const [source, make] of sources) {
+    const prompt = await capturedPrompt(make())
+    assert.match(prompt, /A port method can be the minimal green/, source)
+    assert.match(prompt, /methods of the interfaces or types the code under test depends on/, source)
+    assert.match(prompt, /no store, merge, or use-case logic can make it pass/, source)
+    assert.match(prompt, /do not deny it over its signature/, source)
+    assert.match(prompt, /paging, cursors, retries, or deletion handling the test does not assert are still over-implementation/, source)
+  }
+})
+
+test('the JS TDD judge rules out a route that was tried and still failed (#85)', async () => {
+  for (const [source, make] of sources) {
+    const prompt = await capturedPrompt(make())
+    assert.match(prompt, /A route that was tried and still fails is ruled out/, source)
+    assert.match(prompt, /do not deny the next write by proposing that route again/, source)
+  }
+})
+
+test('the JS TDD judge lets a red test be tightened but not weakened (#85)', async () => {
+  for (const [source, make] of sources) {
+    const prompt = await capturedPrompt(make())
+    assert.match(prompt, /Tightening a red test is part of the red step/, source)
+    assert.match(prompt, /Retrofitting is changing a test after production code makes it pass/, source)
+    assert.match(prompt, /replacing or loosening the asserted outcome so that the current production code passes is weakening, not tightening, and is a violation/, source)
+    assert.match(prompt, /may name a member the fake or a port does not have yet/, source)
+    assert.match(prompt, /does not replace the earlier assertion failure as the red/, source)
+  }
+})
