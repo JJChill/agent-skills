@@ -444,6 +444,10 @@ function nonOptions(args: string[]): string[] {
   return args.filter((arg) => !arg.startsWith('-'))
 }
 
+/** A bundle of perl switches, `-0` with its octal digits included
+ *  (`-0777pe`, #237). */
+const PERL_SWITCHES_THEN = /^-(?:[a-zA-Z]|0[0-7]*)+$/
+
 /** The file operands of an in-place `sed` or `perl` call: script
  *  arguments (`-e`/`-f` values, else sed's first operand) and a BSD
  *  `-i ''`/`-i .bak` suffix left out. */
@@ -459,7 +463,7 @@ function inPlaceFiles(args: string[], tool: 'sed' | 'perl'): string[] {
       at++
     } else if (/^--(?:expression|file)=/.test(arg)) {
       scripted = true
-    } else if (tool === 'perl' && /^-[a-zA-Z]*e$/.test(arg)) {
+    } else if (tool === 'perl' && PERL_SWITCHES_THEN.test(arg) && arg.endsWith('e')) {
       scripted = true
       at++
     } else if (!arg.startsWith('-')) {
@@ -613,7 +617,7 @@ function scanShellWrites(command: string, cwd: string): {
     } else if (name === 'sed' || name === 'gsed') {
       const inPlace = args.some((arg) => /^--in-place/.test(arg) || /^-[a-zA-Z]*i/.test(arg))
       if (inPlace) inPlaceFiles(args, 'sed').forEach(add)
-    } else if (name === 'perl' && args.some((arg) => /^-[a-zA-Z]*i/.test(arg))) {
+    } else if (name === 'perl' && args.some((arg) => /^-(?:[a-zA-Z]|0[0-7]*)*i/.test(arg))) {
       inPlaceFiles(args, 'perl').forEach(add)
     } else if (name === 'cp' || name === 'mv' || name === 'install' || name === 'ln' || name === 'rsync') {
       const targetDir = args.findIndex((arg) => arg === '-t' || arg === '--target-directory')
