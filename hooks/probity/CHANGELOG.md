@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.74
 
 **The shell-write screen sees `perl -0pi`** ([#237](https://github.com/JJChill/agent-skills/issues/237), seen in mysudo-core-sdk). A Kiro lane edited two covered Kotlin files with `perl` from the shell and the screen let it through. `perl -0pi -e '…' "$f"` (slurp mode bundled with in-place editing) wasn't recognised as in-place: the switch check allowed only letters before `i`, so the `0` hid it. The variable holding the path was not the problem; it already expanded.
 
