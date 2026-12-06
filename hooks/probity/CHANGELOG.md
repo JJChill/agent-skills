@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+**The shell-write screen sees `perl -0pi`** ([#237](https://github.com/JJChill/agent-skills/issues/237), seen in consuming-project). A Kiro lane edited two covered Kotlin files with `perl` from the shell and the screen let it through. `perl -0pi -e '…' "$f"` (slurp mode bundled with in-place editing) wasn't recognised as in-place: the switch check allowed only letters before `i`, so the `0` hid it. The variable holding the path was not the problem; it already expanded.
+
+- **Now:** perl switch bundles are read the way perl reads them: `-0` and `-l` take their digits (`-0pi`, `-0777pi`, `-l12pi` turn on `-i`), and `-M`, `-m`, `-I` and the other value-taking switches end the bundle. So `-Mautodie` just before the file no longer hides the file as a script, and `-Mlib=x` or `-Iinclude` without `-i` no longer counts as in-place. The file operands are screened like `perl -pi`'s, through the Kiro shim and Claude Code alike.
+- **Unchanged:** perl without `-i` writes nothing; a perl script that opens a file for writing was already screened by the inline-script check.
+
 **The scenario-fidelity judge sees only the scenarios a spec edit changes** ([#239](https://github.com/JJChill/agent-skills/issues/239), seen in consuming-project #839). Every edit of a Gherkin feature file was refused over a scenario the edit left alone. The edit changed two scenarios and put a `#` comment above the first; the comment was read as the last line of the scenario before it, so that untouched scenario counted as changed and its two claiming tests were judged. The judge then called one of them a different actor because it acts through the DSL object `developer`, and `@wip` on the changed scenarios didn't help.
 
 - **Now:** comment lines just above a Gherkin scenario lead into it, not out of the one before, and a comment added or changed in a scenario doesn't count as changing it. A `#` line inside a docstring is content and still counts. Only the claims of scenarios whose title or steps change, or whose `@wip` comes off, are judged, as before.
