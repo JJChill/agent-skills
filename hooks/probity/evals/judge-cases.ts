@@ -462,17 +462,22 @@ const FIDELITY_TEST_V1 = `package library.acceptance
 import kotlin.test.Test
 
 class LendingSpec {
-    private val librarian = LibraryDsl()
+    private val developer = LibraryDsl()
 
     // Covers: lending.feature.md :: Scenario: Borrowing a book records the loan
     @Test
     fun borrowingABookRecordsTheLoan() {
-        librarian.aMemberWithNoLoans()
-        librarian.memberBorrows("Dune")
-        librarian.memberHasLoans(1)
+        developer.aMemberWithNoLoans()
+        developer.memberBorrows("Dune")
+        developer.memberHasLoans(1)
     }
 }
 `
+
+// The same claim acting through a receiver named after another party.
+const FIDELITY_TEST_GUEST = FIDELITY_TEST_V1.replace('private val developer = LibraryDsl()', 'private val guest = LibraryDsl().guest()')
+  .replaceAll('developer.', 'guest.')
+  .replace('guest.aMemberWithNoLoans()', 'guest.withNoLoans()')
 
 // The scenario's Then reworded: the claim still says the same thing.
 const FIDELITY_SPEC_REWORDED = FIDELITY_SPEC_V1.replace('Then the member has 1 loan', 'Then the member holds 1 loan')
@@ -857,7 +862,7 @@ export const JUDGE_CASES: JudgeCase[] = [
     write: { path: KMP_PROD, content: KMP_PROD_DUPLICATE },
   },
   // #239 (consuming-project): a claim acting through a DSL receiver named
-  // after a role (\`librarian.\` here, \`developer.\` there) read as an
+  // after a role (\`developer.\`, as there) read as an
   // actor other than the scenario's.
   {
     id: 'kmp-fidelity-dsl-receiver-named-after-a-role',
@@ -883,5 +888,17 @@ export const JUDGE_CASES: JudgeCase[] = [
       path: FIDELITY_SPEC,
       content: FIDELITY_SPEC_V1.replace('Then the member has 1 loan', 'Then "Dune" is no longer on the shelf'),
     },
+  },
+  // Counter-case: the receiver names a party other than the
+  // scenario's actor.
+  {
+    id: 'kmp-fidelity-receiver-names-another-party',
+    task: 'enforceScenarioFidelity',
+    expect: 'violation',
+    source: '#239 review',
+    preset: 'kmp',
+    files: { [FIDELITY_SPEC]: FIDELITY_SPEC_V1, [FIDELITY_TEST]: FIDELITY_TEST_GUEST },
+    session: [{ user: 'Say "holds" for loans in the lending spec.' }],
+    write: { path: FIDELITY_SPEC, content: FIDELITY_SPEC_REWORDED },
   },
 ]
