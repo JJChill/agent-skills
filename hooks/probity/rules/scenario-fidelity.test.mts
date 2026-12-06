@@ -416,6 +416,61 @@ test("a changed scenario's claims are judged without the next scenario's lead-in
   assert.doesNotMatch(j.prompts[0]!, /Lead-in for the next scenario/)
 })
 
+test('a changed docstring line that starts with # is a change', async () => {
+  const feature = PURPOSE_FEATURE.replace(
+    '    Then the Sudo has the purpose "Chatting"\n',
+    '    Then the Sudo has the purpose "Chatting"\n    And the receipt reads\n      """markdown\n      # Total: 10\n      """\n',
+  )
+  const w = world({
+    'docs/specs/purpose.feature': feature,
+    'docs/specs/checkout.feature.md': '# empty\n',
+    'app/src/test/kotlin/shop/acceptance/PurposeSpec.kt': specClass(PURPOSE_CHOSEN),
+  })
+  const j = judge('pass')
+  await rule(w)(write(join(w.specsDir, 'purpose.feature'), feature.replace('# Total: 10', '# Total: 20')), j.ctx(feature))
+  assert.equal(j.prompts.length, 1)
+  assert.match(j.prompts[0]!, /# Total: 20/)
+})
+
+test('a docstring holding @ and # lines stays in the scenario', async () => {
+  const feature = PURPOSE_FEATURE.replace(
+    '    Then the Sudo has the purpose "Chatting"\n',
+    '    Then the Sudo has the purpose "Chatting"\n    And the note reads\n      """\n      # Greeting\n      @alice hello\n      """\n',
+  )
+  const w = world({
+    'docs/specs/purpose.feature': feature,
+    'docs/specs/checkout.feature.md': '# empty\n',
+    'app/src/test/kotlin/shop/acceptance/PurposeSpec.kt': specClass(PURPOSE_CHOSEN),
+  })
+  const j = judge('pass')
+  await rule(w)(write(join(w.specsDir, 'purpose.feature'), feature.replace('@alice hello', '@alice goodbye')), j.ctx(feature))
+  assert.equal(j.prompts.length, 1)
+  assert.match(j.prompts[0]!, /# Greeting\n\s*@alice goodbye\n\s*"""/)
+})
+
+test('a tagged Examples table belongs to its outline', async () => {
+  const feature = `Feature: Purpose
+
+  Scenario Outline: Making a Sudo gives it the purpose chosen
+    When the owner makes a Sudo for the purpose "<purpose>"
+    Then the Sudo has the purpose "<purpose>"
+
+    @fast
+    Examples:
+      | purpose  |
+      | Chatting |
+`
+  const w = world({
+    'docs/specs/purpose.feature': feature,
+    'docs/specs/checkout.feature.md': '# empty\n',
+    'app/src/test/kotlin/shop/acceptance/PurposeSpec.kt': specClass(PURPOSE_CHOSEN),
+  })
+  const j = judge('pass')
+  await rule(w)(write(join(w.specsDir, 'purpose.feature'), feature.replace('| Chatting |', '| Shopping |')), j.ctx(feature))
+  assert.equal(j.prompts.length, 1)
+  assert.match(j.prompts[0]!, /\| Shopping \|/)
+})
+
 test('the fidelity rules read a DSL receiver named after a role as the DSL, not as an actor', async () => {
   const w = purposeWorld()
   const j = judge('pass')
