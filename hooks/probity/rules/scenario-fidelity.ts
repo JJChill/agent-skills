@@ -27,7 +27,22 @@ const MD_HEADING = /^#{1,6}\s/
 const GHERKIN_KEYWORD = /^\s*(?:Scenario(?: Outline)?|Example|Rule|Background|Feature):/
 const GHERKIN_TAGS = /^\s*@\S/
 const GHERKIN_COMMENT = /^\s*#/
-const DOCSTRING_FENCE = /^\s*(?:"""|```)/
+const DOCSTRING_FENCE = /^\s*("""|```)/
+
+/** Tracks Gherkin docstrings line by line: one opens on a fence and
+ *  closes only on the same kind of fence. Returns whether the line is
+ *  a fence or inside a docstring. */
+function docstringTracker(): (line: string) => boolean {
+  let open: string | undefined
+  return (line) => {
+    const fence = DOCSTRING_FENCE.exec(line)?.[1]
+    if (fence && (open === undefined || open === fence)) {
+      open = open === undefined ? fence : undefined
+      return true
+    }
+    return open !== undefined
+  }
+}
 const SHARED_BODY_FILE = /Scenarios?\.\w+$/
 const DEFAULT_MAX_SHARED_CHARS = 6000
 
@@ -145,14 +160,14 @@ function leadIn(content: string, declaration: number): number {
  * an `Examples:` table belong to this scenario.
  */
 function gherkinScenarioEnd(lines: string[], start: number): number {
-  let inDocstring = false
+  const inDocstring = docstringTracker()
   let last = start
   for (let at = start + 1; at < lines.length; at++) {
     const line = lines[at]!
-    if (DOCSTRING_FENCE.test(line)) inDocstring = !inDocstring
-    else if (!inDocstring && GHERKIN_KEYWORD.test(line)) break
-    else if (!inDocstring && GHERKIN_TAGS.test(line) && tagsLeadIntoKeyword(lines, at)) break
-    if (inDocstring || DOCSTRING_FENCE.test(line) || !isGherkinTrailer(line)) last = at
+    const content = inDocstring(line)
+    if (!content && GHERKIN_KEYWORD.test(line)) break
+    if (!content && GHERKIN_TAGS.test(line) && tagsLeadIntoKeyword(lines, at)) break
+    if (content || !isGherkinTrailer(line)) last = at
   }
   return last + 1
 }
@@ -174,13 +189,10 @@ function tagsLeadIntoKeyword(lines: string[], at: number): boolean {
 /** A Gherkin scenario's text without its comment lines; a `#` line in
  *  a docstring is content and stays. */
 function gherkinWithoutComments(text: string): string {
-  let inDocstring = false
+  const inDocstring = docstringTracker()
   return text
     .split('\n')
-    .filter((line) => {
-      if (DOCSTRING_FENCE.test(line)) inDocstring = !inDocstring
-      return inDocstring || !GHERKIN_COMMENT.test(line)
-    })
+    .filter((line) => inDocstring(line) || !GHERKIN_COMMENT.test(line))
     .join('\n')
 }
 

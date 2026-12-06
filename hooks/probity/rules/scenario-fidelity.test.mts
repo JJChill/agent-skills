@@ -432,6 +432,21 @@ test('a changed docstring line that starts with # is a change', async () => {
   assert.match(j.prompts[0]!, /# Total: 20/)
 })
 
+test('a fence of the other kind inside a docstring does not close it', async () => {
+  const feature = PURPOSE_FEATURE.replace(
+    '    Then the Sudo has the purpose "Chatting"\n',
+    '    Then the Sudo has the purpose "Chatting"\n    And the readme reads\n      """markdown\n      ```bash\n      # install v1\n      ```\n      """\n',
+  )
+  const w = world({
+    'docs/specs/purpose.feature': feature,
+    'docs/specs/checkout.feature.md': '# empty\n',
+    'app/src/test/kotlin/shop/acceptance/PurposeSpec.kt': specClass(PURPOSE_CHOSEN),
+  })
+  const j = judge('pass')
+  await rule(w)(write(join(w.specsDir, 'purpose.feature'), feature.replace('# install v1', '# install v2')), j.ctx(feature))
+  assert.equal(j.prompts.length, 1)
+})
+
 test('a docstring holding @ and # lines stays in the scenario', async () => {
   const feature = PURPOSE_FEATURE.replace(
     '    Then the Sudo has the purpose "Chatting"\n',
