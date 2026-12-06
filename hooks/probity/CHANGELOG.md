@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+**A protected branch can fast-forward to its own upstream** ([#227](https://github.com/JJChill/agent-skills/issues/227)). In timesheet-tracker, several sessions share one main checkout that nobody pulls, and it fell 383 commits behind `origin/main`. `requireReviewRecord` denied `git merge --ff-only origin/main` on `main` ("a fast-forward merge creates no commit to hold the record"), although every incoming commit had landed upstream through a recorded merge. That left `git pull`, which the gate doesn't see, as the only way to catch up.
+
+- **Now:** `git merge --ff-only` to the branch's own remote-tracking upstream passes when the branch is on the upstream's first-parent line and every incoming first-parent commit that touches `enforceForPaths` is a merge commit carrying a valid record. Name the upstream as `origin/main`, `@{u}`, `main@{u}`, or leave it out. git resolves a branch-prefixed `@{u}`, so `MAIN@{u}` doesn't pass as `main@{u}`. It works after `cd`, with `git -C`, after `git switch main`, and in a worktree.
+- **Still denied:** `--ff-only` of any other branch; an upstream that is a local branch (remote `.`); an upstream with an incoming commit that has no valid record, or a record on a plain (non-merge) commit; an upstream whose first-parent line doesn't reach the branch; a merge sharing its command with anything but `cd` or a branch switch, since a `git fetch` or `git update-ref` there could move the upstream first; a merge whose words, redirects or heredoc hold a `$(…)` or backtick substitution, which the shell runs before git; and steps joined by anything but `&&` (`git switch main; git merge …`), since a failed step would leave the merge running on another branch. Run `git fetch` separately, then the merge.
+- **Known limits:** squash-merge projects (records on single-parent commits, `--all-first-parent` in CI) get no exemption, and a range holding an unrecorded enforced-path merge from before the project adopted records is denied for good. Both fail closed.
+- **Migration:** none. Custom `ReviewRecordGit` adapters get the exemption by implementing the optional `upstreamRef`, `fullRefName`, `firstParentCommits` and `resolveCommit`; without them, fast-forwards stay denied.
+
 ## 0.4.74
 
 **The shell-write screen sees `perl -0pi`** ([#237](https://github.com/JJChill/agent-skills/issues/237), seen in mysudo-core-sdk). A Kiro lane edited two covered Kotlin files with `perl` from the shell and the screen let it through. `perl -0pi -e '…' "$f"` (slurp mode bundled with in-place editing) wasn't recognised as in-place: the switch check allowed only letters before `i`, so the `0` hid it. The variable holding the path was not the problem; it already expanded.
