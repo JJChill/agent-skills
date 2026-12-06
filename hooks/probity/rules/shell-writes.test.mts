@@ -72,6 +72,34 @@ test('blocks in-place editors and tee', async () => {
   await assertBlocked('echo hi | tee -a src/a.ts', 'src/a.ts')
 })
 
+// #237: perl switches bundled with a record separator (`-0pi`, `-0777pi`)
+// weren't seen as in-place, so the edit passed unscreened.
+test('blocks perl -i bundled with -0, with the target in a variable', async () => {
+  await assertBlocked("perl -0pi -e 's/a/b/' src/a.ts", 'src/a.ts')
+  await assertBlocked("f=src/a.ts && perl -0pi -e 's/a/b/' \"$f\"", 'src/a.ts')
+  await assertBlocked("perl -0777pi -e 's/a/b/g' src/a.ts", 'src/a.ts')
+  await assertBlocked("perl -0pie 's/a/b/' src/a.ts", 'src/a.ts')
+  assert.deepEqual(shellWritePaths("perl -0pi -e 's/a/b/' a.kt b.kt", '/r'), ['/r/a.kt', '/r/b.kt'])
+  // perl reads `-0pie` as -i with the backup suffix `e`: the script
+  // argument is then a script file, and the target is still screened.
+  assert.ok(shellWritePaths("perl -0pie 's/a/b/' a.kt", '/r').includes('/r/a.kt'))
+})
+
+test('blocks perl -i after -l with digits, and keeps a file after a module switch ending in e', async () => {
+  assert.deepEqual(shellWritePaths("perl -l12pi -e 's/a/b/' a.kt", '/r'), ['/r/a.kt'])
+  assert.deepEqual(shellWritePaths("perl -pe 's/a/b/' -i -Mautodie a.kt", '/r'), ['/r/a.kt'])
+  assert.deepEqual(shellWritePaths("perl -i -pe 's/a/b/' -Mfeature a.kt", '/r'), ['/r/a.kt'])
+})
+
+test('a perl module or include switch holding an i is not in-place', () => {
+  assert.deepEqual(shellWritePaths("perl -Mlib=x -ne 'print' src/a.ts", '/r'), [])
+  assert.deepEqual(shellWritePaths("perl -Iinclude -ne 'print' src/a.ts", '/r'), [])
+})
+
+test('perl -0 without -i writes nothing', () => {
+  assert.deepEqual(shellWritePaths("perl -0ne 'print' src/a.ts", '/r'), [])
+})
+
 test('blocks copies, moves and dd into a scoped path', async () => {
   await assertBlocked('cp /tmp/a.ts src/core/a.ts', 'src/core/a.ts')
   await assertBlocked('cp /tmp/a.ts src/core/', 'src/core/a.ts')
