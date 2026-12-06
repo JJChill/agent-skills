@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+**The scenario-fidelity judge sees only the scenarios a spec edit changes** ([#239](https://github.com/JJChill/agent-skills/issues/239), seen in mysudo-core #839). Every edit of a Gherkin feature file was refused over a scenario the edit left alone. The edit changed two scenarios and put a `#` comment above the first; the comment was read as the last line of the scenario before it, so that untouched scenario counted as changed and its two claiming tests were judged. The judge then called one of them a different actor because it acts through the DSL object `developer`, and `@wip` on the changed scenarios didn't help.
+
+- **Now:** comment lines just above a Gherkin scenario lead into it, not out of the one before, and a comment added or changed in a scenario doesn't count as changing it. A `#` line inside a docstring is content and still counts. Only the claims of scenarios whose title or steps change, or whose `@wip` comes off, are judged, as before.
+- **Also fixed:** tags above an `Examples:` table no longer end the outline before its table, and a line starting with `@` inside a docstring no longer ends the scenario. So an edited table or docstring is judged, and the judge sees all of it.
+- **The judge's rules** now say that the object a test calls its DSL through is the DSL, not an actor, when its name only says who drives the system (`developer.`, `driver.`, `app.`, or a block such as `theOwner { … }`): when its steps are the scenario's steps, the test acts as the scenario's actor. A receiver named after a party the domain tells apart from the scenario's actor (`guest.` for a step the owner takes), or two receivers for one actor's steps, is still a different actor.
+- **Eval cases:** three in `evals/judge-cases.ts`. A claim through a `developer.` receiver must pass. A claim through a `guest.` receiver for a member's steps must be denied, and so must a changed outcome the claim doesn't assert. Replayed on `claude-opus-5-5` with 3 repeats: 9 of 9 agreed.
+- **Migration:** none.
+
 **The Kiro shim no longer lets a call through when its own run step fails** ([#213](https://github.com/JJChill/agent-skills/issues/213), [#216](https://github.com/JJChill/agent-skills/issues/216)). The step that runs Probity had no handler for an unexpected error: it exited 1 with nothing on stdout, and the shim blocked only on a timeout or a deny reason, so the call was allowed with no rule judging it. Known triggers: a non-numeric `PROBITY_KIRO_TIMEOUT_S`, a temp directory that can't be written, and a judge event with `"at": NaN` or `Infinity`.
 
 - **Now:** an error in the run step blocks the call with a reason naming the error, as a timeout does, and logs it as `shim-error`. The shim also blocks when Probity exits non-zero without a deny, which it used to allow. A call the shim doesn't need to judge (a read, or an event it can't parse) is still let through.
