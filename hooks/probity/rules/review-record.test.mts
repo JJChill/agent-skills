@@ -793,7 +793,12 @@ test('should deny the fast-forward when a substitution anywhere in the merge can
   assert.equal(await verdict(`git merge --ff-only --into-name "$(${move})" origin/main`), 'violation')
   assert.equal(await verdict(`git merge --ff-only origin/main > "$(${move})/dev/null"`), 'violation')
   assert.equal(await verdict(`git merge --ff-only origin/main <<EOF\n$(${move})\nEOF`), 'violation')
+  assert.equal(await verdict(`git merge --ff-only origin/main < "$(${move})/dev/null"`), 'violation')
+  assert.equal(await verdict(`git merge --ff-only origin/main <\`${move}\`/dev/null`), 'violation')
+  assert.equal(await verdict(`git merge --ff-only origin/main 0<"$(${move})/dev/null"`), 'violation')
+  assert.equal(await verdict('cd /tmp && (cd /) && git merge --ff-only origin/main'), 'violation')
   assert.equal(await verdict(`git merge --ff-only origin/main > /dev/null`), 'pass')
+  assert.equal(await verdict(`git merge --ff-only origin/main < /dev/null`), 'pass')
 })
 
 test('should deny the fast-forward when a step before it may fail and leave the merge running elsewhere (#229 review)', async () => {
