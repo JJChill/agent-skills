@@ -421,6 +421,8 @@ function parse(tokens: Token[]): SimpleCommand[] {
     const next = tokens[t + 1]
     if (next?.kind !== 'word') continue
     t++
+    // A redirect target is expanded like a word, a heredoc delimiter never.
+    if (token.text !== '<<' && token.text !== '<<-') current.substitutions.push(...next.substitutions)
     if (token.text === '<<' || token.text === '<<-') {
       current.stdin.push(next.heredoc?.body ?? '')
       if (next.heredoc?.expands) current.expandingStdin.push(next.heredoc.body)
