@@ -24,9 +24,10 @@ import {
 
 const COVERS_ANY = /Covers:\s*(?:@id:[\w.-]+|[\w.-]+\.feature(?:\.md)?\s*::)/g
 const MD_HEADING = /^#{1,6}\s/
-const GHERKIN_BOUNDARY = /^\s*(?:@\S|(?:Scenario(?: Outline)?|Example|Rule|Background|Feature):)/
-const GHERKIN_TRAILER = /^\s*(?:#.*)?$/
+const GHERKIN_KEYWORD = /^\s*(?:Scenario(?: Outline)?|Example|Rule|Background|Feature):/
+const GHERKIN_TAGS = /^\s*@\S/
 const GHERKIN_COMMENT = /^\s*#/
+const DOCSTRING_FENCE = /^\s*(?:"""|```)/
 const SHARED_BODY_FILE = /Scenarios?\.\w+$/
 const DEFAULT_MAX_SHARED_CHARS = 6000
 
@@ -136,17 +137,61 @@ function leadIn(content: string, declaration: number): number {
   return cut
 }
 
+/**
+ * Where the Gherkin scenario headed at `start` ends: at the next
+ * scenario, rule, background or feature line, or the tags above it,
+ * outside a docstring. Comment and blank lines just above the next
+ * scenario lead into it, not out of this one (issue #239); tags above
+ * an `Examples:` table belong to this scenario.
+ */
+function gherkinScenarioEnd(lines: string[], start: number): number {
+  let inDocstring = false
+  let last = start
+  for (let at = start + 1; at < lines.length; at++) {
+    const line = lines[at]!
+    if (DOCSTRING_FENCE.test(line)) inDocstring = !inDocstring
+    else if (!inDocstring && GHERKIN_KEYWORD.test(line)) break
+    else if (!inDocstring && GHERKIN_TAGS.test(line) && tagsLeadIntoKeyword(lines, at)) break
+    if (inDocstring || DOCSTRING_FENCE.test(line) || !isGherkinTrailer(line)) last = at
+  }
+  return last + 1
+}
+
+function isGherkinTrailer(line: string): boolean {
+  return line.trim() === '' || GHERKIN_COMMENT.test(line)
+}
+
+/** Whether the tag lines from `at` lead into a scenario-level keyword. */
+function tagsLeadIntoKeyword(lines: string[], at: number): boolean {
+  for (let next = at; next < lines.length; next++) {
+    const line = lines[next]!
+    if (GHERKIN_TAGS.test(line) || isGherkinTrailer(line)) continue
+    return GHERKIN_KEYWORD.test(line)
+  }
+  return true
+}
+
+/** A Gherkin scenario's text without its comment lines; a `#` line in
+ *  a docstring is content and stays. */
+function gherkinWithoutComments(text: string): string {
+  let inDocstring = false
+  return text
+    .split('\n')
+    .filter((line) => {
+      if (DOCSTRING_FENCE.test(line)) inDocstring = !inDocstring
+      return inDocstring || !GHERKIN_COMMENT.test(line)
+    })
+    .join('\n')
+}
+
 /** Each scenario's heading and steps, up to the next scenario or heading. */
 export function scenarioTexts(specFile: string, content: string): ScenarioText[] {
   const lines = content.split(/\r?\n/)
   const gherkin = !specFile.endsWith('.md')
-  const boundary = gherkin ? GHERKIN_BOUNDARY : MD_HEADING
   return extractScenarios(specFile, content).map((scenario) => {
     let end = scenario.line + 1
-    while (end < lines.length && !boundary.test(lines[end]!)) end++
-    // Comment lines just above the next scenario lead into it, not out
-    // of this one (issue #239).
-    while (gherkin && end > scenario.line + 1 && GHERKIN_TRAILER.test(lines[end - 1]!)) end--
+    if (gherkin) end = gherkinScenarioEnd(lines, scenario.line)
+    else while (end < lines.length && !MD_HEADING.test(lines[end]!)) end++
     return {
       key: scenario.key,
       id: scenario.id,
@@ -231,13 +276,15 @@ delegates to a shared scenario body, that body is shown under "Shared
 scenario bodies"; judge the body. If the body isn't shown, judge only
 what the test itself states.
 
-The object a test calls its DSL through is the DSL, not an actor. A
-receiver named after a role (\`developer\` in \`developer.makesASudo()\`,
-or \`driver\`, \`app\`, \`dsl\`), or a block such as \`theOwner { … }\`,
-is the project's naming for its DSL: when the steps it states are the
-scenario's steps, the test acts as the scenario's actor. Report a
-different actor only when a step itself names one ("an administrator
-approves").
+The object a test calls its DSL through is the DSL, not an actor, when
+its name only says who drives the system: \`developer\` in
+\`developer.makesASudo()\`, \`user\`, \`driver\`, \`app\`, \`dsl\`, or a
+block such as \`theOwner { … }\`. When the steps it states are the
+scenario's steps, the test acts as the scenario's actor. A receiver or
+block named after a party the domain tells apart from the scenario's
+actor is a different actor (\`guest.removesTheSudo()\` or
+\`admin { … }\` for a step the owner takes), and so are two receivers in
+one test for steps the scenario gives one actor.
 
 ## Violations
 
@@ -411,8 +458,7 @@ export function enforceScenarioFidelity(options: {
     const previous = new Map(scenarioTexts(action.path, before).map((scenario) => [scenario.key, scenario]))
     // A Gherkin comment changes no step, so it doesn't change the
     // scenario (issue #239).
-    const steps = (text: string): string =>
-      isGherkin ? text.split('\n').filter((line) => !GHERKIN_COMMENT.test(line)).join('\n') : text
+    const steps = (text: string): string => (isGherkin ? gherkinWithoutComments(text) : text)
     const changed = scenarioTexts(action.path, action.content).filter((scenario) => {
       const was = previous.get(scenario.key)
       return !was || steps(was.text) !== steps(scenario.text) || (was.wip && !scenario.wip)
