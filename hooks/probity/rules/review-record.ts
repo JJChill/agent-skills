@@ -370,7 +370,19 @@ function findMerges(command: string): Merge[] {
   let dir = process.cwd()
   let busy = false // #227: a command that could move a ref or redirect git
   let switches = 0
-  for (const simple of parseShell(command)) {
+  for (const [at, simple] of parseShell(command).entries()) {
+    // #229 review: text the shell expands runs before git does, so it
+    // could move the upstream between this check and the merge; and a
+    // step joined by anything but `&&` may fail and leave the merge
+    // running somewhere other than where it was checked.
+    if (
+      simple.substitutions.length > 0 ||
+      simple.expandingStdin.length > 0 ||
+      simple.redirects.some((redirect) => /[$`(]/.test(redirect.target)) ||
+      (at > 0 && simple.after !== '&&')
+    ) {
+      busy = true
+    }
     const words = skipPrefixes(simple)
     const prefixed = words.length !== simple.words.length
     const name = basename(words[0] ?? '')

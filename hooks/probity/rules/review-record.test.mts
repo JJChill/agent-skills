@@ -785,6 +785,26 @@ test('should deny the fast-forward when a command substitution hides in the merg
   )
 })
 
+test('should deny the fast-forward when a substitution anywhere in the merge can move the upstream first (#229 review)', async () => {
+  const { verdict } = await behindUpstream()
+  const move = 'git update-ref refs/remotes/origin/main feature'
+  assert.equal(await verdict(`git merge --ff-only -m "sync$(${move})" origin/main`), 'violation')
+  assert.equal(await verdict(`git merge --ff-only -m "\`${move}\`" origin/main`), 'violation')
+  assert.equal(await verdict(`git merge --ff-only --into-name "$(${move})" origin/main`), 'violation')
+  assert.equal(await verdict(`git merge --ff-only origin/main > "$(${move})/dev/null"`), 'violation')
+  assert.equal(await verdict(`git merge --ff-only origin/main <<EOF\n$(${move})\nEOF`), 'violation')
+  assert.equal(await verdict(`git merge --ff-only origin/main > /dev/null`), 'pass')
+})
+
+test('should deny the fast-forward when a step before it may fail and leave the merge running elsewhere (#229 review)', async () => {
+  const { git, verdict } = await behindUpstream()
+  git('switch', '-q', 'feature')
+  assert.equal(await verdict('git switch main; git merge --ff-only origin/main'), 'violation')
+  assert.equal(await verdict('git switch main || git merge --ff-only origin/main'), 'violation')
+  assert.equal(await verdict('git switch main\ngit merge --ff-only origin/main'), 'violation')
+  assert.equal(await verdict('git switch main && git merge --ff-only origin/main'), 'pass')
+})
+
 test('should deny the fast-forward when an incoming commit on the upstream carries no record (#227)', async () => {
   const { git, rule, dir } = await behindUpstream()
   // origin/main moved, in an earlier call, to a commit no recorded merge brought in.
