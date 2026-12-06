@@ -444,9 +444,37 @@ function nonOptions(args: string[]): string[] {
   return args.filter((arg) => !arg.startsWith('-'))
 }
 
-/** A bundle of perl switches, `-0` with its octal digits included
- *  (`-0777pe`, #237). */
-const PERL_SWITCHES_THEN = /^-(?:[a-zA-Z]|0[0-7]*)+$/
+/**
+ * How perl reads one switch bundle (#237): whether it turns on `-i`,
+ * and whether it ends in a bare `-e`/`-E`, so the next argument is the
+ * script. `-0` and `-l` take digits; `-i` takes the rest as a backup
+ * suffix; `-e` with text after it is the script itself; `-M`, `-m`,
+ * `-I`, `-x`, `-d`, `-D`, `-V`, `-F` and `-C` take the rest as a value.
+ */
+function perlSwitches(arg: string): { inPlace: boolean; scriptNext: boolean } {
+  const none = { inPlace: false, scriptNext: false }
+  if (!/^-[^-]/.test(arg)) return none
+  for (let at = 1; at < arg.length; at++) {
+    const switchChar = arg[at]!
+    if (switchChar === '0') {
+      if (/[xX]/.test(arg[at + 1] ?? '')) {
+        at++
+        while (/[0-9a-fA-F]/.test(arg[at + 1] ?? '')) at++
+      } else {
+        while (/[0-7]/.test(arg[at + 1] ?? '')) at++
+      }
+    } else if (switchChar === 'l') {
+      while (/[0-7]/.test(arg[at + 1] ?? '')) at++
+    } else if (switchChar === 'i') {
+      return { inPlace: true, scriptNext: false }
+    } else if (switchChar === 'e' || switchChar === 'E') {
+      return { inPlace: false, scriptNext: at === arg.length - 1 }
+    } else if (/[MmIxdDVFC]/.test(switchChar) || !/[a-zA-Z]/.test(switchChar)) {
+      return none
+    }
+  }
+  return none
+}
 
 /** The file operands of an in-place `sed` or `perl` call: script
  *  arguments (`-e`/`-f` values, else sed's first operand) and a BSD
@@ -463,7 +491,7 @@ function inPlaceFiles(args: string[], tool: 'sed' | 'perl'): string[] {
       at++
     } else if (/^--(?:expression|file)=/.test(arg)) {
       scripted = true
-    } else if (tool === 'perl' && PERL_SWITCHES_THEN.test(arg) && arg.endsWith('e')) {
+    } else if (tool === 'perl' && perlSwitches(arg).scriptNext) {
       scripted = true
       at++
     } else if (!arg.startsWith('-')) {
@@ -617,7 +645,7 @@ function scanShellWrites(command: string, cwd: string): {
     } else if (name === 'sed' || name === 'gsed') {
       const inPlace = args.some((arg) => /^--in-place/.test(arg) || /^-[a-zA-Z]*i/.test(arg))
       if (inPlace) inPlaceFiles(args, 'sed').forEach(add)
-    } else if (name === 'perl' && args.some((arg) => /^-(?:[a-zA-Z]|0[0-7]*)*i/.test(arg))) {
+    } else if (name === 'perl' && args.some((arg) => perlSwitches(arg).inPlace)) {
       inPlaceFiles(args, 'perl').forEach(add)
     } else if (name === 'cp' || name === 'mv' || name === 'install' || name === 'ln' || name === 'rsync') {
       const targetDir = args.findIndex((arg) => arg === '-t' || arg === '--target-directory')
