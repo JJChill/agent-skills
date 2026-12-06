@@ -25,6 +25,8 @@ import {
 const COVERS_ANY = /Covers:\s*(?:@id:[\w.-]+|[\w.-]+\.feature(?:\.md)?\s*::)/g
 const MD_HEADING = /^#{1,6}\s/
 const GHERKIN_BOUNDARY = /^\s*(?:@\S|(?:Scenario(?: Outline)?|Example|Rule|Background|Feature):)/
+const GHERKIN_TRAILER = /^\s*(?:#.*)?$/
+const GHERKIN_COMMENT = /^\s*#/
 const SHARED_BODY_FILE = /Scenarios?\.\w+$/
 const DEFAULT_MAX_SHARED_CHARS = 6000
 
@@ -137,10 +139,14 @@ function leadIn(content: string, declaration: number): number {
 /** Each scenario's heading and steps, up to the next scenario or heading. */
 export function scenarioTexts(specFile: string, content: string): ScenarioText[] {
   const lines = content.split(/\r?\n/)
-  const boundary = specFile.endsWith('.md') ? MD_HEADING : GHERKIN_BOUNDARY
+  const gherkin = !specFile.endsWith('.md')
+  const boundary = gherkin ? GHERKIN_BOUNDARY : MD_HEADING
   return extractScenarios(specFile, content).map((scenario) => {
     let end = scenario.line + 1
     while (end < lines.length && !boundary.test(lines[end]!)) end++
+    // Comment lines just above the next scenario lead into it, not out
+    // of this one (issue #239).
+    while (gherkin && end > scenario.line + 1 && GHERKIN_TRAILER.test(lines[end - 1]!)) end--
     return {
       key: scenario.key,
       id: scenario.id,
@@ -224,6 +230,14 @@ don't judge wording or style: another rule does that. When a test
 delegates to a shared scenario body, that body is shown under "Shared
 scenario bodies"; judge the body. If the body isn't shown, judge only
 what the test itself states.
+
+The object a test calls its DSL through is the DSL, not an actor. A
+receiver named after a role (\`developer\` in \`developer.makesASudo()\`,
+or \`driver\`, \`app\`, \`dsl\`), or a block such as \`theOwner { … }\`,
+is the project's naming for its DSL: when the steps it states are the
+scenario's steps, the test acts as the scenario's actor. Report a
+different actor only when a step itself names one ("an administrator
+approves").
 
 ## Violations
 
@@ -393,10 +407,15 @@ export function enforceScenarioFidelity(options: {
   }
 
   function specSidePairs(action: { path: string; content: string }, before: string): Pair[] {
+    const isGherkin = !action.path.endsWith('.md')
     const previous = new Map(scenarioTexts(action.path, before).map((scenario) => [scenario.key, scenario]))
+    // A Gherkin comment changes no step, so it doesn't change the
+    // scenario (issue #239).
+    const steps = (text: string): string =>
+      isGherkin ? text.split('\n').filter((line) => !GHERKIN_COMMENT.test(line)).join('\n') : text
     const changed = scenarioTexts(action.path, action.content).filter((scenario) => {
       const was = previous.get(scenario.key)
-      return was?.text !== scenario.text || (was.wip && !scenario.wip)
+      return !was || steps(was.text) !== steps(scenario.text) || (was.wip && !scenario.wip)
     })
     if (changed.length === 0) return []
     // A wip scenario isn't held to its claims, so a step both sides gain
