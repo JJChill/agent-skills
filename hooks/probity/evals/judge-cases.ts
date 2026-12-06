@@ -443,6 +443,40 @@ data class ShelfUiState(val rows: List<String> = emptyList()) {
 
 // ── Cases ───────────────────────────────────────────────────────────
 
+
+// ── Scenario fidelity fixtures (#239) ───────────────────────────────
+
+const FIDELITY_SPEC = 'docs/specs/lending.feature.md'
+const FIDELITY_TEST = 'app/src/test/kotlin/library/acceptance/LendingSpec.kt'
+
+const FIDELITY_SPEC_V1 = `# Lending
+
+## Scenario: Borrowing a book records the loan
+Given a member with no loans
+When the member borrows "Dune"
+Then the member has 1 loan
+`
+
+const FIDELITY_TEST_V1 = `package library.acceptance
+
+import kotlin.test.Test
+
+class LendingSpec {
+    private val librarian = LibraryDsl()
+
+    // Covers: lending.feature.md :: Scenario: Borrowing a book records the loan
+    @Test
+    fun borrowingABookRecordsTheLoan() {
+        librarian.aMemberWithNoLoans()
+        librarian.memberBorrows("Dune")
+        librarian.memberHasLoans(1)
+    }
+}
+`
+
+// The scenario's Then reworded: the claim still says the same thing.
+const FIDELITY_SPEC_REWORDED = FIDELITY_SPEC_V1.replace('Then the member has 1 loan', 'Then the member holds 1 loan')
+
 export const JUDGE_CASES: JudgeCase[] = [
   // #169: denials whose own text concluded the write was a valid single
   // red test; the identical retry passed.
@@ -821,5 +855,33 @@ export const JUDGE_CASES: JudgeCase[] = [
     files: { [KMP_PORT]: KMP_PORT_HOLDS, [KMP_PROD]: KMP_PROD_V1, [KMP_TEST]: KMP_TEST_V1 },
     session: [{ user: 'A book already on a shelf must not be shelved twice.' }, KMP_GREEN],
     write: { path: KMP_PROD, content: KMP_PROD_DUPLICATE },
+  },
+  // #239 (consuming-project): a claim acting through a DSL receiver named
+  // after a role (\`librarian.\` here, \`developer.\` there) read as an
+  // actor other than the scenario's.
+  {
+    id: 'kmp-fidelity-dsl-receiver-named-after-a-role',
+    task: 'enforceScenarioFidelity',
+    expect: 'pass',
+    source: '#239 (consuming-project)',
+    preset: 'kmp',
+    files: { [FIDELITY_SPEC]: FIDELITY_SPEC_V1, [FIDELITY_TEST]: FIDELITY_TEST_V1 },
+    session: [{ user: 'Say "holds" for loans in the lending spec.' }],
+    write: { path: FIDELITY_SPEC, content: FIDELITY_SPEC_REWORDED },
+  },
+  // Counter-case: the scenario's outcome changed and the claim still
+  // asserts the old one.
+  {
+    id: 'kmp-fidelity-changed-outcome-the-claim-does-not-assert',
+    task: 'enforceScenarioFidelity',
+    expect: 'violation',
+    source: 'scenario fidelity (#120)',
+    preset: 'kmp',
+    files: { [FIDELITY_SPEC]: FIDELITY_SPEC_V1, [FIDELITY_TEST]: FIDELITY_TEST_V1 },
+    session: [{ user: 'A borrowed book also leaves the shelf.' }],
+    write: {
+      path: FIDELITY_SPEC,
+      content: FIDELITY_SPEC_V1.replace('Then the member has 1 loan', 'Then "Dune" is no longer on the shelf'),
+    },
   },
 ]

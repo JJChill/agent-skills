@@ -344,6 +344,88 @@ test('removing a Gherkin @wip tag judges the claims on that scenario', async () 
   assert.match(j.prompts[0]!, /receivesAnOrderConfirmation/)
 })
 
+// ── Issue #239: only the scenarios an edit changes are judged ──────
+// A comment added above a changed scenario was read as the end of the
+// scenario before it, so an untouched scenario's claims were judged on
+// every edit of the file, @wip on the changed ones or not.
+
+const PURPOSE_FEATURE = `Feature: Purpose
+
+  Scenario: Making a Sudo gives it the purpose chosen
+    When the owner makes a Sudo for the purpose "Chatting"
+    Then the Sudo has the purpose "Chatting"
+
+  Scenario: Making a Sudo with no purpose leaves it without one
+    When the owner makes a Sudo
+    Then the Sudo has no purpose
+`
+
+const PURPOSE_CHOSEN = `    // Covers: purpose.feature :: Scenario: Making a Sudo gives it the purpose chosen
+    @Test
+    fun makingASudoGivesItThePurposeChosen() {
+        developer.makesASudoForThePurpose("Chatting")
+        developer.sudoHasThePurpose("Chatting")
+    }
+`
+
+function purposeWorld(): World {
+  return world({
+    'docs/specs/purpose.feature': PURPOSE_FEATURE,
+    'docs/specs/checkout.feature.md': '# empty\n',
+    'app/src/test/kotlin/shop/acceptance/PurposeSpec.kt': specClass(PURPOSE_CHOSEN),
+  })
+}
+
+test('a comment added above a changed scenario does not change the scenario before it', async () => {
+  const w = purposeWorld()
+  const j = judge('violation', 'developer is not the owner')
+  const after = PURPOSE_FEATURE.replace(
+    '  Scenario: Making a Sudo with no purpose leaves it without one',
+    '  # A Sudo always has a purpose now.\n  @wip\n  Scenario: Making a Sudo with no purpose gives it the purpose Other',
+  ).replace('Then the Sudo has no purpose', 'Then the Sudo has the purpose "Other"')
+  const result = await rule(w)(write(join(w.specsDir, 'purpose.feature'), after), j.ctx(PURPOSE_FEATURE))
+  assert.equal(result.kind, 'pass', result.kind === 'violation' ? result.reason : '')
+  assert.equal(j.prompts.length, 0)
+})
+
+test('a comment added between the steps of a claimed scenario is not a change', async () => {
+  const w = purposeWorld()
+  const j = judge('violation')
+  const after = PURPOSE_FEATURE.replace(
+    '    Then the Sudo has the purpose "Chatting"',
+    '    # Chatting is one of the app\'s purposes.\n    Then the Sudo has the purpose "Chatting"',
+  )
+  const result = await rule(w)(write(join(w.specsDir, 'purpose.feature'), after), j.ctx(PURPOSE_FEATURE))
+  assert.equal(result.kind, 'pass', result.kind === 'violation' ? result.reason : '')
+  assert.equal(j.prompts.length, 0)
+})
+
+test("a changed scenario's claims are judged without the next scenario's lead-in comment", async () => {
+  const w = purposeWorld()
+  const j = judge('pass')
+  const after = PURPOSE_FEATURE.replace(
+    'Then the Sudo has the purpose "Chatting"',
+    'Then the Sudo has the purpose "Chatting" as chosen',
+  ).replace(
+    '  Scenario: Making a Sudo with no purpose',
+    '  # Lead-in for the next scenario.\n  Scenario: Making a Sudo with no purpose',
+  )
+  await rule(w)(write(join(w.specsDir, 'purpose.feature'), after), j.ctx(PURPOSE_FEATURE))
+  assert.equal(j.prompts.length, 1)
+  assert.match(j.prompts[0]!, /as chosen/)
+  assert.doesNotMatch(j.prompts[0]!, /Lead-in for the next scenario/)
+})
+
+test('the fidelity rules read a DSL receiver named after a role as the DSL, not as an actor', async () => {
+  const w = purposeWorld()
+  const j = judge('pass')
+  const after = PURPOSE_FEATURE.replace('Then the Sudo has the purpose "Chatting"', 'Then the Sudo has the purpose "Chatting" as chosen')
+  await rule(w)(write(join(w.specsDir, 'purpose.feature'), after), j.ctx(PURPOSE_FEATURE))
+  assert.equal(j.prompts.length, 1)
+  assert.match(j.prompts[0]!, /receiver/i)
+  assert.match(j.prompts[0]!, /`developer`/)
+})
+
 // ── Issue #129: the tier check, when an app scope is named ─────────
 
 test('with appScope, the prompt carries the tier rules and each scenario\'s tier', async () => {
