@@ -13,7 +13,8 @@
  *
  *   - DEAD SCOPE: a block whose globs match zero files
  *   - core-purity rules claiming adapter/DI/UI-looking production paths
- *     (only segments below the claiming glob's literal base count)
+ *     (segments above the last one of the claiming glob's literal base
+ *     are skipped)
  *   - the acceptance-language rule claiming Robot/driver/DSL files
  *
  * Globs are resolved exactly as Probity resolves them — anchoring and
@@ -138,20 +139,39 @@ function walk(dir: string, out: string[] = []): string[] {
   return out
 }
 
+type Include = { matches: (path: string) => boolean; base: string }
+
 /**
- * The path segments of `file` below the literal base of the include
- * glob that claims it (issue #245). The base is where the author
- * deliberately pointed the block, so a `ui` in `ui/palace/src/domain/**`
- * says nothing about the file; an `adapters` dir under it does. When
- * several includes claim the file, the longest base wins; a glob with
- * no literal base (`**\/domain/**`) leaves the path relative to the root.
+ * Compiles a block's include globs once, each with the directory the
+ * adapter check may skip (issue #245): its literal base minus the last
+ * segment. The segments above the base's last one are where the author
+ * pointed the block, so the `ui` in `ui/palace/src/domain/**` says
+ * nothing about a file under it. The base's last segment is what the
+ * glob targets, so `src/adapters/**` is still flagged. A glob with no
+ * wildcard names one file and skips nothing.
  */
-function segmentsBelowBase(file: string, includes: readonly string[]): string[] {
+function compileIncludes(globs: readonly string[]): Include[] {
+  return globs
+    .filter((glob) => !glob.startsWith('!'))
+    .map((glob) => {
+      const scan = picomatch.scan(glob)
+      return {
+        matches: picomatch(glob, { dot: true }),
+        base: scan.isGlob && scan.base ? dirname(scan.base) : '',
+      }
+    })
+}
+
+/**
+ * The segments of `file` the adapter check tests: those below the
+ * deepest skippable directory among the includes that claim it, or the
+ * whole root-relative path when none applies (a `**`-prefixed glob).
+ */
+function segmentsBelowBase(file: string, includes: readonly Include[]): string[] {
   let base = root
-  for (const glob of includes) {
-    if (!picomatch(glob, { dot: true })(file)) continue
-    const candidate = picomatch.scan(glob).base
-    if (candidate.length > base.length && isWithin(candidate, file)) base = candidate
+  for (const include of includes) {
+    if (!include.matches(file)) continue
+    if (include.base.length > base.length && isWithin(include.base, file)) base = include.base
   }
   return relative(base, file).split(/[/\\]/)
 }
@@ -235,7 +255,7 @@ for (const [index, entry] of config.rules.entries()) {
     )
   }
   if (CORE_RULES.test(ruleNames(entry))) {
-    const includes = globs.filter((glob) => !glob.startsWith('!'))
+    const includes = compileIncludes(globs)
     const suspicious = matched.filter((file) => {
       const segments = relative(root, file).split(/[/\\]/)
       const isTest =
