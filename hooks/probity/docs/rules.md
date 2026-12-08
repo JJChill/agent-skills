@@ -125,6 +125,8 @@ All presets (`gates.ts`). Deterministic, delta-based: net-new direct clock, rand
 
 The result is an enforced mark → red → revert → commit round-trip instead of an override. The marker works on any file the TDD block covers, including a test-support stub or fake in a `src/main` source set (judged as production code). An unmarked write denied for lacking a red gets a deny-text note naming the marker.
 
+The revert is one edit that removes the break and the marker together; removing only the marker leaves an unmarked break for the TDD gate to judge. The deny texts don't suggest `git checkout -- <file>`, which reverts the whole file, uncommitted work from the same step included.
+
 ## `enforceControlledPreconditions()`
 
 AI-validated, scoped to the driver and test-control layers (the opposite scoping from `enforceAcceptanceLanguage`). A driver method named for a precondition must establish it (a fixture key, launch environment, or programmed fake), and control wiring is never deleted just because the scenario passes without it. See [Brownfield seam gaps](#brownfield-seam-gaps-preconditions-are-controlled-not-observed).
@@ -149,7 +151,7 @@ Other denials pass through untouched.
 That makes an enforced write → probe → red → revert → prove → commit round-trip.
 
 - An unmarked test-layer write denied for lacking a red gets a deny-text note naming the marker. An agent pinning existing behaviour (say, a branch a mutation review found untested) finds the sanctioned route instead of breaking production to manufacture a red.
-- A test-layer write denied as retrofitting a red test to the code gets a restart-the-cycle note instead: revert the production change and the test, rewrite the test with the corrected expectation, watch it fail, and reapply. Neither marker is offered.
+- A test-layer write denied as retrofitting a red test to the code gets a restart-the-cycle note instead: revert the production change and the test with the edit tool (not `git checkout`, which discards other uncommitted work in the file), rewrite the test with the corrected expectation, watch it fail, and reapply. Neither marker is offered.
 
 ## `withJudgeFailureDiagnostics()`
 

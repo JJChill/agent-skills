@@ -8,6 +8,12 @@
 - **New flag:** `--allow-core <glob>` (repeatable) confirms that the files it matches really are core, for layouts the source-root rule can't tell apart. Like `--allow-empty`, a flag matching no file is a warning, so a typo fails `--strict`.
 - **Migration:** none.
 
+**The mutation-probe and restart hints no longer say to revert with `git checkout -- <file>`** ([#243](https://github.com/JJChill/agent-skills/issues/243), seen in consuming-project). The probe hint, the restart-the-cycle hint and the commit block for a probe left on disk all named `git checkout -- <file>`. That reverts the whole file, so in a red-green step it also wiped the step's uncommitted production work (it once discarded an uncommitted fix), and the project's Kiro lanes deny the command, so the hint named something the agent couldn't run.
+
+- **Now:** the hints say to undo the probe with the edit tool, removing the break and the marker in one edit, and to revert a restarted cycle's production change and test the same way. Each says why not `git checkout`: it also discards any other uncommitted work in the file.
+- **Unchanged:** verdicts. A marked probe still passes, an unmarked break is still judged, and commits are still blocked while a marker is on disk.
+- **Migration:** none.
+
 ## 0.4.74
 
 **The shell-write screen sees `perl -0pi`** ([#237](https://github.com/JJChill/agent-skills/issues/237), seen in consuming-project). A Kiro lane edited two covered Kotlin files with `perl` from the shell and the screen let it through. `perl -0pi -e '…' "$f"` (slurp mode bundled with in-place editing) wasn't recognised as in-place: the switch check allowed only letters before `i`, so the `0` hid it. The variable holding the path was not the problem; it already expanded.
