@@ -306,3 +306,26 @@ export default { rules: [{ files: ['src/*/domain/**'], rules: [forbidContentPatt
   assert.match(out, /claims 1 adapter\/DI\/UI-looking file/, out)
   assert.equal(code, 1, out)
 })
+
+// #245 review: the glob's base is exempt only above its last segment —
+// that last directory is what the glob targets, so a core glob pointing
+// straight at an adapter directory is still flagged.
+for (const [name, files, path] of [
+  ['a core glob naming an adapter directory', ['src/adapters/**'], 'src/adapters/http.ts'],
+  ['a broad glob beside an adapter glob', ['src/**', 'src/adapters/**'], 'src/adapters/http.ts'],
+  ['a slipped infrastructure glob', ['src/core/**', 'src/infrastructure/**'], 'src/infrastructure/db.ts'],
+  ['a literal file glob under an adapter directory', ['src/core/adapters/Http.kt', 'src/core/**'], 'src/core/adapters/Http.kt'],
+]) {
+  test(`${name} is still flagged`, (t) => {
+    const dir = workspace(t, {
+      'probity.config.mjs': `
+function forbidContentPattern() { return { kind: 'pass' } }
+export default { rules: [{ files: ${JSON.stringify(files)}, rules: [forbidContentPattern] }] }
+`,
+      [path]: 'x',
+    })
+    const { code, out } = strictReport(dir)
+    assert.match(out, /claims 1 adapter\/DI\/UI-looking file/, out)
+    assert.equal(code, 1, out)
+  })
+}
