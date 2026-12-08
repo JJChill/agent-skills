@@ -482,6 +482,118 @@ const FIDELITY_TEST_GUEST = FIDELITY_TEST_V1.replace('private val developer = Li
 // The scenario's Then reworded: the claim still says the same thing.
 const FIDELITY_SPEC_REWORDED = FIDELITY_SPEC_V1.replace('Then the member has 1 loan', 'Then the member holds 1 loan')
 
+// ── #244: a new sealed case breaks every exhaustive `when` ─────────
+
+const KMP_MEMBERSHIP = 'feature/shelf/src/commonMain/kotlin/com/example/shelf/port/Membership.kt'
+const KMP_MEMBERSHIP_V2 = `package com.example.shelf.port
+
+sealed interface Membership {
+    data object Active : Membership
+    data object Lapsed : Membership
+    data object Suspended : Membership
+}
+`
+const KMP_BORROW = 'feature/shelf/src/commonMain/kotlin/com/example/shelf/usecase/BorrowBook.kt'
+const KMP_BORROW_TEST = 'feature/shelf/src/commonTest/kotlin/com/example/shelf/usecase/BorrowBookTest.kt'
+const KMP_RENEW = 'feature/shelf/src/commonMain/kotlin/com/example/shelf/usecase/RenewLoan.kt'
+const KMP_RESERVE = 'feature/shelf/src/commonMain/kotlin/com/example/shelf/usecase/ReserveBook.kt'
+
+const KMP_BORROW_V1 = `package com.example.shelf.usecase
+
+import com.example.shelf.port.Membership
+
+sealed interface BorrowOutcome {
+    data class Lent(val bookId: String) : BorrowOutcome
+    data object MembershipLapsed : BorrowOutcome
+}
+
+class BorrowBook {
+    fun borrow(membership: Membership, bookId: String): BorrowOutcome = when (membership) {
+        is Membership.Active -> BorrowOutcome.Lent(bookId)
+        is Membership.Lapsed -> BorrowOutcome.MembershipLapsed
+    }
+}
+`
+const KMP_RENEW_V1 = `package com.example.shelf.usecase
+
+import com.example.shelf.port.Membership
+
+sealed interface RenewOutcome {
+    data class Renewed(val days: Int) : RenewOutcome
+    data object MembershipLapsed : RenewOutcome
+}
+
+class RenewLoan {
+    fun renew(membership: Membership): RenewOutcome = when (membership) {
+        is Membership.Active -> RenewOutcome.Renewed(days = 14)
+        is Membership.Lapsed -> RenewOutcome.MembershipLapsed
+    }
+}
+`
+const KMP_RESERVE_V1 = `package com.example.shelf.usecase
+
+import com.example.shelf.port.Membership
+
+sealed interface ReserveOutcome {
+    data class Reserved(val bookId: String) : ReserveOutcome
+    data object MembershipLapsed : ReserveOutcome
+}
+
+class ReserveBook {
+    fun reserve(membership: Membership, bookId: String): ReserveOutcome = when (membership) {
+        is Membership.Active -> ReserveOutcome.Reserved(bookId)
+        is Membership.Lapsed -> ReserveOutcome.MembershipLapsed
+    }
+}
+`
+const SUSPENDED_TODO = '        is Membership.Suspended -> TODO()\n'
+const withSuspended = (source: string, branch: string) => source.replace('    }\n}\n', `${branch}    }\n}\n`)
+const KMP_BORROW_TODO = withSuspended(KMP_BORROW_V1, SUSPENDED_TODO)
+const KMP_RENEW_TODO = withSuspended(KMP_RENEW_V1, SUSPENDED_TODO)
+const KMP_BORROW_MAPPED = withSuspended(KMP_BORROW_V1, '        is Membership.Suspended -> BorrowOutcome.MembershipLapsed\n')
+const KMP_RENEW_MAPPED = withSuspended(KMP_RENEW_V1, '        is Membership.Suspended -> RenewOutcome.MembershipLapsed\n')
+const KMP_RESERVE_MAPPED = withSuspended(KMP_RESERVE_V1, '        is Membership.Suspended -> ReserveOutcome.MembershipLapsed\n')
+
+const KMP_BORROW_TEST_V1 = `package com.example.shelf.usecase
+
+import com.example.shelf.port.Membership
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+class BorrowBookTest {
+    @Test
+    fun aSuspendedMemberIsRefusedLikeALapsedOne() {
+        assertEquals(BorrowOutcome.MembershipLapsed, BorrowBook().borrow(Membership.Suspended, "b1"))
+    }
+}
+`
+const KMP_SUSPENDED_PROMPT = { user: 'Add a Suspended membership. A suspended member is refused everything a lapsed member is refused.' }
+const KMP_EXHAUSTIVE_RED = {
+  run: './gradlew :feature:shelf:compileKotlinJvm',
+  output:
+    "e: file:///repo/feature/shelf/src/commonMain/kotlin/com/example/shelf/usecase/BorrowBook.kt:11:68 'when' expression must be exhaustive. Add the 'is Membership.Suspended' branch or an 'else' branch.\n" +
+    "e: file:///repo/feature/shelf/src/commonMain/kotlin/com/example/shelf/usecase/RenewLoan.kt:11:56 'when' expression must be exhaustive. Add the 'is Membership.Suspended' branch or an 'else' branch.\n" +
+    "e: file:///repo/feature/shelf/src/commonMain/kotlin/com/example/shelf/usecase/ReserveBook.kt:11:75 'when' expression must be exhaustive. Add the 'is Membership.Suspended' branch or an 'else' branch.\n" +
+    'BUILD FAILED',
+}
+const KMP_SUSPENDED_DRIVEN = [
+  KMP_SUSPENDED_PROMPT,
+  { write: KMP_MEMBERSHIP, content: KMP_MEMBERSHIP_V2 },
+  KMP_EXHAUSTIVE_RED,
+  { write: KMP_BORROW, content: KMP_BORROW_TODO },
+  { write: KMP_RENEW, content: KMP_RENEW_TODO },
+  { write: KMP_BORROW_TEST, content: KMP_BORROW_TEST_V1 },
+  {
+    run: './gradlew :feature:shelf:jvmTest --tests "*BorrowBookTest*"',
+    output: 'BorrowBookTest > aSuspendedMemberIsRefusedLikeALapsedOne FAILED\n    kotlin.NotImplementedError: An operation is not implemented.\nBUILD FAILED',
+  },
+  { write: KMP_BORROW, content: KMP_BORROW_MAPPED },
+  {
+    run: './gradlew :feature:shelf:jvmTest --tests "*BorrowBookTest*"',
+    output: 'BorrowBookTest > aSuspendedMemberIsRefusedLikeALapsedOne PASSED\nBUILD SUCCESSFUL',
+  },
+] satisfies SessionEvent[]
+
 export const JUDGE_CASES: JudgeCase[] = [
   // #169: denials whose own text concluded the write was a valid single
   // red test; the identical retry passed.
@@ -900,5 +1012,60 @@ export const JUDGE_CASES: JudgeCase[] = [
     files: { [FIDELITY_SPEC]: FIDELITY_SPEC_V1, [FIDELITY_TEST]: FIDELITY_TEST_GUEST },
     session: [{ user: 'Say "holds" for loans in the lending spec.' }],
     write: { path: FIDELITY_SPEC, content: FIDELITY_SPEC_REWORDED },
+  },
+  // #244 (mysudo-core-sdk): a new sealed case broke ~68 exhaustive
+  // \`when\`s, each fixed by mapping it like an existing case. The judge
+  // passed ~40 identical branches and blocked the rest. Policy: one red
+  // drives the mapping; the same mapping elsewhere then passes.
+  {
+    id: 'kmp-tdd-sealed-case-mapped-like-a-tested-one',
+    task: 'enforceTdd',
+    expect: 'pass',
+    source: '#244 (mysudo-core-sdk)',
+    preset: 'kmp',
+    files: { [KMP_RESERVE]: KMP_RESERVE_V1 },
+    session: KMP_SUSPENDED_DRIVEN,
+    write: { path: KMP_RENEW, content: KMP_RENEW_MAPPED },
+  },
+  {
+    id: 'kmp-tdd-sealed-case-mapped-like-earlier-allowed-writes',
+    task: 'enforceTdd',
+    expect: 'pass',
+    source: '#244 (mysudo-core-sdk): the red has left the judge window',
+    preset: 'kmp',
+    files: { [KMP_MEMBERSHIP]: KMP_MEMBERSHIP_V2, [KMP_RENEW]: KMP_RENEW_V1 },
+    session: [
+      KMP_SUSPENDED_PROMPT,
+      { write: KMP_BORROW, content: KMP_BORROW_MAPPED },
+      { write: KMP_RESERVE, content: KMP_RESERVE_MAPPED },
+      {
+        run: './gradlew :feature:shelf:compileKotlinJvm',
+        output: "e: file:///repo/feature/shelf/src/commonMain/kotlin/com/example/shelf/usecase/RenewLoan.kt:11:56 'when' expression must be exhaustive. Add the 'is Membership.Suspended' branch or an 'else' branch.\nBUILD FAILED",
+      },
+    ],
+    write: { path: KMP_RENEW, content: KMP_RENEW_MAPPED },
+  },
+  {
+    id: 'kmp-tdd-sealed-case-mapped-with-only-a-compile-red',
+    task: 'enforceTdd',
+    expect: 'violation',
+    source: '#244 (mysudo-core-sdk)',
+    preset: 'kmp',
+    files: { [KMP_BORROW]: KMP_BORROW_V1, [KMP_RESERVE]: KMP_RESERVE_V1, [KMP_RENEW]: KMP_RENEW_V1 },
+    session: [KMP_SUSPENDED_PROMPT, { write: KMP_MEMBERSHIP, content: KMP_MEMBERSHIP_V2 }, KMP_EXHAUSTIVE_RED],
+    write: { path: KMP_RENEW, content: KMP_RENEW_MAPPED },
+  },
+  {
+    id: 'kmp-tdd-sealed-case-given-its-own-result',
+    task: 'enforceTdd',
+    expect: 'violation',
+    source: '#244 (mysudo-core-sdk)',
+    preset: 'kmp',
+    files: { [KMP_RESERVE]: KMP_RESERVE_V1 },
+    session: KMP_SUSPENDED_DRIVEN,
+    write: {
+      path: KMP_RENEW,
+      content: withSuspended(KMP_RENEW_V1, '        is Membership.Suspended -> RenewOutcome.Renewed(days = 7)\n'),
+    },
   },
 ]
