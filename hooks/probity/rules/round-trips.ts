@@ -182,8 +182,10 @@ const RESTART_HINT =
   'for example about the test environment — restart the cycle so the ' +
   'corrected expectation is seen failing: revert the production change ' +
   'made since the red and the test itself with the edit tool (or delete ' +
-  'a file written since the red), not git checkout, which also discards ' +
-  'any other uncommitted work in those files. Write the test again as a new test ' +
+  'a file created since the red). Restoring the code from before the red ' +
+  'is not a deliberate break and needs no probe marker. git checkout -- ' +
+  '<file> also works, but only for a file with no other uncommitted ' +
+  'work: it reverts the whole file. Write the test again as a new test ' +
   'with the corrected expectation, run it and watch it fail on that ' +
   'assertion against the unchanged code, then reapply the production ' +
   'change. Do not loosen the test or pin what the code now produces.'
@@ -202,10 +204,12 @@ const PROBE_HINT =
   'sabotage made to watch a test or scenario fail, in production code ' +
   'or in a stub or fake used only by tests — put `// probity: ' +
   'mutation-probe` in a comment on the changed line and retry. The write ' +
-  'passes; run the tests and watch them fail, then undo the probe with ' +
-  'the edit tool, removing the break and the marker in one edit. Do not ' +
-  'revert the whole file with git checkout: that also discards any other ' +
-  'uncommitted work in it. Commits are blocked while the marker is on disk.'
+  'passes; run the tests and watch them fail, then undo the probe in two ' +
+  'edits with the edit tool: first restore the original code and leave ' +
+  'the marker (that write passes like the probe did), then delete the ' +
+  'marker comment. Do not revert the whole file with git checkout: that ' +
+  'also discards any other uncommitted work in it. Commits are blocked ' +
+  'while the marker is on disk.'
 
 const ATOMIC_FIXTURE_HINT =
   'Note: if this block cites a symbol the write references but does not ' +
@@ -304,8 +308,8 @@ export function withInverseScenarioGuidance(
  * The commit half of the mutation-probe round-trip (see
  * {@link withMutationProbe}): blocks `git commit` while any source
  * file under `roots` still contains the probe marker, listing the
- * files. Undoing the mutation (one edit that removes the break and
- * the marker) clears it, so a clean tree needs no bookkeeping. The
+ * files. Undoing the mutation (restore the code with the marker
+ * kept, then delete the marker) clears it, so a clean tree needs no bookkeeping. The
  * deny text does not suggest `git checkout -- <file>`: it reverts the
  * whole file, uncommitted work included, and some lanes deny it
  * (issue #243).
@@ -337,10 +341,10 @@ export function enforceProbeReversion(options: {
       kind: 'violation',
       reason:
         'Mutation probe(s) still on disk — a deliberate break made to ' +
-        'prove a test bites must be undone before committing. Undo ' +
-        'each with the edit tool, removing the break and the marker in ' +
-        'one edit (git checkout would also discard any other uncommitted ' +
-        'work in the file):\n' +
+        'prove a test bites must be undone before committing. For ' +
+        'each, restore the original code with the edit tool and leave ' +
+        'the marker, then delete the marker comment (git checkout would ' +
+        'also discard any other uncommitted work in the file):\n' +
         outstanding.map((file) => `    ${file}`).join('\n'),
     }
   }

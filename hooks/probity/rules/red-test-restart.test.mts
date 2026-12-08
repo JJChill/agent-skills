@@ -68,9 +68,10 @@ for (const [preset, factory, testPath] of presets) {
       assert.match(text, /fail/i)
       assert.match(text, /new test/i)
       // Issue #243: a whole-file checkout discards other uncommitted
-      // work and is denied in Kiro lanes.
+      // work and is denied in Kiro lanes, so it is only a fallback.
       assert.match(text, /edit tool/i)
-      assert.doesNotMatch(text, /\(git checkout -- <files>/)
+      assert.match(text, /only for a file with no other uncommitted/i)
+      assert.match(text, /needs no probe marker/i)
     })
 
     test(`${preset}: a retrofit denial does not offer the characterization or probe markers — "${reason.slice(0, 40)}…"`, async () => {
