@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+**`probity-scope-report --strict` no longer flags a core glob for the directories it names** ([#245](https://github.com/JJChill/agent-skills/issues/245), seen in JJChill/homelab). The core-purity check warned when any segment of a claimed file's path was `adapter(s)`, `infra(structure)`, `ui` or `di`, including the literal base of the glob that claimed it. A client kept under `ui/<app>/` with its core in `ui/<app>/src/domain/**` could never pass `--strict`, and no flag silenced it.
+
+- **Now:** in the claiming glob's literal base (the part before its first wildcard), the container above the last `src/` or `Sources/` is skipped, so `ui/palace/` in `ui/palace/src/domain/**` no longer counts. Everything from that source root down is still checked: `src/adapters/**`, `src/adapters/http/**` and an `infrastructure/` folder under the base are flagged, as is a `ui` segment a wildcard matched. A base with no source root (`ui/palace/domain/**`), a glob naming a single file, and a `**/…` glob skip nothing, as before.
+- **New flag:** `--allow-core <glob>` (repeatable) confirms that the files it matches really are core, for layouts the source-root rule can't tell apart. Like `--allow-empty`, a flag matching no file is a warning, so a typo fails `--strict`.
+- **Migration:** none.
+
 ## 0.4.74
 
 **The shell-write screen sees `perl -0pi`** ([#237](https://github.com/JJChill/agent-skills/issues/237), seen in mysudo-core-sdk). A Kiro lane edited two covered Kotlin files with `perl` from the shell and the screen let it through. `perl -0pi -e '…' "$f"` (slurp mode bundled with in-place editing) wasn't recognised as in-place: the switch check allowed only letters before `i`, so the `0` hid it. The variable holding the path was not the problem; it already expanded.
