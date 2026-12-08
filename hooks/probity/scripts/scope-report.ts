@@ -13,6 +13,7 @@
  *
  *   - DEAD SCOPE: a block whose globs match zero files
  *   - core-purity rules claiming adapter/DI/UI-looking production paths
+ *     (only segments below the claiming glob's literal base count)
  *   - the acceptance-language rule claiming Robot/driver/DSL files
  *
  * Globs are resolved exactly as Probity resolves them — anchoring and
@@ -49,6 +50,7 @@ import { existsSync, readdirSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 
 import { createJiti } from 'jiti'
+import picomatch from 'picomatch'
 
 import type { Config, RuleBlock } from '@nizos/probity'
 
@@ -136,6 +138,24 @@ function walk(dir: string, out: string[] = []): string[] {
   return out
 }
 
+/**
+ * The path segments of `file` below the literal base of the include
+ * glob that claims it (issue #245). The base is where the author
+ * deliberately pointed the block, so a `ui` in `ui/palace/src/domain/**`
+ * says nothing about the file; an `adapters` dir under it does. When
+ * several includes claim the file, the longest base wins; a glob with
+ * no literal base (`**\/domain/**`) leaves the path relative to the root.
+ */
+function segmentsBelowBase(file: string, includes: readonly string[]): string[] {
+  let base = root
+  for (const glob of includes) {
+    if (!picomatch(glob, { dot: true })(file)) continue
+    const candidate = picomatch.scan(glob).base
+    if (candidate.length > base.length && isWithin(candidate, file)) base = candidate
+  }
+  return relative(base, file).split(/[/\\]/)
+}
+
 function ruleNames(block: RuleBlock): string {
   return block.rules.map((rule) => rule.name || '(unnamed)').join(', ')
 }
@@ -215,12 +235,16 @@ for (const [index, entry] of config.rules.entries()) {
     )
   }
   if (CORE_RULES.test(ruleNames(entry))) {
+    const includes = globs.filter((glob) => !glob.startsWith('!'))
     const suspicious = matched.filter((file) => {
       const segments = relative(root, file).split(/[/\\]/)
       const isTest =
         TEST_FILE.test(segments[segments.length - 1]!) ||
         segments.slice(0, -1).some((segment) => TEST_DIR_SEGMENT.test(segment))
-      return !isTest && segments.some((segment) => ADAPTERISH_SEGMENT.test(segment))
+      return (
+        !isTest &&
+        segmentsBelowBase(file, includes).some((segment) => ADAPTERISH_SEGMENT.test(segment))
+      )
     })
     if (suspicious.length > 0) {
       warnings.push(
