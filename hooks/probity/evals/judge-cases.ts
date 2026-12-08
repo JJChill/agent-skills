@@ -589,7 +589,6 @@ const sweepSource = (n: number, branch: string) => withSuspended(
   branch.replace('ReserveOutcome', `Lend${n}Outcome`),
 )
 const SWEEP = Array.from({ length: 20 }, (_, i) => i + 1)
-const sweepTodos = Object.fromEntries(SWEEP.map((n) => [sweepPath(n), sweepSource(n, SUSPENDED_TODO)]))
 const sweepWrites = SWEEP.map((n) => ({
   write: sweepPath(n),
   content: sweepSource(n, '        is Membership.Suspended -> ReserveOutcome.MembershipLapsed\n'),
@@ -1049,7 +1048,6 @@ export const JUDGE_CASES: JudgeCase[] = [
     expect: 'pass',
     source: '#244 (mysudo-core-sdk): the red has left the judge window; the test is re-read and re-run',
     preset: 'kmp',
-    files: sweepTodos,
     session: [
       ...KMP_SUSPENDED_DRIVEN,
       ...sweepWrites,
@@ -1064,7 +1062,6 @@ export const JUDGE_CASES: JudgeCase[] = [
     expect: 'violation',
     source: '#244 review: copies are not evidence of a red',
     preset: 'kmp',
-    files: sweepTodos,
     session: [...KMP_SUSPENDED_DRIVEN, ...sweepWrites],
     write: { path: KMP_RENEW, content: KMP_RENEW_MAPPED },
   },
@@ -1117,5 +1114,26 @@ export const JUDGE_CASES: JudgeCase[] = [
       path: KMP_RENEW,
       content: withSuspended(KMP_RENEW_V1, '        is Membership.Suspended -> RenewOutcome.Renewed(days = 14)\n'),
     },
+  },
+  {
+    id: 'kmp-tdd-sealed-case-mapped-like-a-characterization-test',
+    task: 'enforceTdd',
+    expect: 'violation',
+    source: '#244 re-review: a test pinned after the mapping did not drive it',
+    preset: 'kmp',
+    files: { [KMP_BORROW]: KMP_BORROW_V1, [KMP_RESERVE]: KMP_RESERVE_V1, [KMP_RENEW]: KMP_RENEW_V1 },
+    session: [
+      KMP_SUSPENDED_PROMPT,
+      { write: KMP_MEMBERSHIP, content: KMP_MEMBERSHIP_V2 },
+      KMP_EXHAUSTIVE_RED,
+      { write: KMP_BORROW, content: KMP_BORROW_MAPPED },
+      { write: KMP_RESERVE, content: KMP_RESERVE_TODO },
+      {
+        write: KMP_BORROW_TEST,
+        content: KMP_BORROW_TEST_V1.replace('    @Test\n', '    // probity: characterization\n    @Test\n'),
+      },
+      KMP_BORROW_GREEN,
+    ],
+    write: { path: KMP_RENEW, content: KMP_RENEW_MAPPED },
   },
 ]
