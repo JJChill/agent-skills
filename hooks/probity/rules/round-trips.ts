@@ -116,10 +116,11 @@ function markedFiles(
  * The bypass is not free: pair this with {@link enforceProbeReversion}
  * so `git commit` is blocked while any probe marker is still on disk.
  * The pair converts an override into an enforced round-trip: mark →
- * watch the test fail → revert (the marker disappears with the
- * mutation) → commit opens again. Removing just the marker while
- * keeping the mutation is a fresh unmarked production write, judged by
- * the wrapped TDD rule as usual.
+ * watch the test fail → restore the code with the marker kept (it
+ * passes like the probe) → delete the marker → commit opens again.
+ * Removing just the marker while keeping the mutation is a fresh
+ * unmarked production write, judged by the wrapped TDD rule as usual,
+ * which judges it against the file on disk and may not see the break.
  *
  * Only the TDD rule is bypassed. Deterministic screens (vendor
  * imports, ambient effects) and the boundary validator still apply to
@@ -183,7 +184,9 @@ const RESTART_HINT =
   'corrected expectation is seen failing: revert the production change ' +
   'made since the red and the test itself with the edit tool (or delete ' +
   'a file created since the red). Restoring the code from before the red ' +
-  'is not a deliberate break and needs no probe marker. git checkout -- ' +
+  'is not a deliberate break and needs no probe marker; if the judge ' +
+  'denies the restore anyway, restore with the marker on the changed ' +
+  'line, then delete the marker. git checkout -- ' +
   '<file> also works, but only for a file with no other uncommitted ' +
   'work: it reverts the whole file. Write the test again as a new test ' +
   'with the corrected expectation, run it and watch it fail on that ' +
@@ -206,10 +209,11 @@ const PROBE_HINT =
   'mutation-probe` in a comment on the changed line and retry. The write ' +
   'passes; run the tests and watch them fail, then undo the probe in two ' +
   'edits with the edit tool: first restore the original code and leave ' +
-  'the marker (that write passes like the probe did), then delete the ' +
-  'marker comment. Do not revert the whole file with git checkout: that ' +
-  'also discards any other uncommitted work in it. Commits are blocked ' +
-  'while the marker is on disk.'
+  'the marker (that write passes like the probe did), run the tests and ' +
+  'watch them pass, then delete the marker comment. git checkout -- ' +
+  '<file> also works, but only for a file with no other uncommitted ' +
+  'work: it reverts the whole file. Commits are blocked while the ' +
+  'marker is on disk.'
 
 const ATOMIC_FIXTURE_HINT =
   'Note: if this block cites a symbol the write references but does not ' +
@@ -309,9 +313,10 @@ export function withInverseScenarioGuidance(
  * {@link withMutationProbe}): blocks `git commit` while any source
  * file under `roots` still contains the probe marker, listing the
  * files. Undoing the mutation (restore the code with the marker
- * kept, then delete the marker) clears it, so a clean tree needs no bookkeeping. The
- * deny text does not suggest `git checkout -- <file>`: it reverts the
- * whole file, uncommitted work included, and some lanes deny it
+ * kept, then delete the marker) clears it, so a clean tree needs no
+ * bookkeeping. The deny text offers `git checkout -- <file>` only for
+ * a file with no other uncommitted work: it reverts the whole file,
+ * uncommitted work included, and some lanes deny it
  * (issue #243).
  * Deterministic filesystem scan — no AI call.
  *
@@ -343,8 +348,9 @@ export function enforceProbeReversion(options: {
         'Mutation probe(s) still on disk — a deliberate break made to ' +
         'prove a test bites must be undone before committing. For ' +
         'each, restore the original code with the edit tool and leave ' +
-        'the marker, then delete the marker comment (git checkout would ' +
-        'also discard any other uncommitted work in the file):\n' +
+        'the marker, run the tests, then delete the marker comment. git ' +
+        'checkout -- <file> also works, but only for a file with no other ' +
+        'uncommitted work: it reverts the whole file.\n' +
         outstanding.map((file) => `    ${file}`).join('\n'),
     }
   }

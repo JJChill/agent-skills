@@ -56,15 +56,16 @@ for (const reason of [
 
 // Issue #243: `git checkout -- <file>` reverts the whole file, wiping
 // uncommitted work from the same step, and Kiro lanes deny it. The
-// hint names an edit that undoes the break and the marker together.
+// hint restores the code with the marker kept, then deletes the
+// marker; a checkout is only a fallback for a file with no other work.
 test('the probe hint undoes the probe with an edit, not a whole-file checkout', async () => {
   const { rule } = denying('No failing test drives this change.')
   const result = await withMutationProbe(rule)(write('fun keyId(k: ByteArray) = digest("SHA-1", k)\n'), ctx)
   const text = (result as { reason: string }).reason
   assert.match(text, /edit tool/i)
   assert.match(text, /leave the marker/i)
-  assert.match(text, /then delete the marker/i)
-  assert.doesNotMatch(text, /git checkout --/)
+  assert.match(text, /watch them pass, then delete the marker/i)
+  assert.match(text, /only for a file with no other uncommitted work/i)
 })
 
 test('the commit block names an edit-tool revert, not a whole-file checkout', (t) => {
@@ -77,7 +78,21 @@ test('the commit block names an edit-tool revert, not a whole-file checkout', (t
   assert.match(text, /edit tool/i)
   assert.match(text, /Probe\.kt/)
   assert.match(text, /leave the marker/i)
-  assert.doesNotMatch(text, /git checkout --/)
+  assert.match(text, /only for a file with no other uncommitted work/i)
+})
+
+// The two-step undo depends on these: a restore that keeps the marker
+// passes without the TDD rule, and a write without it is judged.
+test('a restore that keeps the marker passes without the TDD rule; removing the marker is judged', async () => {
+  const { calls, rule } = denying('No failing test drives this change.')
+  const restored = await withMutationProbe(rule)(
+    write('fun keyId(k: ByteArray) = digest("SHA-256", k) // probity: mutation-probe\n'),
+    ctx,
+  )
+  assert.equal(restored.kind, 'pass')
+  assert.equal(calls.length, 0)
+  await withMutationProbe(rule)(write('fun keyId(k: ByteArray) = digest("SHA-256", k)\n'), ctx)
+  assert.equal(calls.length, 1)
 })
 
 test('other denials pass through untouched', async () => {
