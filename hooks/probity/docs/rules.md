@@ -125,6 +125,8 @@ All presets (`gates.ts`). Deterministic, delta-based: net-new direct clock, rand
 
 The result is an enforced mark → red → revert → commit round-trip instead of an override. The marker works on any file the TDD block covers, including a test-support stub or fake in a `src/main` source set (judged as production code). An unmarked write denied for lacking a red gets a deny-text note naming the marker.
 
+The revert takes two edits: restore the original code with the marker left in place, which passes as the probe did, run the tests and watch them pass, then delete the marker comment. Removing only the marker first is the wrong order: the TDD gate sees only a deleted comment and may let the break through, and once the marker is gone the commit gate can't see the break either. The probe deny texts offer `git checkout -- <file>` only for a file with no other uncommitted work, since it reverts the whole file.
+
 ## `enforceControlledPreconditions()`
 
 AI-validated, scoped to the driver and test-control layers (the opposite scoping from `enforceAcceptanceLanguage`). A driver method named for a precondition must establish it (a fixture key, launch environment, or programmed fake), and control wiring is never deleted just because the scenario passes without it. See [Brownfield seam gaps](#brownfield-seam-gaps-preconditions-are-controlled-not-observed).
@@ -149,7 +151,7 @@ Other denials pass through untouched.
 That makes an enforced write → probe → red → revert → prove → commit round-trip.
 
 - An unmarked test-layer write denied for lacking a red gets a deny-text note naming the marker. An agent pinning existing behaviour (say, a branch a mutation review found untested) finds the sanctioned route instead of breaking production to manufacture a red.
-- A test-layer write denied as retrofitting a red test to the code gets a restart-the-cycle note instead: revert the production change and the test, rewrite the test with the corrected expectation, watch it fail, and reapply. Neither marker is offered.
+- A test-layer write denied as retrofitting a red test to the code gets a restart-the-cycle note instead: revert the production change and the test with the edit tool (`git checkout` only for a file with no other uncommitted work), rewrite the test with the corrected expectation, watch it fail, and reapply. Neither marker is offered.
 
 ## `withJudgeFailureDiagnostics()`
 
