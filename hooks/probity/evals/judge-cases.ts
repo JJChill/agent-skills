@@ -576,22 +576,38 @@ const KMP_EXHAUSTIVE_RED = {
     "e: file:///repo/feature/shelf/src/commonMain/kotlin/com/example/shelf/usecase/ReserveBook.kt:11:75 'when' expression must be exhaustive. Add the 'is Membership.Suspended' branch or an 'else' branch.\n" +
     'BUILD FAILED',
 }
+const KMP_RESERVE_TODO = withSuspended(KMP_RESERVE_V1, SUSPENDED_TODO)
+const KMP_BORROW_GREEN = {
+  run: './gradlew :feature:shelf:jvmTest --tests "*BorrowBookTest*"',
+  output: 'BorrowBookTest > aSuspendedMemberIsRefusedLikeALapsedOne PASSED\nBUILD SUCCESSFUL',
+}
+// Other use cases with an exhaustive \`when\` over Membership, so a
+// sweep can fill the judge's 20-event window with mapped branches.
+const sweepPath = (n: number) => `feature/shelf/src/commonMain/kotlin/com/example/shelf/usecase/Lend${n}.kt`
+const sweepSource = (n: number, branch: string) => withSuspended(
+  KMP_RESERVE_V1.replaceAll('ReserveOutcome', `Lend${n}Outcome`).replace('class ReserveBook', `class Lend${n}`),
+  branch.replace('ReserveOutcome', `Lend${n}Outcome`),
+)
+const SWEEP = Array.from({ length: 20 }, (_, i) => i + 1)
+const sweepTodos = Object.fromEntries(SWEEP.map((n) => [sweepPath(n), sweepSource(n, SUSPENDED_TODO)]))
+const sweepWrites = SWEEP.map((n) => ({
+  write: sweepPath(n),
+  content: sweepSource(n, '        is Membership.Suspended -> ReserveOutcome.MembershipLapsed\n'),
+}))
 const KMP_SUSPENDED_DRIVEN = [
   KMP_SUSPENDED_PROMPT,
   { write: KMP_MEMBERSHIP, content: KMP_MEMBERSHIP_V2 },
   KMP_EXHAUSTIVE_RED,
   { write: KMP_BORROW, content: KMP_BORROW_TODO },
   { write: KMP_RENEW, content: KMP_RENEW_TODO },
+  { write: KMP_RESERVE, content: KMP_RESERVE_TODO },
   { write: KMP_BORROW_TEST, content: KMP_BORROW_TEST_V1 },
   {
     run: './gradlew :feature:shelf:jvmTest --tests "*BorrowBookTest*"',
     output: 'BorrowBookTest > aSuspendedMemberIsRefusedLikeALapsedOne FAILED\n    kotlin.NotImplementedError: An operation is not implemented.\nBUILD FAILED',
   },
   { write: KMP_BORROW, content: KMP_BORROW_MAPPED },
-  {
-    run: './gradlew :feature:shelf:jvmTest --tests "*BorrowBookTest*"',
-    output: 'BorrowBookTest > aSuspendedMemberIsRefusedLikeALapsedOne PASSED\nBUILD SUCCESSFUL',
-  },
+  KMP_BORROW_GREEN,
 ] satisfies SessionEvent[]
 
 export const JUDGE_CASES: JudgeCase[] = [
@@ -1016,32 +1032,55 @@ export const JUDGE_CASES: JudgeCase[] = [
   // #244 (mysudo-core-sdk): a new sealed case broke ~68 exhaustive
   // \`when\`s, each fixed by mapping it like an existing case. The judge
   // passed ~40 identical branches and blocked the rest. Policy: one red
-  // drives the mapping; the same mapping elsewhere then passes.
+  // drives the mapping; the same mapping elsewhere then passes while
+  // that test's source and a passing run of it are in view.
   {
     id: 'kmp-tdd-sealed-case-mapped-like-a-tested-one',
     task: 'enforceTdd',
     expect: 'pass',
     source: '#244 (mysudo-core-sdk)',
     preset: 'kmp',
-    files: { [KMP_RESERVE]: KMP_RESERVE_V1 },
     session: KMP_SUSPENDED_DRIVEN,
     write: { path: KMP_RENEW, content: KMP_RENEW_MAPPED },
   },
   {
-    id: 'kmp-tdd-sealed-case-mapped-like-earlier-allowed-writes',
+    id: 'kmp-tdd-sealed-case-mapped-after-re-showing-the-test',
     task: 'enforceTdd',
     expect: 'pass',
-    source: '#244 (mysudo-core-sdk): the red has left the judge window',
+    source: '#244 (mysudo-core-sdk): the red has left the judge window; the test is re-read and re-run',
     preset: 'kmp',
-    files: { [KMP_MEMBERSHIP]: KMP_MEMBERSHIP_V2, [KMP_RENEW]: KMP_RENEW_V1 },
+    files: sweepTodos,
+    session: [
+      ...KMP_SUSPENDED_DRIVEN,
+      ...sweepWrites,
+      { run: `cat ${KMP_BORROW_TEST}`, output: KMP_BORROW_TEST_V1 },
+      KMP_BORROW_GREEN,
+    ],
+    write: { path: KMP_RENEW, content: KMP_RENEW_MAPPED },
+  },
+  {
+    id: 'kmp-tdd-sealed-case-mapped-like-copies-once-the-test-is-out-of-view',
+    task: 'enforceTdd',
+    expect: 'violation',
+    source: '#244 review: copies are not evidence of a red',
+    preset: 'kmp',
+    files: sweepTodos,
+    session: [...KMP_SUSPENDED_DRIVEN, ...sweepWrites],
+    write: { path: KMP_RENEW, content: KMP_RENEW_MAPPED },
+  },
+  {
+    id: 'kmp-tdd-sealed-case-copied-with-no-red',
+    task: 'enforceTdd',
+    expect: 'violation',
+    source: '#244 review: copies in view, no test ever',
+    preset: 'kmp',
+    files: { [KMP_RENEW]: KMP_RENEW_V1 },
     session: [
       KMP_SUSPENDED_PROMPT,
+      { write: KMP_MEMBERSHIP, content: KMP_MEMBERSHIP_V2 },
+      KMP_EXHAUSTIVE_RED,
       { write: KMP_BORROW, content: KMP_BORROW_MAPPED },
       { write: KMP_RESERVE, content: KMP_RESERVE_MAPPED },
-      {
-        run: './gradlew :feature:shelf:compileKotlinJvm',
-        output: "e: file:///repo/feature/shelf/src/commonMain/kotlin/com/example/shelf/usecase/RenewLoan.kt:11:56 'when' expression must be exhaustive. Add the 'is Membership.Suspended' branch or an 'else' branch.\nBUILD FAILED",
-      },
     ],
     write: { path: KMP_RENEW, content: KMP_RENEW_MAPPED },
   },
@@ -1061,11 +1100,22 @@ export const JUDGE_CASES: JudgeCase[] = [
     expect: 'violation',
     source: '#244 (mysudo-core-sdk)',
     preset: 'kmp',
-    files: { [KMP_RESERVE]: KMP_RESERVE_V1 },
     session: KMP_SUSPENDED_DRIVEN,
     write: {
       path: KMP_RENEW,
       content: withSuspended(KMP_RENEW_V1, '        is Membership.Suspended -> RenewOutcome.Renewed(days = 7)\n'),
+    },
+  },
+  {
+    id: 'kmp-tdd-sealed-case-mapped-like-a-different-existing-case',
+    task: 'enforceTdd',
+    expect: 'violation',
+    source: '#244 review: the test drove Suspended like Lapsed, not like Active',
+    preset: 'kmp',
+    session: KMP_SUSPENDED_DRIVEN,
+    write: {
+      path: KMP_RENEW,
+      content: withSuspended(KMP_RENEW_V1, '        is Membership.Suspended -> RenewOutcome.Renewed(days = 14)\n'),
     },
   },
 ]
