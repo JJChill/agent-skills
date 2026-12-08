@@ -125,7 +125,7 @@ All presets (`gates.ts`). Deterministic, delta-based: net-new direct clock, rand
 
 The result is an enforced mark → red → revert → commit round-trip instead of an override. The marker works on any file the TDD block covers, including a test-support stub or fake in a `src/main` source set (judged as production code). An unmarked write denied for lacking a red gets a deny-text note naming the marker.
 
-The revert takes two edits: restore the original code with the marker left in place, which passes as the probe did, then delete the marker comment. Removing only the marker first would leave an unmarked break for the TDD gate to judge. The deny texts don't suggest `git checkout -- <file>`, which reverts the whole file, uncommitted work from the same step included.
+The revert takes two edits: restore the original code with the marker left in place, which passes as the probe did, run the tests and watch them pass, then delete the marker comment. Removing only the marker first is the wrong order: the TDD gate sees only a deleted comment and may let the break through, and once the marker is gone the commit gate can't see the break either. The probe deny texts offer `git checkout -- <file>` only for a file with no other uncommitted work, since it reverts the whole file.
 
 ## `enforceControlledPreconditions()`
 
