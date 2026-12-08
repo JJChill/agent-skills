@@ -13,6 +13,14 @@
 - **Now:** the probe hint and the commit block say to undo a probe in two edits with the edit tool: restore the original code and leave the marker, which passes as the probe did, run the tests and watch them pass, then delete the marker comment. The judge never has to approve restored code; it sees only a deleted comment. The restart hint says to revert the production change and the test with the edit tool, says that restoring pre-red code needs no probe marker (and how to use one if the judge denies the restore anyway). All three offer `git checkout -- <file>` only for a file with no other uncommitted work, since it reverts the whole file.
 - **Unchanged:** verdicts. A marked probe still passes, an unmarked break is still judged, and commits are still blocked while a marker is on disk.
 - **Migration:** none.
+- **Migration:** none.
+
+**The Kotlin TDD judge rules alike on a new sealed case mapped like an existing one** ([#244](https://github.com/JJChill/agent-skills/issues/244), seen in consuming-project). Adding `SessionAccess.AccountGone` broke about 68 exhaustive `when`s, and a Kiro lane fixed each by mapping the new case the way `NotSignedIn` is mapped. The judge let about 40 of those identical branches through untested, then blocked the rest and asked for a test each. The judge's text said only that a compile red authorizes placeholders, so it had no rule for this, and once the session grew, the earlier evidence had left its 20-event window.
+
+- **Now:** after the compile red from adding a sealed case, a `TODO()` branch for it is the placeholder, as before. The first real branch needs a red: a test that fails because of the new case (a `NotImplementedError` from its placeholder counts). Once one test has driven a `when` to give the new case the same result as an existing case, the same mapping in any other exhaustive `when` over that type, in any file, is allowed without its own red. The judge takes earlier writes in the session that added the same mapping, and weren't blocked, as evidence that the red came first, even when it has left the window.
+- **Still needs a red:** a branch that gives the new case anything else (its own result, a different value, an extra call), and a real mapping when the session shows only the compile red.
+- **Eval cases:** four in `evals/judge-cases.ts`: the mapping after a driving red (pass), the mapping after earlier allowed copies with the red out of view (pass), the mapping with only the compile red (violation), and the new case given its own result (violation). Replayed on `claude-opus-5-5` with 3 repeats: 12 of 12 agreed; the other TDD cases kept their verdicts.
+- **Migration:** none. Kotlin and KMP presets; the Swift judge is unchanged.
 
 ## 0.4.74
 
