@@ -329,3 +329,77 @@ export default { rules: [{ files: ${JSON.stringify(files)}, rules: [forbidConten
     assert.equal(code, 1, out)
   })
 }
+
+// #245 re-review: an adapter directory anywhere in the base below its
+// last source root is still flagged; only the container above it
+// (`ui/palace/` in `ui/palace/src/domain/**`) is skipped.
+for (const [name, files, path] of [
+  ['a core glob inside an adapter directory', ['src/adapters/http/**'], 'src/adapters/http/client.ts'],
+  ['a slipped glob inside an infrastructure directory', ['src/core/**', 'src/infrastructure/persistence/**'], 'src/infrastructure/persistence/db.ts'],
+  ['a broad glob beside a deeper adapter glob', ['src/**', 'src/adapters/http/**'], 'src/adapters/http/client.ts'],
+  ['a base with no source root', ['ui/palace/domain/**'], 'ui/palace/domain/x.ts'],
+]) {
+  test(`${name} is still flagged`, (t) => {
+    const dir = workspace(t, {
+      'probity.config.mjs': `
+function forbidContentPattern() { return { kind: 'pass' } }
+export default { rules: [{ files: ${JSON.stringify(files)}, rules: [forbidContentPattern] }] }
+`,
+      [path]: 'x',
+    })
+    const { code, out } = strictReport(dir)
+    assert.match(out, /claims 1 adapter\/DI\/UI-looking file/, out)
+    assert.equal(code, 1, out)
+  })
+}
+
+const LITERAL_CORE_CONFIG = `
+function forbidContentPattern() { return { kind: 'pass' } }
+export default { rules: [{ files: ['ui/palace/domain/**', 'ui/palace/Model.ts'], rules: [forbidContentPattern] }] }
+`
+
+test('--allow-core confirms a flagged path really is core', (t) => {
+  const dir = workspace(t, {
+    'probity.config.mjs': LITERAL_CORE_CONFIG,
+    'ui/palace/domain/x.ts': 'x',
+    'ui/palace/Model.ts': 'x',
+  })
+  const { code, out } = strictReport(dir, ['--allow-core', 'ui/palace/domain/**', '--allow-core', 'ui/palace/Model.ts'])
+  assert.match(out, /No scoping warnings\./, out)
+  assert.equal(code, 0, out)
+})
+
+test('--allow-core only covers the paths it matches', (t) => {
+  const dir = workspace(t, {
+    'probity.config.mjs': LITERAL_CORE_CONFIG,
+    'ui/palace/domain/x.ts': 'x',
+    'ui/palace/Model.ts': 'x',
+  })
+  const { code, out } = strictReport(dir, ['--allow-core', 'ui/palace/domain/**'])
+  assert.match(out, /claims 1 adapter\/DI\/UI-looking file\(s\), e\.g\. ui\/palace\/Model\.ts/, out)
+  assert.equal(code, 1, out)
+})
+
+test('an --allow-core glob that matches nothing warns', (t) => {
+  const dir = workspace(t, {
+    'probity.config.mjs': LITERAL_CORE_CONFIG,
+    'ui/palace/domain/x.ts': 'x',
+    'ui/palace/Model.ts': 'x',
+  })
+  const { code, out } = strictReport(dir, ['--allow-core', 'ui/palace/domain/**', '--allow-core', 'ui/palace/Model.ts', '--allow-core', 'ui/plaace/**'])
+  assert.match(out, /--allow-core ui\/plaace\/\*\* matches no file/, out)
+  assert.equal(code, 1, out)
+})
+
+test('a src directory above the repo is not taken as the source root', (t) => {
+  const outer = workspace(t, {
+    'src/repo/probity.config.mjs': `
+function forbidContentPattern() { return { kind: 'pass' } }
+export default { rules: [{ files: ['ui/palace/domain/**'], rules: [forbidContentPattern] }] }
+`,
+    'src/repo/ui/palace/domain/x.ts': 'x',
+  })
+  const { code, out } = strictReport(join(outer, 'src', 'repo'))
+  assert.match(out, /claims 1 adapter\/DI\/UI-looking file/, out)
+  assert.equal(code, 1, out)
+})
