@@ -259,3 +259,50 @@ test('does not warn about the config location when it sits inside --root', (t) =
   const dir = workspace(t, { 'probity.config.mjs': CONFIG, 'sdk/src/main/kotlin/domain/A.kt': 'x' })
   assert.doesNotMatch(report(dir), /CONFIG OUTSIDE ROOT/)
 })
+
+// Issue #245: only path segments below a glob's static prefix count as
+// evidence a core rule points at adapters. The literal base is where
+// the author deliberately pointed the rule.
+const CORE_UNDER_UI_CONFIG = `
+function forbidContentPattern() { return { kind: 'pass' } }
+export default {
+  rules: [
+    { files: ['ui/palace/src/world/**', 'ui/palace/src/domain/**'], rules: [forbidContentPattern] },
+  ],
+}
+`
+
+test('a core glob whose literal base path holds a ui segment passes --strict', (t) => {
+  const dir = workspace(t, {
+    'probity.config.mjs': CORE_UNDER_UI_CONFIG,
+    'ui/palace/src/domain/x.ts': 'export const x = 1',
+    'ui/palace/src/world/y.ts': 'export const y = 1',
+  })
+  const { code, out } = strictReport(dir)
+  assert.match(out, /No scoping warnings\./, out)
+  assert.equal(code, 0, out)
+})
+
+test('an adapter segment below a core glob\'s literal base is still flagged', (t) => {
+  const dir = workspace(t, {
+    'probity.config.mjs': CORE_UNDER_UI_CONFIG,
+    'ui/palace/src/domain/x.ts': 'export const x = 1',
+    'ui/palace/src/domain/adapters/http.ts': 'export const http = 1',
+  })
+  const { code, out } = strictReport(dir)
+  assert.match(out, /claims 1 adapter\/DI\/UI-looking file\(s\), e\.g\. ui\/palace\/src\/domain\/adapters\/http\.ts/, out)
+  assert.equal(code, 1, out)
+})
+
+test('a wildcard in the glob ends its literal base', (t) => {
+  const dir = workspace(t, {
+    'probity.config.mjs': `
+function forbidContentPattern() { return { kind: 'pass' } }
+export default { rules: [{ files: ['src/*/domain/**'], rules: [forbidContentPattern] }] }
+`,
+    'src/ui/domain/x.ts': 'export const x = 1',
+  })
+  const { code, out } = strictReport(dir)
+  assert.match(out, /claims 1 adapter\/DI\/UI-looking file/, out)
+  assert.equal(code, 1, out)
+})

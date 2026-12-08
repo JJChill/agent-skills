@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+**`probity-scope-report --strict` no longer flags a core glob for the directories it names** ([#245](https://github.com/JJChill/agent-skills/issues/245), seen in JJChill/homelab). The core-purity check warned when any segment of a claimed file's path was `adapter(s)`, `infra(structure)`, `ui` or `di`, including the literal base of the glob that claimed it. A client kept under `ui/<app>/` with its core in `ui/<app>/src/domain/**` could never pass `--strict`, and no flag silenced it.
+
+- **Now:** only the segments below the claiming glob's literal base count: the part before its first wildcard, such as `ui/palace/src/domain/` in `ui/palace/src/domain/**`, is where the author pointed the rules. An `adapters/` directory under that base is still flagged, and so is a `ui` segment a wildcard matched (`src/*/domain/**` claiming `src/ui/domain/x.ts`). When several globs claim a file, the longest base is used; a `**/…` glob has no base, so the whole path counts as before.
+- **Migration:** none.
+
 ## 0.4.74
 
 **The shell-write screen sees `perl -0pi`** ([#237](https://github.com/JJChill/agent-skills/issues/237), seen in consuming-project). A Kiro lane edited two covered Kotlin files with `perl` from the shell and the screen let it through. `perl -0pi -e '…' "$f"` (slurp mode bundled with in-place editing) wasn't recognised as in-place: the switch check allowed only letters before `i`, so the `0` hid it. The variable holding the path was not the problem; it already expanded.
