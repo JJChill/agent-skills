@@ -13,6 +13,8 @@
  *
  *   - DEAD SCOPE: a block whose globs match zero files
  *   - core-purity rules claiming adapter/DI/UI-looking production paths
+ *     (the container above the last src/ or Sources/ in the claiming
+ *     glob's literal base is skipped; --allow-core confirms the rest)
  *   - the acceptance-language rule claiming Robot/driver/DSL files
  *
  * Globs are resolved exactly as Probity resolves them — anchoring and
@@ -25,6 +27,14 @@
  *                             [--root .] [--strict]
  *
  *   npx probity-scope-report --strict --allow-empty 'src/adapters/**'
+ *   npx probity-scope-report --strict --allow-core 'ui/palace/domain/**'
+ *
+ * --allow-core <glob> (repeatable) confirms that the files it matches
+ * really are core, so the adapter/DI/UI-looking check skips them. Use
+ * it when a core lives under a directory with such a name that the
+ * report can't tell is a container: no src/ or Sources/ below it in
+ * the glob, or a glob naming a single file. A flag matching no file is
+ * a warning.
  *
  * --config defaults to probity.config.{ts,mts,js,mjs} found in
  * --root; --root defaults to the current working directory. --strict
@@ -49,6 +59,7 @@ import { existsSync, readdirSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 
 import { createJiti } from 'jiti'
+import picomatch from 'picomatch'
 
 import type { Config, RuleBlock } from '@nizos/probity'
 
@@ -86,10 +97,10 @@ const TEST_FILE = /(?:Tests?|Spec)\.\w+$|\.(?:test|spec)\.\w+$/
 const LANGUAGE_RULES = /AcceptanceLanguage/
 const DRIVERISH_FILE = /(Robot|Driver|Dsl)\.\w+$|[/\\](drivers?|dsl)[/\\]/
 
-type Args = { config?: string; root?: string; strict: boolean; allowEmpty: string[] }
+type Args = { config?: string; root?: string; strict: boolean; allowEmpty: string[]; allowCore: string[] }
 
 function parseArgs(argv: string[]): Args {
-  const out: Args = { strict: false, allowEmpty: [] }
+  const out: Args = { strict: false, allowEmpty: [], allowCore: [] }
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--config') out.config = argv[++i]
     else if (argv[i] === '--root') out.root = argv[++i]
@@ -101,6 +112,13 @@ function parseArgs(argv: string[]): Args {
         process.exit(2)
       }
       out.allowEmpty.push(glob)
+    } else if (argv[i] === '--allow-core') {
+      const glob = argv[++i]
+      if (!glob) {
+        console.error('--allow-core needs a glob')
+        process.exit(2)
+      }
+      out.allowCore.push(glob)
     }
     else {
       console.error(`Unknown argument: ${argv[i]}`)
@@ -136,6 +154,65 @@ function walk(dir: string, out: string[] = []): string[] {
   return out
 }
 
+type Include = { matches: (path: string) => boolean; base: string }
+
+// A source root: the directory a module's code starts below. What sits
+// above it in a glob's literal base is a container (a client's home
+// directory, a package), not a layer.
+const SOURCE_ROOT_SEGMENT = /^(?:src|Sources)$/
+
+/**
+ * The part of a literal base above its last source-root segment, or
+ * '' when it has none (issue #245): `…/ui/palace/src/domain` gives
+ * `…/ui/palace`; `…/src/adapters/http` gives the directory holding
+ * `src`, and `…/ui/palace/domain` gives ''. A container at or above
+ * the report root is ignored by the caller, so a `src` above the repo
+ * skips nothing.
+ */
+function containerOf(base: string): string {
+  const segments = base.split('/')
+  for (let i = segments.length - 1; i > 0; i--) {
+    if (SOURCE_ROOT_SEGMENT.test(segments[i]!)) return segments.slice(0, i).join('/')
+  }
+  return ''
+}
+
+/**
+ * Compiles a block's include globs once, each with the directory the
+ * adapter check may skip: the container above the last source root in
+ * its literal base, where the author pointed the block. So the `ui` in
+ * `ui/palace/src/domain/**` says nothing about a file under it, while
+ * every segment from the source root down is checked and
+ * `src/adapters/http/**` is still flagged. A base with no source root,
+ * and a glob with no wildcard, skip nothing: confirm such paths with
+ * --allow-core.
+ */
+function compileIncludes(globs: readonly string[]): Include[] {
+  return globs
+    .filter((glob) => !glob.startsWith('!'))
+    .map((glob) => {
+      const scan = picomatch.scan(glob)
+      return {
+        matches: picomatch(glob, { dot: true }),
+        base: scan.isGlob ? containerOf(scan.base) : '',
+      }
+    })
+}
+
+/**
+ * The segments of `file` the adapter check tests: those below the
+ * deepest skippable directory among the includes that claim it, or the
+ * whole root-relative path when none applies (a `**`-prefixed glob).
+ */
+function segmentsBelowBase(file: string, includes: readonly Include[]): string[] {
+  let base = root
+  for (const include of includes) {
+    if (!include.matches(file)) continue
+    if (include.base.length > base.length && isWithin(include.base, file)) base = include.base
+  }
+  return relative(base, file).split(/[/\\]/)
+}
+
 function ruleNames(block: RuleBlock): string {
   return block.rules.map((rule) => rule.name || '(unnamed)').join(', ')
 }
@@ -156,6 +233,17 @@ console.log(`Repo root: ${root} (${tree.length} files scanned)`)
 console.log(`Globs anchored at: ${configDir} (the config's directory, as Probity anchors them)\n`)
 
 const warnings: string[] = []
+// --allow-core (issue #245): paths the user confirms really are core,
+// anchored like the config's own globs.
+const allowCore = args.allowCore.map((glob) => ({ glob, matches: buildMatcher([anchorGlob(glob, configDir)]) }))
+function confirmedCore(file: string): boolean {
+  return allowCore.some((entry) => entry.matches(file))
+}
+for (const { glob, matches } of allowCore) {
+  if (!tree.some(matches)) {
+    warnings.push(`--allow-core ${glob} matches no file — check the spelling, or drop the flag.`)
+  }
+}
 if (!isWithin(root, configDir)) {
   warnings.push(
     `CONFIG OUTSIDE ROOT: ${configPath} is not inside ${root}. Probity anchors the same way at runtime: ` +
@@ -215,12 +303,17 @@ for (const [index, entry] of config.rules.entries()) {
     )
   }
   if (CORE_RULES.test(ruleNames(entry))) {
+    const includes = compileIncludes(globs)
     const suspicious = matched.filter((file) => {
       const segments = relative(root, file).split(/[/\\]/)
       const isTest =
         TEST_FILE.test(segments[segments.length - 1]!) ||
         segments.slice(0, -1).some((segment) => TEST_DIR_SEGMENT.test(segment))
-      return !isTest && segments.some((segment) => ADAPTERISH_SEGMENT.test(segment))
+      return (
+        !isTest &&
+        !confirmedCore(file) &&
+        segmentsBelowBase(file, includes).some((segment) => ADAPTERISH_SEGMENT.test(segment))
+      )
     })
     if (suspicious.length > 0) {
       warnings.push(
