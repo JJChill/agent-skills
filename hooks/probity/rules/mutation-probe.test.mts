@@ -5,13 +5,12 @@
 // `// probity: mutation-probe` marker; a denial that reads like that
 // case names it, so the agent finds the route in either harness.
 import assert from 'node:assert/strict'
-import test from 'node:test'
-
-import type { Action, Rule, RuleContext, RuleResult } from '@nizos/probity'
-
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import test from 'node:test'
+
+import type { Action, Rule, RuleContext, RuleResult } from '@nizos/probity'
 
 import { enforceProbeReversion, withMutationProbe } from './kotlin.ts'
 
@@ -63,8 +62,9 @@ test('the probe hint undoes the probe with an edit, not a whole-file checkout', 
   const result = await withMutationProbe(rule)(write('fun keyId(k: ByteArray) = digest("SHA-1", k)\n'), ctx)
   const text = (result as { reason: string }).reason
   assert.match(text, /edit tool/i)
-  assert.match(text, /break and the marker/i)
-  assert.doesNotMatch(text, /\(git checkout -- <file>\)/)
+  assert.match(text, /leave the marker/i)
+  assert.match(text, /then delete the marker/i)
+  assert.doesNotMatch(text, /git checkout --/)
 })
 
 test('the commit block names an edit-tool revert, not a whole-file checkout', (t) => {
@@ -76,7 +76,8 @@ test('the commit block names an edit-tool revert, not a whole-file checkout', (t
   const text = (result as { reason: string }).reason
   assert.match(text, /edit tool/i)
   assert.match(text, /Probe\.kt/)
-  assert.doesNotMatch(text, /\(git checkout -- <file> restores/)
+  assert.match(text, /leave the marker/i)
+  assert.doesNotMatch(text, /git checkout --/)
 })
 
 test('other denials pass through untouched', async () => {
