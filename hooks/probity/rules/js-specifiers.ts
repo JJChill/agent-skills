@@ -59,21 +59,45 @@ function lex(source: string, jsx: boolean): Lexed {
   let lastSig = ''
   let lastWord = ''
   let spaced = false
+  // A `+` or `-` straight after an operand: a second one makes `++`/`--`
+  // postfix.
+  let pendingPostfix = ''
+  // Past this index a `/*` never closes (an unclosed one is read as text).
+  const lastClose = source.lastIndexOf('*/')
+  // Once one backtick fails to close, so does every later one.
+  let templatesClosed = true
+
+  /** Whether the last significant token ends an operand: a name that
+   *  isn't a keyword like `return`, or `)`/`]`. Postfix `!`, `++` and
+   *  `--` keep it one, so a `/` after them is a division. */
+  function afterOperand(): boolean {
+    if (lastSig === ')' || lastSig === ']') return true
+    return WORD.test(lastSig) && !BEFORE_REGEX_WORDS.has(lastWord)
+  }
 
   function emit(text: string): void {
     parts.push(text)
     for (const c of text) {
       if (SPACE.test(c)) {
         spaced = true
+        continue
+      }
+      const postfix =
+        !spaced &&
+        ((c === '!' && afterOperand()) || ((c === '+' || c === '-') && c === pendingPostfix && lastSig === c))
+      pendingPostfix = (c === '+' || c === '-') && !spaced && afterOperand() ? c : ''
+      if (postfix) {
+        // Reads as the operand it follows.
+        lastWord = ''
+        lastSig = ')'
       } else if (WORD.test(c)) {
         lastWord = WORD.test(lastSig) && !spaced ? lastWord + c : c
         lastSig = c
-        spaced = false
       } else {
         lastWord = ''
         lastSig = c
-        spaced = false
       }
+      spaced = false
     }
   }
 
@@ -139,7 +163,7 @@ function lex(source: string, jsx: boolean): Lexed {
       ch === '/' &&
       next === '*' &&
       !(jsx && WORD.test(lastSig) && !spaced) &&
-      source.indexOf('*/', i + 2) !== -1
+      lastClose >= i + 2
     ) {
       i = source.indexOf('*/', i + 2) + 2
       emit(' ')
@@ -158,10 +182,12 @@ function lex(source: string, jsx: boolean): Lexed {
       i = j + 1
       token(value)
     } else if (ch === '`') {
-      const simple = simpleTemplate(i + 1)
+      const simple = templatesClosed ? simpleTemplate(i + 1) : undefined
       if (typeof simple === 'string') {
         token(simple)
       } else if (simple === undefined) {
+        // No unescaped backtick follows, so none later can close either.
+        templatesClosed = false
         emit(ch)
         i += 1
       } else {
