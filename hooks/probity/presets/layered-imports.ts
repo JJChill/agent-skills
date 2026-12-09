@@ -47,8 +47,9 @@ function jsOnly(glob: string): string | null {
   const ext = glob.match(/\.(\w+)$/)?.[1]
   if (ext) return isJs(ext) ? glob : null
   const last = glob.slice(glob.lastIndexOf('/') + 1)
-  // A bare directory: no extension and no wildcard in its last segment.
-  if (!/[*?[{]/.test(last)) return `${glob}/**/${JS_TAIL}`
+  // A bare directory, or a brace group of them (`src/{domain,core}`): no
+  // dot and no wildcard in the last segment.
+  if (!/[*?[.]/.test(last)) return `${glob}/**/${JS_TAIL}`
   return glob
 }
 

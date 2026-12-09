@@ -96,6 +96,16 @@ test('jsRuleEntries: a directory-only layer glob covers the JS/TS files under it
   }
 })
 
+test('jsRuleEntries: a brace group of directories covers the JS/TS files under each (#256 third check)', () => {
+  const found = find(
+    jsRuleEntries({ layers: [{ name: 'core', paths: ['src/{domain,core}'] }] }),
+    'enforceLayeredImports',
+  )!
+  assert.ok(covers(found.block, `${ROOT}/src/domain/deep/a.ts`))
+  assert.ok(covers(found.block, `${ROOT}/src/core/a.ts`))
+  assert.equal(covers(found.block, `${ROOT}/src/core/a.vue`), false)
+})
+
 test('jsRuleEntries: layers leaves __tests__, stories, mocks and fixtures out (#256 review)', () => {
   const found = find(jsRuleEntries({ layers: LAYERS }), 'enforceLayeredImports')!
   for (const path of [
