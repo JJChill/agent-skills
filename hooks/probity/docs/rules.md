@@ -135,14 +135,27 @@ How the binding exemption works:
 
 - **No screening through a bound name.** A file that really binds `window`, `document` or `navigator` gets no screening of DOM or navigation access through that name. One binding exempts the whole file, since this is a heuristic, not scope analysis. Storage and `fetch` are still screened in that file, and so is the other two names' access.
 - **What isn't a binding:**
-  - a name in a comment, string or template;
+  - a name in a comment, a string, a template (nested templates and `${…}` included) or a regex literal. Whether a `/` starts a regex or divides is decided from the code before it, the usual heuristic;
   - a parameter in a type-only declaration (`interface`, `type X = …`, `declare …`);
   - a local that only aliases the global (`const document = globalThis.document`, `const { navigator } = globalThis`).
 - **A write can't exempt itself.** The exemption holds only when the file bound the name before the write too, or when it didn't use the global before (a new file, or one adopting a domain `window`). Adding `const document = …` to a file that already used the global `document.` doesn't hide its new uses. Removing the binding doesn't make the existing uses count as new; added ones block.
 
 Any other local that shadows a global (`const fetch = …`) is flagged, and the deny text says to rename it.
 
-**Not screened:** bracket access (`document["cookie"]`, `window[key]`), a global reached through an alias the screen can't see (`const d = globalThis.document`), and a parameter in a function type inside a real parameter list (`(cb: (window: W) => void)`, which counts as a binding). The deny text, shared with the Kotlin and KMP presets, names "clock, randomness, environment, and I/O globals". The Kotlin re-export covers the JVM equivalents. Clock, randomness, configuration and I/O are ports, and `seamHint` names your canonical one. Existing call sites don't block; only what a write introduces.
+**Not screened:**
+
+- bracket access (`document["cookie"]`, `window[key]`);
+- a global reached through another local (`const d = globalThis.document; d.cookie`);
+- a parameter in a function type inside a real parameter list (`(cb: (window: W) => void)`), which counts as a binding.
+
+**Aliases the binding check can't see.** Only `const document = globalThis.document` (or `window.` / `self.`) and `const { document } = globalThis` (or `window` / `self`) are recognised as aliases. These still count as real bindings and exempt the file:
+
+- `const document = globalThis['document']`;
+- `const document = (globalThis).document`;
+- a default parameter, `function f(document = globalThis.document)`;
+- an alias through another name, `const g = globalThis; const document = g.document`.
+
+The deny text, shared with the Kotlin and KMP presets, names "clock, randomness, environment, and I/O globals". The Kotlin re-export covers the JVM equivalents. Clock, randomness, configuration and I/O are ports, and `seamHint` names your canonical one. Existing call sites don't block; only what a write introduces.
 
 ## `surfaceRemovedStringUsage()`
 
