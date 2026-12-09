@@ -23,17 +23,32 @@ const NOT_PRODUCTION = [
 
 const JS_TAIL = `*.{${JS_EXTENSIONS.map((ext) => ext.slice(1)).join(',')}}`
 
+const isJs = (ext: string) => (JS_EXTENSIONS as readonly string[]).includes(`.${ext}`)
+
 /**
  * A layer glob narrowed to JS/TS files, so a `.vue` or `.svelte` file
- * under a layer isn't read as Kotlin: `src/domain/**` becomes
- * `src/domain/**\/*.{ts,…}`. A glob naming another extension
- * (`**\/*.vue`) is dropped; any other is kept as written.
+ * under a layer isn't read as Kotlin: `src/domain/**` and the bare
+ * directory `src/domain` become `src/domain/**\/*.{ts,…}`. A trailing
+ * `.{ts,vue}` keeps only its JS/TS members, and a glob naming only
+ * other extensions (`**\/*.vue`) is dropped. Any other is kept as
+ * written.
  */
 function jsOnly(glob: string): string | null {
   if (glob.endsWith('**')) return `${glob}/${JS_TAIL}`
+  if (glob.endsWith('/')) return `${glob}**/${JS_TAIL}`
   if (glob.endsWith('/*') || glob === '*') return glob.replace(/\*$/, JS_TAIL)
+  const group = glob.match(/\.\{([^{}]*)\}$/)
+  if (group) {
+    const kept = group[1]!.split(',').filter(isJs)
+    if (kept.length === 0) return null
+    const tail = kept.length === 1 ? `.${kept[0]}` : `.{${kept.join(',')}}`
+    return glob.slice(0, group.index) + tail
+  }
   const ext = glob.match(/\.(\w+)$/)?.[1]
-  if (ext && !JS_EXTENSIONS.includes(`.${ext}` as (typeof JS_EXTENSIONS)[number])) return null
+  if (ext) return isJs(ext) ? glob : null
+  const last = glob.slice(glob.lastIndexOf('/') + 1)
+  // A bare directory: no extension and no wildcard in its last segment.
+  if (!/[*?[{]/.test(last)) return `${glob}/**/${JS_TAIL}`
   return glob
 }
 

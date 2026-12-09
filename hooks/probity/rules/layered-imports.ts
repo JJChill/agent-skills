@@ -46,8 +46,10 @@ export type LayeredImportsOptions = {
    *  read). A specifier starting with a key has it replaced by the
    *  value, read from `root`: `{ '@/*': 'src/*' }` or `{ '@/': 'src/' }`
    *  (a trailing `*` is dropped from both). A key with no trailing `/`
-   *  (`'@db'`) matches itself and its subpaths only. Longest key first. */
-  aliases?: Readonly<Record<string, string>>
+   *  (`'@db'`) matches itself and its subpaths only. Longest key first.
+   *  A tsconfig array target (`['src/*', 'gen/*']`) uses its first
+   *  entry only. */
+  aliases?: Readonly<Record<string, string | readonly string[]>>
   /** Project root that relative `paths` globs and alias targets are
    *  anchored at. Default: the directory of the nearest
    *  `probity.config.{ts,mts,js,mjs}` above the working directory,
@@ -91,11 +93,25 @@ function resolvePath(base: string, path: string): string {
   return drive + posix.resolve('/', base.slice(drive.length) || '/', target)
 }
 
+/** A glob naming a bare directory (`src/domain`, `src/domain/`: no
+ *  wildcard or extension in its last segment) widened to the files
+ *  under it; any other glob unchanged. */
+function directoryGlob(glob: string): string {
+  const trimmed = glob.replace(/\/$/, '')
+  const last = trimmed.slice(trimmed.lastIndexOf('/') + 1)
+  return /[*?[{.]/.test(last) || last === '' ? glob : `${trimmed}/**`
+}
+
 /** Alias keys and targets with tsconfig's trailing `*` dropped. */
-function aliasTable(aliases: Readonly<Record<string, string>>): [string, string][] {
+function aliasTable(aliases: NonNullable<LayeredImportsOptions['aliases']>): [string, string][] {
   const bare = (s: string) => s.replace(/\*$/, '')
   return Object.entries(aliases)
-    .map(([key, value]): [string, string] => [bare(key), bare(value)])
+    .flatMap(([key, value]): [string, string][] => {
+      // A tsconfig `paths` array: the first entry, as a project's own
+      // sources come first there.
+      const target = typeof value === 'string' ? value : value[0]
+      return target === undefined ? [] : [[bare(key), bare(target)]]
+    })
     .sort(([a], [b]) => b.length - a.length)
 }
 
@@ -219,7 +235,7 @@ export function enforceLayeredImports(options: LayeredImportsOptions): Rule {
     layers.map((layer) => ({
       rank,
       layer,
-      inPaths: layer.paths?.length ? buildMatcher(layer.paths.map(anchor)) : () => false,
+      inPaths: layer.paths?.length ? buildMatcher(layer.paths.map(anchor).map(directoryGlob)) : () => false,
     })),
   )
   const order = ranks
