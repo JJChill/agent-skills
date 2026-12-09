@@ -129,6 +129,10 @@ const JS_FETCH_CALL = new RegExp(
  */
 function jsStatementEnd(src: string, from: number, endAtBrace: boolean): number {
   let depth = 0
+  // The first non-whitespace index after the current whitespace run,
+  // found once per run: rescanning it at every line break of a long
+  // run of them would be quadratic.
+  let nextCode = -1
   for (let i = from; i < src.length; i++) {
     const c = src[i]
     if (c === '(' || c === '[' || c === '{') depth++
@@ -137,12 +141,16 @@ function jsStatementEnd(src: string, from: number, endAtBrace: boolean): number 
       if (endAtBrace && depth === 0 && c === '}') return i + 1
     } else if (depth === 0 && c === ';') return i + 1
     else if (depth === 0 && c === '\n') {
+      // Only a line's own trailing spaces are scanned back over, so
+      // each character is passed at most once here.
       let p = i - 1
       while (p >= from && (src[p] === ' ' || src[p] === '\t' || src[p] === '\r')) p--
-      let q = i + 1
-      while (q < src.length && /\s/.test(src[q]!)) q++
+      if (nextCode <= i) {
+        nextCode = i + 1
+        while (nextCode < src.length && isJsSpace(src.charCodeAt(nextCode))) nextCode++
+      }
       const last = src[p] ?? ''
-      const next = src[q] ?? ''
+      const next = src[nextCode] ?? ''
       const continues =
         '=|&,:?'.includes(last) ||
         (last === '>' && src[p - 1] === '=') ||
@@ -153,43 +161,174 @@ function jsStatementEnd(src: string, from: number, endAtBrace: boolean): number 
   return src.length
 }
 
+/** Space, tab, line breaks, form feed, vertical tab. */
+function isJsSpace(code: number): boolean {
+  return code === 32 || (code >= 9 && code <= 13)
+}
+
+// One `\s*` between the name and `=` (and one inside the optional
+// generic): two adjacent `\s*` could split a long run of spaces every
+// way, which is quadratic.
 const JS_TYPE_DECLARATION =
-  /(?<![\w$.])(?:interface\s+[A-Za-z_$]|type\s+[A-Za-z_$][\w$]*\s*(?:<[^=;\n]{0,200}>)?\s*=|declare\s+[A-Za-z_$])/g
+  /(?<![\w$.])(?:interface\s+[A-Za-z_$]|type\s+[A-Za-z_$][\w$]*\s*(?:<[^=;\n]{0,200}>\s*)?=|declare\s+[A-Za-z_$])/g
+
+/** End of a `'…'` or `"…"` string opened at `i` (it stops at a line break). */
+function jsStringEnd(src: string, i: number): number {
+  const quote = src[i]
+  let j = i + 1
+  while (j < src.length && src[j] !== quote && src[j] !== '\n') {
+    j += src[j] === '\\' ? 2 : 1
+  }
+  return Math.min(j + 1, src.length)
+}
+
+/**
+ * End of the template literal opened at `i`, `${…}` expressions and
+ * templates nested in them included. An explicit stack, not
+ * recursion, so deep nesting can't overflow; each character is read
+ * once.
+ */
+function jsTemplateEnd(src: string, i: number): number {
+  // 'text' while in template text; a number is the brace depth inside
+  // a `${…}` expression.
+  const stack: Array<'text' | number> = ['text']
+  let j = i + 1
+  while (j < src.length) {
+    const top = stack[stack.length - 1]!
+    const c = src[j]
+    if (top === 'text') {
+      if (c === '\\') j += 2
+      else if (c === '`') {
+        stack.pop()
+        j++
+        if (stack.length === 0) return j
+      } else if (c === '$' && src[j + 1] === '{') {
+        stack.push(0)
+        j += 2
+      } else j++
+    } else if (c === '`') {
+      stack.push('text')
+      j++
+    } else if (c === '"' || c === "'") j = jsStringEnd(src, j)
+    else if (c === '/' && src[j + 1] === '/') {
+      const nl = src.indexOf('\n', j)
+      j = nl < 0 ? src.length : nl
+    } else if (c === '/' && src[j + 1] === '*') {
+      const close = src.indexOf('*/', j + 2)
+      j = close < 0 ? src.length : close + 2
+    } else if (c === '{') {
+      stack[stack.length - 1] = top + 1
+      j++
+    } else if (c === '}') {
+      if (top === 0) stack.pop()
+      else stack[stack.length - 1] = top - 1
+      j++
+    } else j++
+  }
+  return src.length
+}
+
+/** Keywords after which a `/` starts a regex rather than dividing. */
+const JS_REGEX_AFTER_WORD = new Set([
+  'return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void',
+  'throw', 'case', 'do', 'else', 'yield', 'await',
+])
+
+/**
+ * Whether a `/` whose previous code character is at `prev` (or which
+ * follows a string, template or regex literal) starts a regex literal. The usual heuristic: after an operand (a name, a
+ * number, a closing bracket, a literal) it divides; after an operator,
+ * an opening bracket, a keyword such as `return`, or at the start, it
+ * starts a regex.
+ */
+function jsSlashStartsRegex(src: string, prev: number, afterLiteral: boolean): boolean {
+  if (afterLiteral) return false
+  if (prev < 0) return true
+  const c = src[prev]!
+  if (')]}"\'`'.includes(c)) return false
+  if (!/[\w$]/.test(c)) return true
+  let start = prev
+  while (start > 0 && prev - start < 12 && /[\w$]/.test(src[start - 1]!)) start--
+  return JS_REGEX_AFTER_WORD.has(src.slice(start, prev + 1))
+}
+
+/**
+ * End of the regex literal opened at `i`, or -1 when there is none on
+ * this line. The body scan is bounded, so a file of unclosed `/[`
+ * can't make it quadratic.
+ */
+function jsRegexEnd(src: string, i: number): number {
+  let inClass = false
+  for (let j = i + 1; j < src.length && j - i < 500; j++) {
+    const c = src[j]
+    if (c === '\n') return -1
+    if (c === '\\') j++
+    else if (c === '[') inClass = true
+    else if (c === ']') inClass = false
+    else if (c === '/' && !inClass) {
+      let end = j + 1
+      while (end < src.length && /[a-z]/.test(src[end]!)) end++
+      return end
+    }
+  }
+  return -1
+}
 
 /**
  * `src` with what binds no runtime name blanked to spaces (line breaks
- * kept): comments, string and template literals (a template's `${…}`
- * too), and type-only declarations (`interface`, `type X =`,
- * `declare …`), whose parameter names are types, not locals. A linear
- * scan; a regex literal holding a quote can blank too much, which only
- * makes a binding harder to find, so the screen errs towards flagging.
+ * kept): comments, string and template literals (nested templates and
+ * `${…}` included), regex literals, and type-only declarations
+ * (`interface`, `type X =`, `declare …`), whose parameter names are
+ * types, not locals. A linear scan. Telling a regex from a division is
+ * a heuristic; a wrong guess can blank too much, which only makes a
+ * binding harder to find, so the screen errs towards flagging.
  */
 function blankJsNonBindingText(src: string): string {
   const out = src.split('')
   const blank = (from: number, to: number) => {
     for (let k = from; k < to; k++) if (out[k] !== '\n') out[k] = ' '
   }
+  // The last code character before `i`, and whether it ended a
+  // literal, for the regex heuristic.
+  let prev = -1
+  let afterLiteral = false
   for (let i = 0; i < src.length; ) {
-    const c = src[i]
+    const c = src[i]!
     const d = src[i + 1]
     let end = -1
+    let operand = false
     if (c === '/' && d === '/') {
       end = src.indexOf('\n', i)
       if (end < 0) end = src.length
     } else if (c === '/' && d === '*') {
       end = src.indexOf('*/', i + 2)
       end = end < 0 ? src.length : end + 2
-    } else if (c === '"' || c === "'" || c === '`') {
-      let j = i + 1
-      while (j < src.length && src[j] !== c && (c === '`' || src[j] !== '\n')) {
-        j += src[j] === '\\' ? 2 : 1
-      }
-      end = Math.min(j + 1, src.length)
+    } else if (c === '"' || c === "'") {
+      end = jsStringEnd(src, i)
+      operand = true
+    } else if (c === '`') {
+      end = jsTemplateEnd(src, i)
+      operand = true
+    } else if (c === '/' && jsSlashStartsRegex(src, prev, afterLiteral)) {
+      end = jsRegexEnd(src, i)
+      operand = end >= 0
     }
     if (end >= 0) {
       blank(i, end)
+      // A literal is an operand, so a `/` after it divides; a comment
+      // leaves the previous code character as it was.
+      if (operand) {
+        prev = end - 1
+        afterLiteral = true
+      }
       i = end
-    } else i++
+    } else {
+      if (!isJsSpace(src.charCodeAt(i))) {
+        prev = i
+        afterLiteral = false
+      }
+      i++
+    }
   }
   const code = out.join('')
   JS_TYPE_DECLARATION.lastIndex = 0
