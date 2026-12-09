@@ -216,8 +216,9 @@ export type JsPresetOptions = {
    *  call. Lowest first, each placed by `paths` globs, e.g.
    *  `[{ name: 'domain', paths: ['src/domain/**'] }, { name: 'adapters',
    *  paths: ['src/adapters/**'] }]`; or the rule's full options, to add
-   *  `aliases`, `strict` or `hint`. Scoped to the layers' paths minus
-   *  test files. OFF by default. */
+   *  `aliases`, `strict`, `hint` or `root`. Scoped to the JS/TS files
+   *  under the layers' paths, minus tests, stories, mocks and
+   *  fixtures. OFF by default. */
   layers?: LayeredImportsOptions['layers'] | LayeredImportsOptions
 }
 
