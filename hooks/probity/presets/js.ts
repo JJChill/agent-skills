@@ -18,7 +18,6 @@
  * only the options its layout needs.
  */
 import { splitReviewedGlobs, tagReviewedBlock, type ReviewedExemption, type ReviewedGlobs } from '../rules/review-obligations.js'
-import { basename } from 'node:path'
 
 import { forbidContentPattern, type RuleEntry } from '@nizos/probity'
 
@@ -38,7 +37,7 @@ import {
   forbidInternalModuleMocks,
 } from '../rules/ports-and-adapters.js'
 import type { Globs } from '../rules/scoping.js'
-import { withExcludeGlobs } from '../rules/scoping.js'
+import { exactPathGlob, withExcludeGlobs } from '../rules/scoping.js'
 import { withShellWriteScreen } from '../rules/shell-writes.js'
 import { withJudgeTasks } from '../rules/judge-task.js'
 import { type CompactJudgeFilesOptions, compactingPreset } from '../rules/compact-judge-files.js'
@@ -363,13 +362,11 @@ export function jsRuleEntries(options: JsPresetOptions = {}): RuleEntry[] {
     if (options.glossaryPath) {
       // Ubiquitous-language drift: renaming or removing a glossary
       // term that specs, tests, or code still use blocks the glossary
-      // edit with the list of users. The JS preset has no `root` to
-      // anchor a relative glob against (unlike the KMP/Kotlin
-      // presets), so this scopes by basename anywhere in the tree —
-      // broader than an exact path, but safe regardless of where
-      // `glossaryPath` (an absolute path) points.
+      // edit with the list of users. Scoped to `glossaryPath` itself,
+      // not every file with its basename: a monorepo's other
+      // GLOSSARY.md files stay out of it (issue #252).
       entries.push({
-        files: [`**/${basename(options.glossaryPath)}`],
+        files: [exactPathGlob(options.glossaryPath)],
         rules: [surfaceGlossaryTermBreakage({ searchRoots: testRoots })],
       })
     }
@@ -447,7 +444,9 @@ export function jsRuleEntries(options: JsPresetOptions = {}): RuleEntry[] {
       commandPredicate: options.commitCommand ? undefined : isJsTestInvocation,
       successPattern:
         options.commitSuccessPattern ?? /Test Files\s+\d+ passed|Tests:\s+.*\b\d+ passed/,
-      failurePattern: options.commitFailurePattern ?? /\d+ failed|FAIL\s/,
+      // vitest's `Errors  N error(s)` line (issue #252): unhandled
+      // errors fail the run even when every test passed.
+      failurePattern: options.commitFailurePattern ?? /\d+ failed|FAIL\s|^[ \t]*Errors[ \t]+[1-9]\d*[ \t]+errors?\b/m,
     }),
   )
 
