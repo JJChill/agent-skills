@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { statSync } from 'node:fs'
 import { isAbsolute, relative, resolve } from 'node:path'
 
-import { canonical, DATA_COMMANDS, gitToplevel } from './commit-target.js'
+import { canonical, DATA_COMMANDS, gitToplevel, isWithin } from './commit-target.js'
 import { COMMAND_PREFIXES, parseShell, type SimpleCommand } from './shell-writes.js'
 
 /**
@@ -32,9 +32,20 @@ const GIT_TEXT = new RegExp(
 )
 /** Git subcommands that change neither the working tree nor the index. */
 const READ_ONLY_GIT = new Set([
-  'status', 'diff', 'log', 'show', 'ls-files', 'rev-parse', 'branch', 'fetch', 'remote', 'config',
+  'status', 'diff', 'log', 'show', 'ls-files', 'rev-parse', 'branch', 'fetch', 'remote',
   'describe', 'blame', 'grep', 'shortlog', 'tag', 'rev-list', 'cat-file', 'reflog', 'help', 'version',
 ])
+/** Built-in git subcommands that may change the tree but stage nothing
+ *  the walk can't see. Any subcommand not known here (an alias, an
+ *  extension) makes the command unreadable. */
+const TREE_CHANGING_GIT = new Set([
+  'switch', 'checkout', 'push', 'init', 'clone', 'worktree', 'clean', 'notes', 'gc', 'prune',
+  'submodule', 'sparse-checkout', 'bisect', 'rebase', 'format-patch', 'archive', 'apply', 'cherry-pick', 'revert',
+])
+// A path inside a `.git` directory, where hooks and config live.
+const GIT_DIR_PATH = /(?:^|\/)\.git(?:\/|$)/
+// Config keys that change what git runs: aliases and the hooks directory.
+const RUNNABLE_CONFIG = /^(?:alias\.|core\.hookspath)/i
 /** Commands that write no file in the tree (redirects aside). */
 const READ_ONLY = new Set([...DATA_COMMANDS].filter((name) => name !== 'tee' && name !== 'touch' && name !== 'cd'))
 /** Shell words that make a command more than a flat list. */
@@ -263,13 +274,13 @@ function isDirectory(path: string): boolean {
   }
 }
 
-type Walk = { commits: { dir: string; all: boolean }[]; stagings: Staging[] }
+type Walk = { commits: { dir: string; all: boolean }[]; stagings: Staging[]; written: string[] }
 
 /** The commits and staging in a flat command, each with the directory it runs in. */
 function walk(command: string, sessionDir: string, isTest: (command: string) => boolean): Walk {
   const parts = parseShell(flatText(command))
   if (/\bCDPATH\b/.test(command)) unreadable('CDPATH')
-  const found: Walk = { commits: [], stagings: [] }
+  const found: Walk = { commits: [], stagings: [], written: [] }
   let dir = sessionDir
   let changedTree = false
   for (const part of parts) {
@@ -280,7 +291,16 @@ function walk(command: string, sessionDir: string, isTest: (command: string) => 
     const base = name.split('/').pop()!
     const args = part.words.slice(start + 1)
     if (part.pipedFrom && !READ_ONLY.has(base)) unreadable(`pipe into ${name}`)
-    const writes = part.redirects.some(({ target }) => target !== '/dev/null')
+    const redirected = part.redirects.map(({ target }) => target).filter((target) => target !== '/dev/null')
+    const writes = redirected.length > 0
+    // Paths this command may write: its redirect targets, and the
+    // operands of any command that isn't read-only (`cp`, `chmod`, `tee`).
+    const touched = [...redirected, ...(READ_ONLY.has(base) || base === 'git' || base === 'cd' ? [] : args.filter((arg) => !arg.startsWith('-')))]
+    for (const path of touched) {
+      // A hook or config written here runs inside the commit (#257).
+      if (GIT_DIR_PATH.test(path)) unreadable(`writes ${path}`)
+      found.written.push(resolve(dir, path))
+    }
     if (name === '') {
       changedTree ||= writes
       continue
@@ -312,7 +332,8 @@ function walk(command: string, sessionDir: string, isTest: (command: string) => 
         if (UNREADABLE.test(value)) unreadable(`git -C ${value}`)
         gitDir = resolve(gitDir, value)
       } else if (arg === '-c') {
-        if (/^alias\./i.test(args[++k] ?? '')) unreadable('git -c alias')
+        const value = args[++k] ?? ''
+        if (RUNNABLE_CONFIG.test(value)) unreadable(`git -c ${value}`)
       } else if (/^--(?:git-dir|work-tree)(?:=|$)/.test(arg)) unreadable(arg)
       else if (arg === '--namespace' || arg === '--config-env' || arg === '--super-prefix') k++
       else if (!arg.startsWith('-')) break
@@ -332,6 +353,11 @@ function walk(command: string, sessionDir: string, isTest: (command: string) => 
         if (wide && changedTree) unreadable(`${specs.join(' ')} after a command that may change the tree`)
         found.stagings.push({ dir: gitDir, specs, listing: read.listing, force: read.force })
       }
+    } else if (subcommand === 'config') {
+      // Reading config is harmless; writing it can define an alias or a
+      // hooks directory that stages behind the walk's back.
+      const reads = rest.some((arg) => /^(?:--get(?:-all|-regexp)?|--list|-l|get|list)$/.test(arg))
+      if (!reads || rest.some((arg) => RUNNABLE_CONFIG.test(arg))) unreadable(`git config ${rest.join(' ')}`)
     } else if (!READ_ONLY_GIT.has(subcommand)) {
       const indexWrite =
         (subcommand === 'apply' && rest.some((arg) => arg === '--cached' || arg === '--index')) ||
@@ -340,6 +366,7 @@ function walk(command: string, sessionDir: string, isTest: (command: string) => 
         ((subcommand === 'cherry-pick' || subcommand === 'revert') && rest.some((arg) => arg === '-n' || arg === '--no-commit')) ||
         ['update-index', 'read-tree', 'restore', 'reset', 'merge', 'pull', 'am'].includes(subcommand)
       if (indexWrite) unreadable(`git ${subcommand}`)
+      if (!TREE_CHANGING_GIT.has(subcommand)) unreadable(`git ${subcommand} (an alias or unknown subcommand)`)
       changedTree = true
     }
     changedTree ||= writes
@@ -367,17 +394,23 @@ const git = (cwd: string, args: string[]): string =>
  * `--work-tree` or `git -c alias.…`, writes the index another way
  * (`apply --cached`, `reset`, `restore`, `stash`, `checkout -- path`,
  * `merge`, `pull`, `am`, …), stages a wide pathspec after a command that
- * may change the tree (not `isTest`), stages in another repository than
+ * may change the tree (not `isTest`), runs a git subcommand outside a
+ * known list (an alias), writes git config (other than reading it),
+ * sets `core.hooksPath`, writes into `.git/` or the hooks directory,
+ * stages in another repository than
  * the commit's, or when git can't list the files.
  */
 export function commitFiles(command: string, sessionDir: string, isTest: (command: string) => boolean = () => false): string[] {
-  const { commits, stagings } = walk(command, sessionDir, isTest)
+  const { commits, stagings, written } = walk(command, sessionDir, isTest)
   const topOf = (dir: string): string => {
     const top = gitToplevel(canonical(dir))
     return top ? canonical(top) : unreadable(`no repository at ${dir}`)
   }
   const top = topOf(commits[0]!.dir)
   for (const { dir } of [...commits, ...stagings]) if (topOf(dir) !== top) unreadable(`${dir} is in another repository`)
+  // A hook written in the command runs inside the commit and may stage.
+  const hooks = canonical(resolve(top, git(top, ['rev-parse', '--git-path', 'hooks']).trim()))
+  for (const path of written) if (isWithin(hooks, canonical(path))) unreadable(`writes the hooks directory (${path})`)
   const files = new Set<string>()
   const lines = (output: string, separator: string) => output.split(separator).map((line) => line.trim()).filter(Boolean)
   for (const file of lines(git(top, ['diff', '--cached', '--name-only']), '\n')) files.add(file)
