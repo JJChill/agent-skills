@@ -66,11 +66,13 @@ import { surfaceGlossaryTermBreakage } from '../rules/ubiquitous-language.js'
  * and `require('<x>')`, and any subpath of a listed module
  * (`fs/promises`, `node:child_process`, `express/lib/router`). A
  * look-alike package (`fs-extra`, `idbx`) and a relative path don't
- * match. `path` and `node:path` are left out on purpose: joining paths
- * is computation, not I/O.
+ * match, nor does a method named `import` or `require`
+ * (`loader.import('fs')`). `path` and `node:path` are left out on
+ * purpose: joining paths is computation, not I/O. Comments and strings
+ * aren't stripped, so a commented-out import still matches.
  */
 export const KNOWN_INFRASTRUCTURE_IMPORTS =
-  /(?:\bfrom|\bimport(?:\s*\()?|\brequire\s*\()\s*['"](?:node:(?:fs|http|https|net|os|child_process|process)|fs|os|child_process|http|https|express|fastify|@nestjs\/[^'"]+|next\/[^'"]+|pg|mysql2?|mongodb|mongoose|redis|ioredis|@prisma\/client|typeorm|knex|axios|node-fetch|got|undici|stripe|@aws-sdk\/[^'"]+|aws-sdk|firebase-admin|idb|dexie)(?:\/[^'"]*)?['"]/
+  /(?:\bfrom|(?<![.\w$])import(?:\s*\()?|(?<![.\w$])require\s*\()\s*['"](?:node:(?:fs|http|https|net|os|child_process|process)|fs|os|child_process|http|https|express|fastify|@nestjs\/[^'"]+|next\/[^'"]+|pg|mysql2?|mongodb|mongoose|redis|ioredis|@prisma\/client|typeorm|knex|axios|node-fetch|got|undici|ws|stripe|@aws-sdk\/[^'"]+|aws-sdk|firebase-admin|idb|dexie|localforage)(?:\/[^'"]*)?['"]/
 
 export type JsPresetOptions = {
   /** Core/domain globs — adapters and composition roots import
