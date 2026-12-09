@@ -247,7 +247,7 @@ rules: withShellWriteScreen(
 
 ## Layered imports (`enforceLayeredImports`)
 
-For code organised as ordered layers, where each layer may use only the layers below it: atomic design levels in a design system (tokens, atoms, molecules, organisms, templates), or presentation over domain over data. A test that scans the sources catches an upward import after the write; this rule refuses it at write time and names the layer order. No preset turns it on. Add a block for the layered code:
+For code organised as ordered layers, where each layer may use only the layers below it: atomic design levels in a design system (tokens, atoms, molecules, organisms, templates), or presentation over domain over data. A test that scans the sources catches an upward import after the write; this rule refuses it at write time and names the layer order. No preset turns it on by default; the JS/TS preset has a `layers` option ([below](#jsts-the-layers-option)). In the Kotlin and Swift presets, add a block for the layered code:
 
 ```ts
 import { enforceLayeredImports } from '@jjchill/probity-rules'
@@ -271,11 +271,49 @@ const D = 'com.example.ui.design'
 }
 ```
 
-- **Placing a reference.** `packages` are Kotlin package prefixes or Swift module names; the prefix matching the most segments wins. A Kotlin file is placed by its `package` line, a Swift file by the layer's `paths` globs. A reference or file in no layer is ignored.
-- **What counts.** Kotlin: `import` lines and fully-qualified names in code. Swift: `import` lines, including `@testable import` and `import struct M.T`. Comments and string literals are skipped.
+- **Placing a reference.** `packages` are Kotlin package prefixes or Swift module names; the prefix matching the most segments wins. A Kotlin file is placed by its `package` line, a Swift or JS/TS file by the layer's `paths` globs. A JS/TS import is placed by `paths` too, once resolved to a path (below). A reference or file in no layer is ignored.
+- **What counts.** Kotlin: `import` lines and fully-qualified names in code. Swift: `import` lines, including `@testable import` and `import struct M.T`. JS/TS: the specifier of `import … from 'x'`, `export … from 'x'`, `import 'x'`, `import('x')`, `require('x')`, `import x = require('x')` and `/// <reference path="x" />`; `import type` counts, since a type is still a dependency on its layer. Comments and other string literals are skipped, and so is text in a template literal. A dynamic `import()` or `require()` counts only when its argument is a single string, or a template literal with no `${…}`. A JSDoc type import (`/** @type {import('../adapters/db').Row} */`) is in a comment, so it isn't seen.
+- **`paths` and `root`.** A relative glob in `paths` is anchored at `root`. The default is the directory of the nearest `probity.config.{ts,mts,js,mjs}` at or above the working directory, which is where Probity anchors a block's `files`. If there is no config, it's the working directory. To be explicit, pass `root: import.meta.dirname` from the config file. A glob starting with `**`, `/` or a drive (`C:/`) is used as written.
+- **Swift and relative `paths`.** Before the JS/TS change, a relative Swift glob (`Sources/Atoms/**`) never matched, because a write carries an absolute path, so that layer order enforced nothing. It now matches under `root`, so new upward imports are blocked. Check your layer order before you upgrade. `**/…` globs behave as before.
 - **Siblings.** A nested array is a group at one rank (`[{ name: 'home', … }, { name: 'settings', … }]`): each may use lower ranks, not the others. A `*` segment does the same for packages nobody lists: `com.x.feature.*` makes `feature.home` and `feature.settings` siblings, while `feature.home.ui` may still use `feature.home`.
 - **`strict: true`.** A layer may use only the rank directly below it.
 - **Delta-based.** Only references the write adds block; an existing upward import doesn't freeze its file.
+
+### JS/TS: the `layers` option
+
+`jsRuleEntries({ layers })` wires the rule on `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts` and `.cts` files. Give each layer `paths` globs, lowest first:
+
+```ts
+jsRuleEntries({
+  layers: [
+    { name: 'domain', paths: ['src/domain/**'] },
+    { name: 'application', paths: ['src/application/**'] },
+    { name: 'adapters', paths: ['src/adapters/**', 'src/ui/**'] },
+  ],
+})
+```
+
+To add path aliases, `strict` or a `hint`, pass the rule's full options instead:
+
+```ts
+jsRuleEntries({
+  layers: {
+    layers: [/* as above */],
+    aliases: { '@/*': 'src/*' }, // copied from tsconfig "paths": { "@/*": ["src/*"] }
+    root: import.meta.dirname, // optional: the directory of this config file
+    hint: 'see docs/adr/0003-hexagonal.md',
+  },
+})
+```
+
+- **Resolving a specifier.** A relative specifier (`../adapters/db`) resolves against the importing file. A specifier starting with an `aliases` key has the key replaced by its value, read from `root`; the longest key wins. Keys and values can be written the tsconfig way (`'@/*': 'src/*'`) or as prefixes (`'@/': 'src/'`); a key with no trailing `/` or `*` (`'@db'`) matches itself and its subpaths only. A value is a single path; a tsconfig array (`['src/*', 'generated/*']`) is accepted, but only its first entry is used. tsconfig isn't read, so list the aliases you use. A bare specifier is a package and in no layer: `react` and `node:fs`, but also a `baseUrl`-style `domain/order`, unless an alias maps it (`{ 'domain/': 'src/domain/' }`). The core-purity screen (`infrastructureImports`) handles packages.
+- **Extensions.** A resolved path is tried as written, with each JS/TS extension, with a `.js`-family extension swapped for the others (`'./x.js'` finds `x.ts`), and as a folder's `index` file. So `src/adapters/**/*.ts` still matches `import … from '../adapters/db'`.
+- **Layer globs.** Write them relative to the project root (`src/domain/**`). The preset passes them to Probity as the block's `files` too, and Probity anchors every glob that doesn't start with `**` under the config file's directory, an absolute one included, so `/home/me/app/src/domain/**` would match nothing there. A bare directory (`src/domain`, `src/domain/`, or a group like `src/{domain,core}`) means the files under it; a directory with a dot in its name needs an explicit `/**`.
+- **Scope.** The block covers the JS/TS files (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, `.cts`) under every layer's `paths`. A glob ending in `**`, `/*` or `/`, or naming a bare directory, is narrowed to those extensions. A trailing brace group keeps only its JS/TS members (`*.{ts,vue}` becomes `*.ts`), and a glob naming only other extensions (`**/*.vue`) is dropped, so `.vue` and `.svelte` files aren't read. Negated layer globs (`!src/domain/legacy/**`) still keep files out of a layer, but they don't narrow the block, so those files are still checked as importers if another layer's glob covers them. Left out: `*.test.*`, `*.spec.*`, `*.stories.*`, and `__tests__/`, `__mocks__/`, `__fixtures__/` and `fixtures/` folders (test code may reach across layers to wire a fake), plus the preset's `excludeGlobs`. It's a free screen, so it runs before the TDD judge.
+- **JSX limits.** The lexer is not a parser. In `.tsx` and `.jsx` files, a `/` after `<` is never a regex, a `/*` straight after a word (`<p>src/*.ts</p>`) is not a comment, and a `/*` or backtick that never closes is read as text. The cost of that rule: in code, a comment written straight after a word, like ``b/* note with a ` */``, is read as code, so its backtick opens a template literal. Two backticks in element text still hide what lies between them, and an apostrophe in element text hides the rest of its line.
+- **Operators before `/`.** A `/` after a name, `)`, `]`, or a postfix `!`, `++` or `--` on one of them (`n! / d`, `i++ / 2`, `a ++ / 2`) is a division. So is a `/` after a property named like a keyword (`o.in / 2`, `o?.return / 2`). After other punctuation or a keyword like `return` it starts a regex. A `++` on the line after its operand is a prefix, as JavaScript reads it.
+- **Known limits.** A regex literal straight after `if (…)`, `while (…)` or `for (…)` (`if (ok) /x/.test(s)`) is read as a division, since the lexer can't tell that `)` from a call's; a quote in it can then hide the rest of its line. A directory whose name has a dot (`src/core.v2`) reads as a file in a layer glob: write `src/core.v2/**`. A brace group of directories (`src/{domain,core}`) is widened to the files under each.
+- **Replacing a hand-written screen.** A project that blocked `from '../adapters/…'` with a `forbidContentPattern` regex can drop it: this one also sees aliases, `require()`, dynamic and side-effect imports.
 
 ## Spec↔test traceability
 

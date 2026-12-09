@@ -77,7 +77,7 @@ Deterministic: blocks newly introduced `jest.mock()` / `vi.mock()` of the team's
 
 ## `enforceLayeredImports()`
 
-Deterministic, delta-based, opt-in: an ordered set of layers (atomic design levels, presentation over data), lowest first. Blocks a write that adds a reference to a layer above, or to a sibling at the same rank. Configuration is in [Layered imports](options.md#layered-imports-enforcelayeredimports).
+Deterministic, delta-based, opt-in: an ordered set of layers (atomic design levels, presentation over data), lowest first. Blocks a write that adds a reference to a layer above, or to a sibling at the same rank. Reads Kotlin references, Swift `import` lines, and JS/TS import specifiers (`import`, `export … from`, `import()`, `require()`). The JS/TS preset wires it with its `layers` option. Configuration is in [Layered imports](options.md#layered-imports-enforcelayeredimports).
 
 ## `enforceAcceptanceLanguage()`
 
