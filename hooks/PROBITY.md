@@ -101,7 +101,7 @@ Probity lives in the **consuming project** (the codebase you're building), not i
    - **the acceptance-language rule claiming Robot or driver files.**
 
    Re-run it whenever the layout or the globs change, and run it with `--strict` in [CI](#ci).
-   - **Greenfield.** On a new repository every layer starts empty, so pass `--allow-empty <glob>` (repeatable, an exact glob from a block's `files`) for layers that don't exist yet. Drop each flag once its first file lands; the report notes stale ones.
+   - **Greenfield.** On a new repository every layer starts empty, so pass `--allow-empty <glob>` (repeatable, an exact glob from a block's `files`) for layers that don't exist yet. Drop each flag once its first file lands: a flag whose blocks all have files is a warning, so it fails `--strict` until removed.
    - **Anchoring.** Relative globs are anchored at the config file's directory, as Probity anchors them, and the report prints that directory. If the config sits outside `--root`, the report warns `CONFIG OUTSIDE ROOT`: relative includes then match nothing, and relative `!` exclusions exclude nothing. Enforcement behaves the same way, so keep the config at the repository root, or write globs as `**/…` ([#186](https://github.com/JJChill/agent-skills/issues/186)).
 
 5. **Wire the hook.** In Claude Code, run the package's `probity-claude` bin from the project root in a PreToolUse hook. [Wiring the Claude Code hook](probity/docs/claude-code-hook.md) has the settings and explains why the wrapper and the `cd` matter. For Kiro, see [`kiro/README.md`](probity/kiro/README.md).
