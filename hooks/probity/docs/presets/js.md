@@ -8,8 +8,8 @@ Back to the [overview](../../../PROBITY.md). Other presets: [Kotlin and KMP](kot
 
 - **The TDD gate** (`enforceJsTdd`) on `src/**`, `test/**` and `tests/**` (`tddGlobs`).
 - **Core purity** on `src/core/**` and `src/domain/**` (`coreGlobs`):
-  - known infrastructure imports blocked free (`KNOWN_INFRASTRUCTURE_IMPORTS`, extend it with `infrastructureImports`);
-  - new clock, randomness and environment reads (`JS_AMBIENT_EFFECT_PATTERNS`);
+  - known infrastructure imports blocked free, in every load form (`from`, side-effect `import`, dynamic `import()`, `require()`) and with subpaths (`KNOWN_INFRASTRUCTURE_IMPORTS`, extend it with `infrastructureImports`);
+  - new clock, randomness and environment reads and browser I/O globals (`fetch`, `localStorage`, `document.` and the like; `JS_AMBIENT_EFFECT_PATTERNS`);
   - the boundary judge.
 - **No mocking of your own modules** (`forbidInternalModuleMocks`, `mockGlobs`).
 - **The Language Test** on spec files (`specGlobs`: `specs/**`, `acceptance/**`, `**/*.feature`).
