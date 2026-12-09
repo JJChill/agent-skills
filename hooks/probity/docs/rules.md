@@ -42,6 +42,7 @@ Deterministic: known framework, vendor and OS-I/O imports never enter core code.
 - **Subpaths count:** `fs/promises`, `node:fs/promises`, `node:child_process`, `express/lib/router`. A look-alike package (`fs-extra`) or a relative path (`./fs`) doesn't match.
 - **What's listed:** Node's `fs`, `os`, `child_process`, `http` and `https` (with or without `node:`) and `node:net` and `node:process`; server frameworks; database clients; HTTP and WebSocket clients (`ws`); cloud SDKs; and the browser storage wrappers `idb`, `dexie` and `localforage`. `path` is left out: joining paths is computation, not I/O.
 - **Comments and strings count.** The screen reads the raw file, so a commented-out import or an import statement quoted in a string blocks too.
+- **Not screened:** a module named in a template literal (``import(`fs`)``, ``require(`node:fs`)``) or built at runtime. The boundary judge is the backstop.
 - **Not delta-based:** any write to a core file holding one of these imports blocks, so move the import behind a port. Replace the list with the JS preset's `infrastructureImports` option.
 
 ## `enforcePortsBoundary()`
@@ -126,10 +127,22 @@ What doesn't count:
 
 - A property or method with the same name: `client.fetch(…)`, `this.document`, `fetchUser(…)`, or a method defined as `fetch(id) { … }` or declared as `fetch(id): Item`.
 - A full stop ending prose: `'Could not find the document.'`.
-- A storage name used as a string, an object key or type member, or an imported name: `'localStorage'`, `{ localStorage: true }`, `import { localStorage } from '../ports/storage'`.
-- `navigator.`, `document.` or `window.` in a file that binds that name itself: a `const`, `let` or `var` (including `for (const window of …)` and destructuring), a parameter, or `catch (document)`. One binding exempts the whole file, since this is a heuristic, not scope analysis.
+- A storage name used as a string, an object key or type member, or an imported name: `'localStorage'`, `{ localStorage: true }`, `import { localStorage } from '../ports/storage'`. A ternary's colon isn't a key colon, so `ok ? localStorage : memory` counts.
+- A `typeof` operand: `typeof localStorage`, `typeof window.location`.
+- `navigator.`, `document.` or `window.` in a file whose code binds that name itself: a `const`, `let` or `var` (including `for (const window of …)` and destructuring), a parameter, or `catch (document)`.
 
-Any other local that shadows a global (`const fetch = …`) is flagged, and the deny text says to rename it. The deny text, shared with the Kotlin and KMP presets, names "clock, randomness, environment, and I/O globals". The Kotlin re-export covers the JVM equivalents. Clock, randomness, configuration and I/O are ports, and `seamHint` names your canonical one. Existing call sites don't block; only what a write introduces.
+How the binding exemption works:
+
+- **No screening through a bound name.** A file that really binds `window`, `document` or `navigator` gets no screening of DOM or navigation access through that name. One binding exempts the whole file, since this is a heuristic, not scope analysis. Storage and `fetch` are still screened in that file, and so is the other two names' access.
+- **What isn't a binding:**
+  - a name in a comment, string or template;
+  - a parameter in a type-only declaration (`interface`, `type X = …`, `declare …`);
+  - a local that only aliases the global (`const document = globalThis.document`, `const { navigator } = globalThis`).
+- **A write can't exempt itself.** The exemption holds only when the file bound the name before the write too, or when it didn't use the global before (a new file, or one adopting a domain `window`). Adding `const document = …` to a file that already used the global `document.` doesn't hide its new uses. Removing the binding doesn't make the existing uses count as new; added ones block.
+
+Any other local that shadows a global (`const fetch = …`) is flagged, and the deny text says to rename it.
+
+**Not screened:** bracket access (`document["cookie"]`, `window[key]`), a global reached through an alias the screen can't see (`const d = globalThis.document`), and a parameter in a function type inside a real parameter list (`(cb: (window: W) => void)`, which counts as a binding). The deny text, shared with the Kotlin and KMP presets, names "clock, randomness, environment, and I/O globals". The Kotlin re-export covers the JVM equivalents. Clock, randomness, configuration and I/O are ports, and `seamHint` names your canonical one. Existing call sites don't block; only what a write introduces.
 
 ## `surfaceRemovedStringUsage()`
 

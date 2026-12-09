@@ -33,19 +33,25 @@ import { withJudgeTask } from './judge-task.js'
 
 /**
  * A labeled content pattern; the label names the hit in deny text.
- * `unless`: a file this matches has no hits for the pattern (e.g. the
- * file binds a local of the global's name). `hint`: appended to the
- * deny text when this pattern is among the hits.
+ *
+ * `unless`: a file content for which the pattern's hits don't count,
+ * e.g. one that binds a local of the global's name. A write can't
+ * exempt itself: the exemption holds only when the content after the
+ * write qualifies and so did the content before it, unless the
+ * pattern had no hits before (a new file, or one that never used the
+ * global). Otherwise hits are counted as usual, so removing the
+ * qualifying code doesn't make every existing use look new.
+ *
+ * `hint`: appended to the deny text when this pattern is among the hits.
  */
 export type NamedPattern = {
   label: string
   pattern: RegExp
-  unless?: RegExp
+  unless?: (content: string) => boolean
   hint?: string
 }
 
 function countMatches(content: string, named: NamedPattern): number {
-  if (named.unless?.test(content)) return 0
   let count = 0
   for (const _ of content.matchAll(named.pattern)) count++
   return count
@@ -62,9 +68,14 @@ export async function introducedPatterns(
   const before = await ctx?.readFile?.(action.path)
   const beforeContent = before?.kind === 'present' ? before.content : ''
   return hits
-    .filter(
-      (p) => countMatches(action.content, p) > countMatches(beforeContent, p),
-    )
+    .filter((p) => {
+      const beforeCount = countMatches(beforeContent, p)
+      const exempt =
+        p.unless !== undefined &&
+        p.unless(action.content) &&
+        (beforeCount === 0 || p.unless(beforeContent))
+      return !exempt && countMatches(action.content, p) > beforeCount
+    })
     .map(({ label }) => label)
 }
 
@@ -96,37 +107,140 @@ const JS_PARAMS = [1, 2, 3].reduce(
  * `fetch(` as a call, including `fetch?.(` and `fetch!(`. A method
  * definition or signature named `fetch` (`fetch(id) {`, `fetch(id):
  * Item`) is not a call: its parameter list is followed by a body on the
- * same line or by a return type. In a ternary (`ok ? fetch(a) : b`) a
- * colon after the call is the ternary's, so only a body rules it out.
+ * same line or by a return type. In a ternary consequent (`ok ? fetch(a)
+ * : b`, `ok ? x || !fetch(a) : b`) a colon after the call is the
+ * ternary's, so only a body rules it out there.
  */
+const JS_TERNARY_BEFORE = String.raw`\?[^?:;{}\n]{0,200}`
 const JS_FETCH_CALL = new RegExp(
   String.raw`${JS_GLOBAL}fetch\s*(?:\?\.|!)?\s*(?=\()` +
-    String.raw`(?:(?<=\?\s*(?:(?:await|void)\s+)*${JS_GLOBAL_PREFIX}?fetch\s*(?:\?\.|!)?\s*)` +
+    String.raw`(?:(?<=${JS_TERNARY_BEFORE}fetch\s*(?:\?\.|!)?\s*)` +
     String.raw`(?!${JS_PARAMS}[ \t]*\{)|(?!${JS_PARAMS}(?:\s*:|[ \t]*\{)))`,
   'g',
 )
 
 /**
- * A file that binds `name` itself: a `const`/`let`/`var` (including
- * `for (const name of …)` and a destructuring), a parameter (typed, or
- * in a list followed by a body or `=>`), an arrow's lone parameter, or
- * a `catch (name)`. Heuristic, not scope analysis: one binding anywhere
- * in the file exempts every use of the name in it.
+ * The end of the statement that starts at `from`: a `;` or a line break
+ * outside brackets, unless the line plainly continues (it ends in `=`,
+ * `|`, `&`, `,`, `:`, `?` or `=>`, or the next line starts with `|`,
+ * `&`, `?`, `:` or `.`). With `endAtBrace`, the brace closing a body
+ * (`interface X { … }`, `declare module 'x' { … }`) ends it too.
+ * Unclosed brackets run to the end of the file.
  */
-function jsBindingOf(name: string): RegExp {
+function jsStatementEnd(src: string, from: number, endAtBrace: boolean): number {
+  let depth = 0
+  for (let i = from; i < src.length; i++) {
+    const c = src[i]
+    if (c === '(' || c === '[' || c === '{') depth++
+    else if (c === ')' || c === ']' || c === '}') {
+      depth = Math.max(0, depth - 1)
+      if (endAtBrace && depth === 0 && c === '}') return i + 1
+    } else if (depth === 0 && c === ';') return i + 1
+    else if (depth === 0 && c === '\n') {
+      let p = i - 1
+      while (p >= from && (src[p] === ' ' || src[p] === '\t' || src[p] === '\r')) p--
+      let q = i + 1
+      while (q < src.length && /\s/.test(src[q]!)) q++
+      const last = src[p] ?? ''
+      const next = src[q] ?? ''
+      const continues =
+        '=|&,:?'.includes(last) ||
+        (last === '>' && src[p - 1] === '=') ||
+        '|&?:.'.includes(next)
+      if (!continues || next === '') return i
+    }
+  }
+  return src.length
+}
+
+const JS_TYPE_DECLARATION =
+  /(?<![\w$.])(?:interface\s+[A-Za-z_$]|type\s+[A-Za-z_$][\w$]*\s*(?:<[^=;\n]{0,200}>)?\s*=|declare\s+[A-Za-z_$])/g
+
+/**
+ * `src` with what binds no runtime name blanked to spaces (line breaks
+ * kept): comments, string and template literals (a template's `${…}`
+ * too), and type-only declarations (`interface`, `type X =`,
+ * `declare …`), whose parameter names are types, not locals. A linear
+ * scan; a regex literal holding a quote can blank too much, which only
+ * makes a binding harder to find, so the screen errs towards flagging.
+ */
+function blankJsNonBindingText(src: string): string {
+  const out = src.split('')
+  const blank = (from: number, to: number) => {
+    for (let k = from; k < to; k++) if (out[k] !== '\n') out[k] = ' '
+  }
+  for (let i = 0; i < src.length; ) {
+    const c = src[i]
+    const d = src[i + 1]
+    let end = -1
+    if (c === '/' && d === '/') {
+      end = src.indexOf('\n', i)
+      if (end < 0) end = src.length
+    } else if (c === '/' && d === '*') {
+      end = src.indexOf('*/', i + 2)
+      end = end < 0 ? src.length : end + 2
+    } else if (c === '"' || c === "'" || c === '`') {
+      let j = i + 1
+      while (j < src.length && src[j] !== c && (c === '`' || src[j] !== '\n')) {
+        j += src[j] === '\\' ? 2 : 1
+      }
+      end = Math.min(j + 1, src.length)
+    }
+    if (end >= 0) {
+      blank(i, end)
+      i = end
+    } else i++
+  }
+  const code = out.join('')
+  JS_TYPE_DECLARATION.lastIndex = 0
+  for (let m = JS_TYPE_DECLARATION.exec(code); m; m = JS_TYPE_DECLARATION.exec(code)) {
+    // A `type X =` alias can hold an object type and go on after it
+    // (`{ a: 1 } | B`); an interface or `declare` body ends at its brace.
+    const end = jsStatementEnd(code, m.index, !m[0].startsWith('type'))
+    blank(m.index, end)
+    JS_TYPE_DECLARATION.lastIndex = Math.max(end, m.index + 1)
+  }
+  return out.join('')
+}
+
+/** One-entry-per-content memo: each write tests before and after. */
+const blankedCache = new Map<string, string>()
+function blankedForBindings(src: string): string {
+  let blanked = blankedCache.get(src)
+  if (blanked === undefined) {
+    blanked = blankJsNonBindingText(src)
+    if (blankedCache.size >= 4) blankedCache.clear()
+    blankedCache.set(src, blanked)
+  }
+  return blanked
+}
+
+/**
+ * Whether the code binds `name` itself: a `const`/`let`/`var`
+ * (including `for (const name of …)` and a destructuring), a parameter
+ * (typed, or in a list followed by a body or `=>`), an arrow's lone
+ * parameter, or a `catch (name)`. Comments, strings and type-only
+ * declarations are blanked first, and a local that only aliases the
+ * global (`const document = globalThis.document`, `const { navigator }
+ * = globalThis`) doesn't count. Heuristic, not scope analysis: one
+ * binding anywhere in the file exempts every use of the name in it.
+ * Every scan is bounded, so no input makes it quadratic.
+ */
+function jsBindsName(name: string): (content: string) => boolean {
   const id = String.raw`(?<![\w$.])${name}(?![\w$])`
-  return new RegExp(
+  const global = String.raw`(?:globalThis|window|self)\b(?!\s*[.[(])`
+  const alias = String.raw`(?:globalThis|window|self)\s*\.\s*${name}\b(?!\s*[.[(])`
+  const binding = new RegExp(
     [
-      String.raw`\b(?:const|let|var)\s+${name}(?![\w$])`,
-      // Bounded and stopped at any bracket, so a file of unclosed
-      // `const {` can't make this quadratic.
-      String.raw`\b(?:const|let|var)\s*[{[][^=;{}[\]]{0,500}?${id}(?!\s*:)`,
+      String.raw`\b(?:const|let|var)\s+${name}(?![\w$])(?!\s*=\s*(?:${alias}|${global}))`,
+      String.raw`\b(?:const|let|var)\s*[{[][^=;{}[\]]{0,500}?${id}(?!\s*:)(?![^=;]{0,500}=\s*${global})`,
       String.raw`\bcatch\s*\(\s*${name}\s*\)`,
       String.raw`${id}\s*=>`,
-      String.raw`\(\s*(?:[^(){}]*?,\s*)?${id}\s*\??\s*:`,
-      String.raw`(?<!\b(?:if|while|switch|with|for)\s*)\(\s*(?:[^(){}]*?,\s*)?${id}\s*(?:=[^(){},]*)?(?:,[^(){}]*)?\)[ \t]*(?::[^{};=\n]*)?(?:=>|\{)`,
+      String.raw`\((?:[^(){}]{0,500}?,)?\s*${id}\s*\??\s*:`,
+      String.raw`(?<!\b(?:if|while|switch|with|for)\s*)\((?:[^(){}]{0,500}?,)?\s*${id}\s*(?:=[^(){},]{0,200})?(?:,[^(){}]{0,500})?\)[ \t]*(?::[^{};=\n]{0,200})?(?:=>|\{)`,
     ].join('|'),
   )
+  return (content) => binding.test(blankedForBindings(content))
 }
 
 /** The deny-text note for patterns that name a global. */
@@ -135,15 +249,24 @@ const JS_SHADOW_HINT =
   'parameter named `document`), rename the local: this screen has no ' +
   'scope analysis.'
 
+/** The deny-text note for `navigator.`, `document.` and `window.`. */
+const JS_BINDING_HINT =
+  'A file whose code already binds `window`, `document` or `navigator` ' +
+  'itself (a `const`, a parameter) gets no screening of access through ' +
+  'that name; storage and `fetch` are still screened. Here no such ' +
+  'binding was there before this write, so the name is the global.'
+
 /**
  * A storage global used as a value: not a string (`'localStorage'`),
- * an object key or type member (`localStorage: true`), or an imported
- * name (`import { localStorage } from '../ports/storage'`).
+ * an object key or type member (`localStorage: true`; a ternary's
+ * colon still counts), an imported name (`import { localStorage }
+ * from '../ports/storage'`), or a `typeof` operand.
  */
 function jsStorageGlobal(name: string): RegExp {
   return new RegExp(
-    String.raw`(?<!['"\x60])(?<!\bimport\s+(?:type\s+)?)${JS_GLOBAL}${name}\b` +
-      String.raw`(?!\s*\??:)(?![\w$\s,]*\}\s*from\b)`,
+    String.raw`(?<!['"\x60])(?<!\bimport\s+(?:type\s+)?)${JS_NOT_TYPEOF}${JS_GLOBAL}${name}\b` +
+      String.raw`(?:(?<=${JS_TERNARY_BEFORE})|(?!\s*\??:))` +
+      String.raw`(?![\w$\s,]{0,200}\}\s*from\b)`,
     'g',
   )
 }
@@ -219,11 +342,11 @@ export const JS_AMBIENT_EFFECT_PATTERNS: NamedPattern[] = [
   ...['navigator', 'document', 'window'].map((name) => ({
     label: `${name}.*`,
     pattern: new RegExp(
-      String.raw`${JS_GLOBAL}${name}\??\.(?=[A-Za-z_$#])`,
+      String.raw`${JS_NOT_TYPEOF}${JS_GLOBAL}${name}\??\.(?=[A-Za-z_$#])`,
       'g',
     ),
-    unless: jsBindingOf(name),
-    hint: JS_SHADOW_HINT,
+    unless: jsBindsName(name),
+    hint: JS_BINDING_HINT,
   })),
 ]
 
