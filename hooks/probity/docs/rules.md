@@ -102,10 +102,13 @@ All presets (`gates.ts`). Deterministic: `git commit` is blocked unless the test
   - A red-run deny ends with `Judged run:` and the command it judged, so a surprising deny shows which invocation was taken as the last run.
   - `options.reason` is appended on either path.
 - **`enforceForPaths`** scopes the demand to commits touching matching files.
+  - The commit's files are the staged set, plus unstaged tracked changes for `git commit -a`, plus whatever the same command stages or names: `git add`/`git stage`/`git rm`/`git mv` operands before the commit (`git add x && git commit`), and pathspecs after `git commit` (`git commit -m … x`, after `--`, `-o`, `-i`). The hook runs before any of the command does, so the index alone would miss those.
+  - A directory, `.`, a glob, `-A` or `-u` resolves through git to the changed and untracked files under it, so `git add docs && git commit` still skips the gate when `docs/` holds no matching file. A relative `cd` and `git -C` are followed.
+  - Fails closed: when a command stages or names paths that can't be read from its text (`"$FILE"`, `$(…)`, `xargs git add`, `sh -c '…'`, `--pathspec-from-file`, a `cd` inside a subshell), or git can't list the files, the commit is treated as in scope.
 - **Worktrees.** With several worktrees of one repository in a session, the gate judges only the commit's own worktree: a write under another worktree, and a run starting with `cd <absolute path>` into one, are left out. A run with no leading `cd`, or a relative one, counts for every worktree, since the transcript doesn't record where it ran.
 - **Limits.**
   - Runs outside the session transcript (another terminal, CI) are invisible.
-  - "Writes since the last run" counts only write-tool events. A file changed by a shell command after a green run (`cat > file <<EOF`) doesn't reset it, so the commit goes through. The shell-write screen denies such commands only for files a rule scopes, and only when it can parse them.
+  - "Writes since the last run" counts only write-tool events. A file changed by a shell command after a green run (`cat > file <<EOF`) doesn't reset it, so the commit goes through. The shell-write screen denies such commands only for files a rule scopes, and only when it can parse them. Edits made by another session, or by a sub-agent (whose events go to its own transcript), don't reset it either.
   - The gate matches recorded output, so an echoed success banner or a re-read of a stale `.xcresult` satisfies it. Anchoring it to result-bundle freshness (the `.xcresult` timestamp against source mtimes) is the known upstream improvement.
 
 ## `forbidNewAmbientEffects()`

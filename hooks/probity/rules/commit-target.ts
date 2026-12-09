@@ -24,13 +24,13 @@ export const GIT_COMMIT =
 // is not a commit (issue #121). Every other command might run the text
 // (a shell, `eval`, `xargs`, `find -exec`, an interpreter), so for those
 // the words still count wherever they appear.
-const DATA_COMMANDS = new Set([
+export const DATA_COMMANDS = new Set([
   'cat', 'echo', 'printf', 'tee', 'gh', 'glab', 'grep', 'egrep', 'fgrep', 'rg', 'head', 'tail',
   'wc', 'jq', 'yq', 'ls', 'mkdir', 'touch', 'cd', 'pushd', 'popd', 'test', '[', 'true', 'false',
   'sort', 'uniq', 'cut', 'tr', 'diff', 'column', 'base64', 'pbcopy',
 ])
 // git's global options that take a separate value (`git -C <dir> commit`).
-const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix'])
+export const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix'])
 export function gitSubcommand(args: string[]): string | undefined {
   for (let k = 0; k < args.length; k++) {
     const arg = args[k]!
