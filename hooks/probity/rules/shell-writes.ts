@@ -772,7 +772,7 @@ function scanShellTargets(command: string, root: string, cwd: string): {
 }
 
 /** The directory a command runs in: the hook's `PROBITY_SESSION_CWD` when absolute, else `root`. */
-function sessionCwd(root: string): string {
+export function sessionCwd(root: string): string {
   const cwd = process.env.PROBITY_SESSION_CWD
   return cwd && isAbsolute(cwd) ? cwd : root
 }
