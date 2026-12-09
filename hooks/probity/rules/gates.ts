@@ -62,25 +62,92 @@ export async function introducedPatterns(
 }
 
 /**
- * Ambient-effect calls for a JS/TS core: OS clock, randomness, and
- * environment reads. Pass to {@link forbidNewAmbientEffects} from a
- * JS/TS config. `process.env` reads belong in the composition root or
- * a config adapter; if your core legitimately branches on injected
- * config, that config should arrive through a port, not the OS.
+ * A browser/runtime global used as itself: not a property of something
+ * else (`this.document`, `client.fetch`), not the tail of a longer
+ * identifier (`myDocument`, `refetch`). `globalThis.`, `window.` and
+ * `self.` are let through as prefixes, since they name the same global.
+ */
+const JS_GLOBAL = String.raw`(?<![\w$]|(?<!(?<![\w$.])(?:globalThis|window|self))\.)`
+
+/** A parameter list, with one level of nested parentheses. */
+const JS_PARAMS = String.raw`\((?:[^()]|\([^()]*\))*\)`
+
+/**
+ * `fetch(` as a call. A method definition or signature named `fetch`
+ * (`fetch(id) {`, `fetch(id): Item`) is not a call: its parameter list
+ * is followed by a body or a return type. In a ternary (`ok ? fetch(a)
+ * : b`) a colon after the call is the ternary's, so only a body rules
+ * it out there.
+ */
+const JS_FETCH_CALL = new RegExp(
+  `${JS_GLOBAL}fetch\\s*(?=\\()` +
+    String.raw`(?:(?<=\?\s*(?:await\s+)?(?:(?:globalThis|window|self)\.)?fetch\s*)` +
+    `(?!${JS_PARAMS}\\s*\\{)|(?!${JS_PARAMS}\\s*[:{]))`,
+  'g',
+)
+
+/**
+ * Ambient effects for a JS/TS core: OS clock, randomness, environment
+ * reads, and browser I/O globals. Pass to {@link forbidNewAmbientEffects}
+ * from a JS/TS config. `process.env` reads belong in the composition
+ * root or a config adapter; if your core legitimately branches on
+ * injected config, that config should arrive through a port, not the
+ * OS. An uncalled reference (`const now = Date.now`) is the same
+ * dependency, called later; `typeof Date.now` in a type is not.
+ *
+ * The screen has no scope analysis: a local that shadows a global
+ * (`const fetch = …`, a parameter named `document`) is flagged too.
  */
 export const JS_AMBIENT_EFFECT_PATTERNS: NamedPattern[] = [
   { label: 'Date.now()', pattern: /\bDate\.now\s*\(/g },
+  {
+    label: 'Date.now (uncalled reference)',
+    pattern: /(?<!\btypeof\s+)\bDate\.now\b(?!\s*\()/g,
+  },
   { label: 'new Date() (argless)', pattern: /\bnew\s+Date\s*\(\s*\)/g },
   { label: 'Math.random()', pattern: /\bMath\.random\s*\(/g },
+  {
+    label: 'Math.random (uncalled reference)',
+    pattern: /(?<!\btypeof\s+)\bMath\.random\b(?!\s*\()/g,
+  },
+  {
+    label: 'performance.now()',
+    pattern: new RegExp(String.raw`${JS_GLOBAL}performance\.now\s*\(`, 'g'),
+  },
+  {
+    label: 'performance.now (uncalled reference)',
+    pattern: new RegExp(
+      String.raw`(?<!\btypeof\s+)${JS_GLOBAL}performance\.now\b(?!\s*\()`,
+      'g',
+    ),
+  },
   { label: 'crypto.randomUUID()', pattern: /\bcrypto\.randomUUID\s*\(/g },
   { label: 'randomUUID()', pattern: /\brandomUUID\s*\(/g },
+  {
+    label: 'crypto.getRandomValues()',
+    pattern: /\bcrypto\.getRandomValues\s*\(/g,
+  },
   { label: 'process.env', pattern: /\bprocess\.env\b/g },
+  { label: 'fetch()', pattern: JS_FETCH_CALL },
+  ...['indexedDB', 'localStorage', 'sessionStorage'].map((name) => ({
+    label: name,
+    pattern: new RegExp(String.raw`${JS_GLOBAL}${name}\b`, 'g'),
+  })),
+  ...['WebSocket', 'XMLHttpRequest'].map((name) => ({
+    label: `new ${name}()`,
+    pattern: new RegExp(String.raw`\bnew\s+(?:(?:globalThis|window|self)\.)?${name}\s*\(`, 'g'),
+  })),
+  ...['navigator', 'document', 'window'].map((name) => ({
+    label: `${name}.*`,
+    pattern: new RegExp(String.raw`(?<![\w$.])${name}\??\.`, 'g'),
+  })),
 ]
 
 /**
  * Blocks production writes that introduce direct ambient-effect calls.
- * Under ports-and-adapters these are unowned OS dependencies: clock,
- * randomness, and environment are ports.
+ * Under ports-and-adapters these are unowned dependencies: clock,
+ * randomness, environment, and I/O globals (JS's `fetch`, `document`,
+ * `localStorage`) are ports.
  *
  * Delta-based: pre-existing call sites in a brownfield codebase don't
  * block edits to their files; only net-new occurrences do. Scope to
@@ -112,8 +179,8 @@ export function forbidNewAmbientEffects(options: {
       reason:
         `This write introduces direct ambient-effect calls (${introduced.join(
           ', ',
-        )}). Clock, randomness, and environment are unowned OS ` +
-        'dependencies: reach them through a port injected into this ' +
+        )}). Clock, randomness, environment, and I/O globals are ` +
+        'unowned dependencies: reach them through a port injected into this ' +
         `code, implemented by a thin adapter.${hint} Existing call ` +
         'sites in the file are untouched by this rule — only new ones ' +
         'are blocked.',
