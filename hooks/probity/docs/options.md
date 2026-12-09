@@ -423,7 +423,7 @@ The glossary (`docs/GLOSSARY.md`, format in [`GLOSSARY.template.md`](../GLOSSARY
 
 All three degrade gracefully while the glossary doesn't exist, so the wiring costs nothing before the glossary conversation starts.
 
-The drift check applies to the one glossary file: the file `glossaryPath` names when it is set, otherwise (Kotlin, KMP and Swift presets) `docs/GLOSSARY.md` under the config's directory. Other files with the same name elsewhere in the tree, such as a second `GLOSSARY.md` in another package of a monorepo, are not checked.
+The drift check applies to the one glossary file: the file `glossaryPath` names when it is set (JS: with `specsDir` also set; the JS preset adds no drift check otherwise), otherwise (Kotlin, KMP and Swift presets) `docs/GLOSSARY.md` under the config's directory. Other files with the same name elsewhere in the tree, such as a second `GLOSSARY.md` in another package of a monorepo, are not checked.
 
 ## Choosing the AI judge (`ai`)
 

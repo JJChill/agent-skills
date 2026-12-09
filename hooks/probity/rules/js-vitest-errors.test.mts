@@ -70,6 +70,13 @@ test('a clean vitest run is still green', async () => {
   assert.equal(verdict.kind, 'pass')
 })
 
+test('a line ending in Errors followed by a count on the next line is not a failure', async () => {
+  const verdict = await verdictAfter(
+    ' Test Files  1 passed (1)\n      Tests  2 passed (2)\n   Errors\n3 errors were logged by the app under test\n',
+  )
+  assert.equal(verdict.kind, 'pass')
+})
+
 test('an Errors line counting zero errors is not a failure', async () => {
   const verdict = await verdictAfter(' Test Files  1 passed (1)\n      Tests  2 passed (2)\n     Errors  0 errors\n')
   assert.equal(verdict.kind, 'pass')
