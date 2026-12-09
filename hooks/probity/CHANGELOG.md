@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+**A stale `--allow-empty` flag fails `probity-scope-report --strict`** ([#252](https://github.com/JJChill/agent-skills/issues/252), seen in JJChill/homelab). Once a block marked `--allow-empty` gained files, the report only printed "still marked --allow-empty …; drop the flag" next to it and raised no warning, so `--strict` stayed green with a flag that did nothing, and the flag would silently allow the scope again if it ever emptied. The hint also printed on every other block that listed the same glob but had files of its own, even while an empty block still needed the flag.
+
+- **Now:** a flag whose glob is listed only by blocks that all match files is a warning ("`--allow-empty <glob>` is stale: block N … now matches files; drop the flag"), so `--strict` fails until the flag is removed. A flag still allowing at least one empty block raises nothing, and blocks that share the glob but have files no longer carry a hint.
+- **Migration:** drop any `--allow-empty` flag the report calls stale.
+
+**A vitest run with unhandled errors no longer counts as green** ([#252](https://github.com/JJChill/agent-skills/issues/252), seen in JJChill/homelab). vitest exits 1 when a run has unhandled errors, but its summary still reads `Test Files  1 passed (1)` and `Tests  2 passed (2)`, with a separate `Errors  1 error` line. The JS preset's commit gate looked only for `failed` or `FAIL`, so it took that run as green and let the commit through.
+
+- **Now:** the JS preset's default `commitFailurePattern` also treats vitest's `Errors  N error(s)` summary line as a failure (a count of zero, or the word in a test name, doesn't count). Commit only after a run with no unhandled errors.
+- **Migration:** none with the default pattern. A config that sets its own `commitFailurePattern` keeps it; add `|^[ \t]*Errors[ \t]+[1-9]\d*[ \t]+errors?\b` (with the `m` flag) to catch the same case.
+
+**The glossary drift check applies to the configured glossary only** ([#252](https://github.com/JJChill/agent-skills/issues/252), seen in JJChill/homelab). In the JS preset, `surfaceGlossaryTermBreakage` was scoped to every file named like the glossary (`**/GLOSSARY.md`), so any second `GLOSSARY.md` in a monorepo got the rule, and `glossaryPath` could not narrow it. The Kotlin preset had the opposite gap: it kept the check on `docs/GLOSSARY.md` even when `glossaryPath` named another file, so a custom glossary was never checked.
+
+- **Now:** both presets check exactly the file `glossaryPath` names (JS: with `specsDir` also set, as before). Without `glossaryPath`, the JS preset still has no drift check and the Kotlin preset still checks `docs/GLOSSARY.md`. The KMP preset already followed `glossaryPath`, and the Swift preset has no such option.
+- **Migration:** none. A project that relied on other `GLOSSARY.md` files being checked should point `glossaryPath` at the one that holds its terms.
+
 ## 0.4.75
 
 **`probity-scope-report --strict` no longer flags a core glob for the directories it names** ([#245](https://github.com/JJChill/agent-skills/issues/245), seen in JJChill/homelab). The core-purity check warned when any segment of a claimed file's path was `adapter(s)`, `infra(structure)`, `ui` or `di`, including the literal base of the glob that claimed it. A client kept under `ui/<app>/` with its core in `ui/<app>/src/domain/**` could never pass `--strict`, and no flag silenced it.
