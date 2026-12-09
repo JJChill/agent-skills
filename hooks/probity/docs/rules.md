@@ -38,9 +38,10 @@ Probity's built-in; `enforceJsTdd()` in the JS preset, `enforceKotlinTdd()` in t
 
 Deterministic: known framework, vendor and OS-I/O imports never enter core code. Caught free, before any AI call.
 
-- **Every load form:** `from '<x>'` (imports and re-exports), a side-effect `import '<x>'`, a dynamic `import('<x>')` and `require('<x>')`.
+- **Every load form:** `from '<x>'` (imports and re-exports), a side-effect `import '<x>'`, a dynamic `import('<x>')` and `require('<x>')`. A method with one of those names (`loader.import('fs')`, `x.require('fs')`) doesn't count.
 - **Subpaths count:** `fs/promises`, `node:fs/promises`, `node:child_process`, `express/lib/router`. A look-alike package (`fs-extra`) or a relative path (`./fs`) doesn't match.
-- **What's listed:** Node's `fs`, `os`, `child_process`, `http`, `https`, `net` and `process` (with or without `node:`), server frameworks, database clients, HTTP clients, cloud SDKs, and the browser storage wrappers `idb` and `dexie`. `path` is left out: joining paths is computation, not I/O.
+- **What's listed:** Node's `fs`, `os`, `child_process`, `http` and `https` (with or without `node:`) and `node:net` and `node:process`; server frameworks; database clients; HTTP and WebSocket clients (`ws`); cloud SDKs; and the browser storage wrappers `idb`, `dexie` and `localforage`. `path` is left out: joining paths is computation, not I/O.
+- **Comments and strings count.** The screen reads the raw file, so a commented-out import or an import statement quoted in a string blocks too.
 - **Not delta-based:** any write to a core file holding one of these imports blocks, so move the import behind a port. Replace the list with the JS preset's `infrastructureImports` option.
 
 ## `enforcePortsBoundary()`
@@ -115,13 +116,20 @@ All presets (`gates.ts`). Deterministic: `git commit` is blocked unless the test
 
 ## `forbidNewAmbientEffects()`
 
-All presets (`gates.ts`). Deterministic, delta-based: net-new direct clock, randomness and environment reads in core code are blocked. `JS_AMBIENT_EFFECT_PATTERNS` covers:
+JS, Kotlin and KMP presets (`gates.ts`). Deterministic, delta-based: net-new direct clock, randomness and environment reads, and in JS/TS browser I/O globals, are blocked in core code. `JS_AMBIENT_EFFECT_PATTERNS` covers:
 
-- **Clock and randomness:** `Date.now()`, argument-less `new Date()`, `Math.random()`, `performance.now()`, `randomUUID()` and `crypto.getRandomValues()`, plus uncalled references such as `const now = Date.now` (also `Math.random` and `performance.now`).
+- **Clock and randomness:** `Date.now()`, argument-less `new Date()`, `Math.random()`, `performance.now()`, `randomUUID()` and `crypto.getRandomValues()`, plus uncalled references such as `const now = Date.now` (also `Math.random`, `performance.now`, and `globalThis.fetch` or `window.fetch`). `typeof Date.now` in a type doesn't count.
 - **Environment:** `process.env`.
-- **Browser I/O globals:** `fetch(…)`, `indexedDB`, `localStorage`, `sessionStorage`, `new WebSocket(…)`, `new XMLHttpRequest(…)`, and any `navigator.`, `document.` or `window.` access. A `globalThis.`, `window.` or `self.` prefix counts as the global. A property or method with the same name doesn't: `client.fetch(…)`, `this.document`, `fetchUser(…)`, or a method defined as `fetch(id) { … }`.
+- **Browser I/O globals:** `fetch(…)` (also `fetch?.(…)` and `fetch!(…)`), `indexedDB`, `localStorage`, `sessionStorage`, `new WebSocket(…)`, `new XMLHttpRequest(…)`, and any `navigator.`, `document.` or `window.` member access. A `globalThis.`, `window.` or `self.` prefix counts as the global.
 
-The screen has no scope analysis, so a local that shadows a global (`const fetch = …`, a parameter named `document`) is flagged too; rename it. The Kotlin re-export covers the JVM equivalents. Clock, randomness, configuration and I/O are ports, and `seamHint` names your canonical one. Existing call sites don't block; only what a write introduces.
+What doesn't count:
+
+- A property or method with the same name: `client.fetch(…)`, `this.document`, `fetchUser(…)`, or a method defined as `fetch(id) { … }` or declared as `fetch(id): Item`.
+- A full stop ending prose: `'Could not find the document.'`.
+- A storage name used as a string, an object key or type member, or an imported name: `'localStorage'`, `{ localStorage: true }`, `import { localStorage } from '../ports/storage'`.
+- `navigator.`, `document.` or `window.` in a file that binds that name itself: a `const`, `let` or `var` (including `for (const window of …)` and destructuring), a parameter, or `catch (document)`. One binding exempts the whole file, since this is a heuristic, not scope analysis.
+
+Any other local that shadows a global (`const fetch = …`) is flagged, and the deny text says to rename it. The deny text, shared with the Kotlin and KMP presets, names "clock, randomness, environment, and I/O globals". The Kotlin re-export covers the JVM equivalents. Clock, randomness, configuration and I/O are ports, and `seamHint` names your canonical one. Existing call sites don't block; only what a write introduces.
 
 ## `surfaceRemovedStringUsage()`
 

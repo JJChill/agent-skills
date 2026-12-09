@@ -31,12 +31,23 @@ import { withJudgeTask } from './judge-task.js'
  * so brownfield files migrate incrementally instead of freezing.
  */
 
-/** A labeled content pattern; the label names the hit in deny text. */
-export type NamedPattern = { label: string; pattern: RegExp }
+/**
+ * A labeled content pattern; the label names the hit in deny text.
+ * `unless`: a file this matches has no hits for the pattern (e.g. the
+ * file binds a local of the global's name). `hint`: appended to the
+ * deny text when this pattern is among the hits.
+ */
+export type NamedPattern = {
+  label: string
+  pattern: RegExp
+  unless?: RegExp
+  hint?: string
+}
 
-function countMatches(content: string, pattern: RegExp): number {
+function countMatches(content: string, named: NamedPattern): number {
+  if (named.unless?.test(content)) return 0
   let count = 0
-  for (const _ of content.matchAll(pattern)) count++
+  for (const _ of content.matchAll(named.pattern)) count++
   return count
 }
 
@@ -46,17 +57,13 @@ export async function introducedPatterns(
   ctx: RuleContext | undefined,
   patterns: NamedPattern[],
 ): Promise<string[]> {
-  const hits = patterns.filter(
-    ({ pattern }) => countMatches(action.content, pattern) > 0,
-  )
+  const hits = patterns.filter((p) => countMatches(action.content, p) > 0)
   if (hits.length === 0) return []
   const before = await ctx?.readFile?.(action.path)
   const beforeContent = before?.kind === 'present' ? before.content : ''
   return hits
     .filter(
-      ({ pattern }) =>
-        countMatches(action.content, pattern) >
-        countMatches(beforeContent, pattern),
+      (p) => countMatches(action.content, p) > countMatches(beforeContent, p),
     )
     .map(({ label }) => label)
 }
@@ -69,22 +76,77 @@ export async function introducedPatterns(
  */
 const JS_GLOBAL = String.raw`(?<![\w$]|(?<!(?<![\w$.])(?:globalThis|window|self))\.)`
 
-/** A parameter list, with one level of nested parentheses. */
-const JS_PARAMS = String.raw`\((?:[^()]|\([^()]*\))*\)`
+/** `globalThis.`, `window.` or `self.`, named as a global itself. */
+const JS_GLOBAL_PREFIX = String.raw`(?:(?<![\w$.])(?:globalThis|window|self)\.)`
+
+/** Not in a type query: `typeof Date.now`, `typeof globalThis.performance.now`. */
+const JS_NOT_TYPEOF = String.raw`(?<!\btypeof\s+${JS_GLOBAL_PREFIX}?)`
 
 /**
- * `fetch(` as a call. A method definition or signature named `fetch`
- * (`fetch(id) {`, `fetch(id): Item`) is not a call: its parameter list
- * is followed by a body or a return type. In a ternary (`ok ? fetch(a)
- * : b`) a colon after the call is the ternary's, so only a body rules
- * it out there.
+ * A parenthesised list nested at most four deep, built up rather than
+ * recursive so matching stays linear: each alternative starts with a
+ * different character, so there is nothing to backtrack into.
+ */
+const JS_PARAMS = [1, 2, 3].reduce(
+  (inner) => String.raw`\((?:[^()]|${inner})*\)`,
+  String.raw`\([^()]*\)`,
+)
+
+/**
+ * `fetch(` as a call, including `fetch?.(` and `fetch!(`. A method
+ * definition or signature named `fetch` (`fetch(id) {`, `fetch(id):
+ * Item`) is not a call: its parameter list is followed by a body on the
+ * same line or by a return type. In a ternary (`ok ? fetch(a) : b`) a
+ * colon after the call is the ternary's, so only a body rules it out.
  */
 const JS_FETCH_CALL = new RegExp(
-  `${JS_GLOBAL}fetch\\s*(?=\\()` +
-    String.raw`(?:(?<=\?\s*(?:await\s+)?(?:(?:globalThis|window|self)\.)?fetch\s*)` +
-    `(?!${JS_PARAMS}\\s*\\{)|(?!${JS_PARAMS}\\s*[:{]))`,
+  String.raw`${JS_GLOBAL}fetch\s*(?:\?\.|!)?\s*(?=\()` +
+    String.raw`(?:(?<=\?\s*(?:(?:await|void)\s+)*${JS_GLOBAL_PREFIX}?fetch\s*(?:\?\.|!)?\s*)` +
+    String.raw`(?!${JS_PARAMS}[ \t]*\{)|(?!${JS_PARAMS}(?:\s*:|[ \t]*\{)))`,
   'g',
 )
+
+/**
+ * A file that binds `name` itself: a `const`/`let`/`var` (including
+ * `for (const name of …)` and a destructuring), a parameter (typed, or
+ * in a list followed by a body or `=>`), an arrow's lone parameter, or
+ * a `catch (name)`. Heuristic, not scope analysis: one binding anywhere
+ * in the file exempts every use of the name in it.
+ */
+function jsBindingOf(name: string): RegExp {
+  const id = String.raw`(?<![\w$.])${name}(?![\w$])`
+  return new RegExp(
+    [
+      String.raw`\b(?:const|let|var)\s+${name}(?![\w$])`,
+      // Bounded and stopped at any bracket, so a file of unclosed
+      // `const {` can't make this quadratic.
+      String.raw`\b(?:const|let|var)\s*[{[][^=;{}[\]]{0,500}?${id}(?!\s*:)`,
+      String.raw`\bcatch\s*\(\s*${name}\s*\)`,
+      String.raw`${id}\s*=>`,
+      String.raw`\(\s*(?:[^(){}]*?,\s*)?${id}\s*\??\s*:`,
+      String.raw`(?<!\b(?:if|while|switch|with|for)\s*)\(\s*(?:[^(){}]*?,\s*)?${id}\s*(?:=[^(){},]*)?(?:,[^(){}]*)?\)[ \t]*(?::[^{};=\n]*)?(?:=>|\{)`,
+    ].join('|'),
+  )
+}
+
+/** The deny-text note for patterns that name a global. */
+const JS_SHADOW_HINT =
+  'If a hit is a local that shadows the global (`const fetch = …`, a ' +
+  'parameter named `document`), rename the local: this screen has no ' +
+  'scope analysis.'
+
+/**
+ * A storage global used as a value: not a string (`'localStorage'`),
+ * an object key or type member (`localStorage: true`), or an imported
+ * name (`import { localStorage } from '../ports/storage'`).
+ */
+function jsStorageGlobal(name: string): RegExp {
+  return new RegExp(
+    String.raw`(?<!['"\x60])(?<!\bimport\s+(?:type\s+)?)${JS_GLOBAL}${name}\b` +
+      String.raw`(?!\s*\??:)(?![\w$\s,]*\}\s*from\b)`,
+    'g',
+  )
+}
 
 /**
  * Ambient effects for a JS/TS core: OS clock, randomness, environment
@@ -95,31 +157,35 @@ const JS_FETCH_CALL = new RegExp(
  * OS. An uncalled reference (`const now = Date.now`) is the same
  * dependency, called later; `typeof Date.now` in a type is not.
  *
- * The screen has no scope analysis: a local that shadows a global
- * (`const fetch = …`, a parameter named `document`) is flagged too.
+ * Little scope analysis: `navigator.`, `document.` and `window.` don't
+ * count in a file that binds that name itself, but any other local that
+ * shadows a global (`const fetch = …`) is flagged, and the deny text
+ * says to rename it.
  */
 export const JS_AMBIENT_EFFECT_PATTERNS: NamedPattern[] = [
   { label: 'Date.now()', pattern: /\bDate\.now\s*\(/g },
   {
     label: 'Date.now (uncalled reference)',
-    pattern: /(?<!\btypeof\s+)\bDate\.now\b(?!\s*\()/g,
+    pattern: new RegExp(String.raw`${JS_NOT_TYPEOF}\bDate\.now\b(?!\s*\()`, 'g'),
   },
   { label: 'new Date() (argless)', pattern: /\bnew\s+Date\s*\(\s*\)/g },
   { label: 'Math.random()', pattern: /\bMath\.random\s*\(/g },
   {
     label: 'Math.random (uncalled reference)',
-    pattern: /(?<!\btypeof\s+)\bMath\.random\b(?!\s*\()/g,
+    pattern: new RegExp(String.raw`${JS_NOT_TYPEOF}\bMath\.random\b(?!\s*\()`, 'g'),
   },
   {
     label: 'performance.now()',
     pattern: new RegExp(String.raw`${JS_GLOBAL}performance\.now\s*\(`, 'g'),
+    hint: JS_SHADOW_HINT,
   },
   {
     label: 'performance.now (uncalled reference)',
     pattern: new RegExp(
-      String.raw`(?<!\btypeof\s+)${JS_GLOBAL}performance\.now\b(?!\s*\()`,
+      String.raw`${JS_NOT_TYPEOF}${JS_GLOBAL}performance\.now\b(?!\s*\()`,
       'g',
     ),
+    hint: JS_SHADOW_HINT,
   },
   { label: 'crypto.randomUUID()', pattern: /\bcrypto\.randomUUID\s*\(/g },
   { label: 'randomUUID()', pattern: /\brandomUUID\s*\(/g },
@@ -128,18 +194,36 @@ export const JS_AMBIENT_EFFECT_PATTERNS: NamedPattern[] = [
     pattern: /\bcrypto\.getRandomValues\s*\(/g,
   },
   { label: 'process.env', pattern: /\bprocess\.env\b/g },
-  { label: 'fetch()', pattern: JS_FETCH_CALL },
+  { label: 'fetch()', pattern: JS_FETCH_CALL, hint: JS_SHADOW_HINT },
+  {
+    label: 'fetch (uncalled reference)',
+    pattern: new RegExp(
+      String.raw`${JS_NOT_TYPEOF}${JS_GLOBAL_PREFIX}fetch\b(?!\s*(?:\?\.|!)?\s*\()`,
+      'g',
+    ),
+  },
   ...['indexedDB', 'localStorage', 'sessionStorage'].map((name) => ({
     label: name,
-    pattern: new RegExp(String.raw`${JS_GLOBAL}${name}\b`, 'g'),
+    pattern: jsStorageGlobal(name),
+    hint: JS_SHADOW_HINT,
   })),
   ...['WebSocket', 'XMLHttpRequest'].map((name) => ({
     label: `new ${name}()`,
-    pattern: new RegExp(String.raw`\bnew\s+(?:(?:globalThis|window|self)\.)?${name}\s*\(`, 'g'),
+    pattern: new RegExp(
+      String.raw`\bnew\s+${JS_GLOBAL_PREFIX}?${name}\s*\(`,
+      'g',
+    ),
   })),
+  // The dot must start a member name, so prose ending "…the document."
+  // or "window..." doesn't count.
   ...['navigator', 'document', 'window'].map((name) => ({
     label: `${name}.*`,
-    pattern: new RegExp(String.raw`(?<![\w$.])${name}\??\.`, 'g'),
+    pattern: new RegExp(
+      String.raw`${JS_GLOBAL}${name}\??\.(?=[A-Za-z_$#])`,
+      'g',
+    ),
+    unless: jsBindingOf(name),
+    hint: JS_SHADOW_HINT,
   })),
 ]
 
@@ -174,6 +258,13 @@ export function forbidNewAmbientEffects(options: {
     const introduced = await introducedPatterns(action, ctx, options.patterns)
     if (introduced.length === 0) return { kind: 'pass' }
     const hint = options.seamHint ? ` ${options.seamHint}.` : ''
+    const notes = [
+      ...new Set(
+        options.patterns
+          .filter((p) => p.hint && introduced.includes(p.label))
+          .map((p) => ` ${p.hint}`),
+      ),
+    ].join('')
     return {
       kind: 'violation',
       reason:
@@ -183,7 +274,7 @@ export function forbidNewAmbientEffects(options: {
         'unowned dependencies: reach them through a port injected into this ' +
         `code, implemented by a thin adapter.${hint} Existing call ` +
         'sites in the file are untouched by this rule — only new ones ' +
-        'are blocked.',
+        `are blocked.${notes}`,
     }
   }
 }
