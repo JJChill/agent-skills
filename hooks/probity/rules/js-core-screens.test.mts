@@ -538,3 +538,67 @@ test('review 2: the ambient screen stays fast on 1 MB adversarial inputs', async
     assert.ok(ms < 1500, `took ${ms.toFixed(0)}ms on ${JSON.stringify(line.slice(0, 30))}…`)
   }
 })
+
+// ── PR #254 third review ───────────────────────────────────────────
+
+const REVIEW3_AMBIENT_POSITIVES: [string, string][] = [
+  // A quote in a regex literal doesn't pair with a string's quote.
+  ['const re = /"/; const s = "const document = 1";\ndocument.cookie = \'x\'', 'document.*'],
+  ['const re = /[/"]/; const s = "let document"\ndocument.title = 1', 'document.*'],
+  ['function f(s) { return /"/.test(s) }\nconst t = "let window"\nwindow.open()', 'window.*'],
+  ['const re = x ? /\'/g : null; const s = \'var navigator\'\nnavigator.sendBeacon("u")', 'navigator.*'],
+  // A regex body is not code either.
+  ['const re = /const document = 1/\ndocument.cookie = "x"', 'document.*'],
+  // A nested template doesn't end the outer one early.
+  ['const s = `${`const document = 1`}`;\ndocument.cookie = \'x\'', 'document.*'],
+  ['const s = `a ${b ? `x` : `y`} const window = 1`\nwindow.open()', 'window.*'],
+  ['const s = `${ { a: "}" }.a } let navigator`\nnavigator.sendBeacon("u")', 'navigator.*'],
+]
+
+for (const [content, label] of REVIEW3_AMBIENT_POSITIVES) {
+  test(`review 3: ambient screen flags ${JSON.stringify(content)} as ${label}`, async () => {
+    const hits = await ambientHits(content)
+    assert.ok(hits.includes(label), `expected ${label}, got ${JSON.stringify(hits)}`)
+  })
+}
+
+const REVIEW3_AMBIENT_NEGATIVES: string[] = [
+  // Division is not a regex, so the binding after it stays code.
+  'const r = a / b; const window = pick(w) / 2\nreturn window.size',
+  'const r = (a) / 2; const document = load(r) / 1\nreturn document.id',
+  'const r = arr[0] / 2; let navigator = make()\nnavigator.go(1)',
+  // Code after a nested template is still code.
+  'const s = `${`x`}`; const window = pick(w)\nreturn window.size',
+  'const s = `${a}`; const document = load()\nreturn document.id',
+]
+
+for (const content of REVIEW3_AMBIENT_NEGATIVES) {
+  test(`review 3: ambient screen passes ${JSON.stringify(content)}`, async () => {
+    assert.deepEqual(await ambientHits(content), [])
+  })
+}
+
+// Runs of line breaks in a type statement, and the other scans of the
+// blanker, stay linear at 1 MB.
+test('review 3: the blanker stays fast on 1 MB adversarial inputs', async () => {
+  const MB = 1_000_000
+  const lines = [
+    'type A = B' + '\n'.repeat(MB) + '| C\ndocument.x',
+    'interface A' + '\n'.repeat(MB) + '.x\ndocument.x',
+    'declare const a: B' + '\n'.repeat(MB) + '| C\ndocument.x',
+    'type A = B' + ' \n'.repeat(MB / 2) + '& C\ndocument.x',
+    'type A' + ' '.repeat(MB) + '\ndocument.x',
+    'type A' + ' '.repeat(MB) + '<' + ' '.repeat(100) + '\ndocument.x',
+    'x =/['.repeat(MB / 5) + '\ndocument.x',
+    '(/'.repeat(MB / 2) + '\ndocument.x',
+    '`${'.repeat(MB / 3) + '\ndocument.x',
+    '`${`'.repeat(MB / 4) + '\ndocument.x',
+    'return' + ' '.repeat(MB) + '/x\ndocument.x',
+  ]
+  for (const line of lines) {
+    const start = performance.now()
+    await ambientHits(line)
+    const ms = performance.now() - start
+    assert.ok(ms < 1500, `took ${ms.toFixed(0)}ms on ${JSON.stringify(line.slice(0, 30))}…`)
+  }
+})
