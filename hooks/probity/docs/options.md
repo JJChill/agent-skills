@@ -419,9 +419,11 @@ The glossary (`docs/GLOSSARY.md`, format in [`GLOSSARY.template.md`](../GLOSSARY
 
 - **Usage in specs:** `enforceAcceptanceLanguage({ glossaryPath })` blocks spec content naming a recorded concept with a synonym or a conflicting term. Strict mode, `requireGlossaryEntry: true`, enforces "the glossary conversation happens first": a domain concept with *no* entry blocks until the glossary gets one. Turn it on once the glossary has real coverage, not on day one.
 - **Usage in code:** `enforcePortsBoundary({ glossaryPath })` gives the boundary judge the glossary, so ports and domain types naming a recorded concept with a conflicting term are violations (`ShipmentStore` when the glossary says Parcel).
-- **Drift:** `surfaceGlossaryTermBreakage()` on glossary writes blocks removing or renaming a term that specs, tests or code still use, listing the users. Multi-word terms are matched as identifiers too (`Delivery Window` → `DeliveryWindow`/`deliveryWindow`/`delivery_window`). Retiring a term nothing uses passes silently.
+- **Drift:** `surfaceGlossaryTermBreakage()` on writes to the glossary blocks removing or renaming a term that specs, tests or code still use, listing the users. Multi-word terms are matched as identifiers too (`Delivery Window` → `DeliveryWindow`/`deliveryWindow`/`delivery_window`). Retiring a term nothing uses passes silently.
 
 All three degrade gracefully while the glossary doesn't exist, so the wiring costs nothing before the glossary conversation starts.
+
+The drift check applies to the one glossary file: the file `glossaryPath` names when it is set, otherwise (Kotlin, KMP and Swift presets) `docs/GLOSSARY.md` under the config's directory. Other files with the same name elsewhere in the tree, such as a second `GLOSSARY.md` in another package of a monorepo, are not checked.
 
 ## Choosing the AI judge (`ai`)
 

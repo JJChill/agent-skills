@@ -82,6 +82,19 @@ export function actionMatchesFilesScope(
 }
 
 /**
+ * A files glob for one absolute path. Probity joins every glob that
+ * doesn't start with `**` onto the config's directory, so an absolute
+ * path can't be a glob as it stands; `**` followed by the path (glob
+ * characters escaped) passes through unanchored and matches that file.
+ * It also matches the same path nested under another root, which only
+ * a write outside the project could hit.
+ */
+export function exactPathGlob(path: string): string {
+  const posixPath = path.replace(/\\/g, '/').replace(/^\/+/, '')
+  return `**/${posixPath.replace(/[*?[\]{}()!+@]/g, '\\$&')}`
+}
+
+/**
  * `**`-prefixed globs are intentional "match anywhere" patterns;
  * anchoring them at the config dir would defeat the user's intent.
  * Negations carry the same convention through the `!` prefix.
