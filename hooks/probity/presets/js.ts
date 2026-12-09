@@ -60,9 +60,17 @@ import { surfaceGlossaryTermBreakage } from '../rules/ubiquitous-language.js'
  * framework/vendor/OS-I/O imports never belong in core code, so block
  * them without spending an AI call. Extend with your stack's usual
  * suspects; enforcePortsBoundary catches what this list misses.
+ *
+ * Matches every way a module gets loaded: `from '<x>'` (imports and
+ * re-exports), a side-effect `import '<x>'`, a dynamic `import('<x>')`
+ * and `require('<x>')`, and any subpath of a listed module
+ * (`fs/promises`, `node:child_process`, `express/lib/router`). A
+ * look-alike package (`fs-extra`, `idbx`) and a relative path don't
+ * match. `path` and `node:path` are left out on purpose: joining paths
+ * is computation, not I/O.
  */
 export const KNOWN_INFRASTRUCTURE_IMPORTS =
-  /from\s+['"](?:node:(?:fs|http|https|net|child_process|process)|fs|http|https|express|fastify|@nestjs\/[^'"]+|next\/[^'"]+|pg|mysql2?|mongodb|mongoose|redis|ioredis|@prisma\/client|typeorm|knex|axios|node-fetch|got|undici|stripe|@aws-sdk\/[^'"]+|aws-sdk|firebase-admin)['"]/
+  /(?:\bfrom|\bimport(?:\s*\()?|\brequire\s*\()\s*['"](?:node:(?:fs|http|https|net|os|child_process|process)|fs|os|child_process|http|https|express|fastify|@nestjs\/[^'"]+|next\/[^'"]+|pg|mysql2?|mongodb|mongoose|redis|ioredis|@prisma\/client|typeorm|knex|axios|node-fetch|got|undici|stripe|@aws-sdk\/[^'"]+|aws-sdk|firebase-admin|idb|dexie)(?:\/[^'"]*)?['"]/
 
 export type JsPresetOptions = {
   /** Core/domain globs — adapters and composition roots import
@@ -251,7 +259,8 @@ export function jsRuleEntries(options: JsPresetOptions = {}): RuleEntry[] {
             'the dependency through an adapter (see the ' +
             'ports-and-adapters skill).',
         }),
-        // Clock, randomness, and environment are ports too. Delta-based:
+        // Clock, randomness, environment, and browser I/O globals are
+        // ports too. Delta-based:
         // existing call sites don't block; net-new ones do. Point
         // seamHint at your canonical ports once they exist.
         forbidNewAmbientEffects({
