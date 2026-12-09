@@ -46,9 +46,10 @@
  * reported as "empty (expected)" instead of DEAD SCOPE. This lets a
  * greenfield repository run --strict in CI from the first commit —
  * list the globs for layers that don't exist yet, and drop each flag
- * once its first file lands (the report notes a flag that has gone
- * stale). A flag naming no block's glob is a warning — a typo would
- * otherwise silently allow nothing.
+ * once its first file lands. A flag whose blocks all have files is a
+ * warning (it has gone stale, and left in place it would silently
+ * re-allow the scope if it emptied again), as is a flag naming no
+ * block's glob — a typo would otherwise silently allow nothing.
  *
  * The config is loaded via jiti — the same TypeScript loader Probity
  * itself uses — rather than a bare dynamic `import()` of a .ts file,
@@ -254,7 +255,11 @@ if (!isWithin(root, configDir)) {
   )
 }
 const claimed = new Set<string>()
-const allowEmptyUsed = new Set<string>()
+// --allow-empty globs that name some block, and the blocks each one
+// actually allowed (listed, and empty). A flag naming blocks that all
+// have files has gone stale (issue #252).
+const allowEmptyListedBy = new Map<string, { number: number; rules: string }[]>()
+const allowEmptyAllowed = new Set<string>()
 let flatRules = 0
 
 for (const [index, entry] of config.rules.entries()) {
@@ -284,13 +289,11 @@ for (const [index, entry] of config.rules.entries()) {
     console.log(`  ${glob}${count === null ? '' : `  (${count})`}`)
   }
   const allowedEmpty = entry.files.filter((glob) => args.allowEmpty.includes(glob))
-  allowedEmpty.forEach((glob) => allowEmptyUsed.add(glob))
-  const allowNote =
-    allowedEmpty.length === 0
-      ? ''
-      : matched.length === 0
-        ? ' — empty (expected, --allow-empty)'
-        : ` — still marked --allow-empty ${allowedEmpty[0]}; drop the flag`
+  for (const glob of allowedEmpty) {
+    allowEmptyListedBy.set(glob, [...(allowEmptyListedBy.get(glob) ?? []), { number: index + 1, rules: ruleNames(entry) }])
+    if (matched.length === 0) allowEmptyAllowed.add(glob)
+  }
+  const allowNote = allowedEmpty.length > 0 && matched.length === 0 ? ' — empty (expected, --allow-empty)' : ''
   console.log(`  → ${matched.length} file(s)${allowNote}`)
   for (const file of matched.slice(0, SAMPLE_LIMIT)) console.log(`      ${relative(root, file)}`)
   if (matched.length > SAMPLE_LIMIT) console.log(`      …and ${matched.length - SAMPLE_LIMIT} more`)
@@ -359,11 +362,23 @@ for (const { block, globs } of unreviewedExemptionsOf(config.rules)) {
   }
 }
 
-for (const glob of args.allowEmpty.filter((glob) => !allowEmptyUsed.has(glob))) {
-  warnings.push(
-    `--allow-empty ${glob} matches no block's files glob exactly — check the ` +
-      'spelling against the globs printed above.',
-  )
+for (const glob of args.allowEmpty) {
+  const listedBy = allowEmptyListedBy.get(glob)
+  if (!listedBy) {
+    warnings.push(
+      `--allow-empty ${glob} matches no block's files glob exactly — check the ` +
+        'spelling against the globs printed above.',
+    )
+  } else if (!allowEmptyAllowed.has(glob)) {
+    // Every block listing the glob has files, so the flag allows
+    // nothing — and left in place it would silently re-allow a scope
+    // that empties again later.
+    const numbers = listedBy.map((block) => block.number).join(', ')
+    const rules = [...new Set(listedBy.map((block) => block.rules))].join('; ')
+    const blocks =
+      listedBy.length === 1 ? `block ${numbers} [${rules}] now matches` : `blocks ${numbers} [${rules}] now match`
+    warnings.push(`--allow-empty ${glob} is stale: ${blocks} files; drop the flag.`)
+  }
 }
 
 if (flatRules > 0) {

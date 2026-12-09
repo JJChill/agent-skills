@@ -104,19 +104,58 @@ test('--allow-empty only exempts the block that lists the glob', (t) => {
   assert.doesNotMatch(out.out, /DEAD SCOPE: block 2/, out.out)
 })
 
-test('a stale --allow-empty is noted without failing; a misspelt one warns', (t) => {
+test('a stale --allow-empty fails --strict; a misspelt one warns', (t) => {
   const dir = workspace(t, {
     'probity.config.mjs': GREENFIELD_CONFIG,
     'src/core/Thing.ts': 'export {}',
     'src/adapters/Http.ts': 'export {}',
   })
+  // Issue #252: a flag whose block has filled is a warning, so a stale
+  // flag can't stay green and later re-allow an emptied scope.
   const stale = strictReport(dir, ['--allow-empty', 'src/adapters/**'])
-  assert.equal(stale.code, 0, stale.out)
-  assert.match(stale.out, /still marked --allow-empty src\/adapters\/\*\*; drop the flag/, stale.out)
+  assert.equal(stale.code, 1, stale.out)
+  assert.match(stale.out, /⚠ --allow-empty src\/adapters\/\*\* is stale: block 2 \[enforceTdd\] now matches files; drop the flag/, stale.out)
 
   const typo = strictReport(dir, ['--allow-empty', 'src/adapter/**'])
   assert.equal(typo.code, 1, typo.out)
   assert.match(typo.out, /--allow-empty src\/adapter\/\*\* matches no block's files glob/, typo.out)
+})
+
+// Issue #252: blocks that share the allowed glob but have files of
+// their own are not told to drop a flag another block still needs.
+const SHARED_GLOB_CONFIG = `
+function enforceTdd() { return { kind: 'pass' } }
+export default {
+  rules: [
+    { files: ['src/core/**'], rules: [enforceTdd] },
+    { files: ['src/adapters/**'], rules: [enforceTdd] },
+    { files: ['src/adapters/**', 'src/core/**'], rules: [enforceTdd] },
+  ],
+}
+`
+
+test('--allow-empty hints only at the block it allowed, not blocks sharing the glob', (t) => {
+  const dir = workspace(t, {
+    'probity.config.mjs': SHARED_GLOB_CONFIG,
+    'src/core/Thing.ts': 'export {}',
+  })
+  const { code, out } = strictReport(dir, ['--allow-empty', 'src/adapters/**'])
+  assert.equal(code, 0, out)
+  assert.match(out, /block 2 \[enforceTdd\]\n  src\/adapters\/\*\*  \(0\)\n  → 0 file\(s\) — empty \(expected, --allow-empty\)/, out)
+  assert.doesNotMatch(out, /drop the flag/, out)
+  assert.doesNotMatch(out, /stale/, out)
+})
+
+test('--allow-empty is stale once every block listing it has files', (t) => {
+  const dir = workspace(t, {
+    'probity.config.mjs': SHARED_GLOB_CONFIG,
+    'src/core/Thing.ts': 'export {}',
+    'src/adapters/Http.ts': 'export {}',
+  })
+  const { code, out } = strictReport(dir, ['--allow-empty', 'src/adapters/**'])
+  assert.equal(code, 1, out)
+  assert.match(out, /--allow-empty src\/adapters\/\*\* is stale: blocks 2, 3 \[enforceTdd\] now match files/, out)
+  assert.equal(out.match(/drop the flag/g)?.length, 1, out)
 })
 
 // Issue #72: the JS preset's thin-driving-adapter block is reported
