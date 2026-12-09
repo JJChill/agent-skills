@@ -15,6 +15,7 @@ import {
   splitTopLevelCommands,
   worktreeRoots,
 } from './commit-target.js'
+import { sameCommandCommitPaths } from './commit-files.js'
 import { withJudgeTask } from './judge-task.js'
 
 /**
@@ -197,9 +198,14 @@ export function forbidNewFixedWaits(options: { patterns: NamedPattern[] }): Rule
  * tree being committed (`cwd`). Reads the
  * staged set (`git diff --cached --name-only`); for a `git commit`
  * with `-a`/`-am`/`--all` it also folds in modified-but-unstaged
- * tracked files. Throws if git is unavailable — callers fail safe.
+ * tracked files. The hook runs before the command does, so it also adds
+ * what the same command stages (`git add x && git commit`) or names as a
+ * commit pathspec (`git commit -m … x`), resolved through git (issue
+ * #250). `shellDir` is where the command starts, for its `cd`s. Throws
+ * if git is unavailable or the command's paths can't be read — callers
+ * fail safe.
  */
-function defaultListCommitFiles(command: string, cwd = process.cwd()): string[] {
+function defaultListCommitFiles(command: string, cwd = process.cwd(), shellDir = process.cwd()): string[] {
   const run = (args: string[]): string[] =>
     execFileSync('git', args, { cwd, encoding: 'utf8' })
       .split('\n')
@@ -210,6 +216,9 @@ function defaultListCommitFiles(command: string, cwd = process.cwd()): string[] 
     for (const file of run(['diff', '--name-only'])) {
       if (!files.includes(file)) files.push(file)
     }
+  }
+  for (const file of sameCommandCommitPaths(command, cwd, shellDir)) {
+    if (!files.includes(file)) files.push(file)
   }
   return files
 }
@@ -284,7 +293,9 @@ export function transcriptLimitViolation(error: unknown): RuleResult {
  *   pending commit stages a file whose repo-relative path matches.
  *   Scopes an expensive suite to the code it covers — infra/docs-only
  *   commits pay no friction. Commit-accurate (reads git's staged set,
- *   not session history); any listing error falls through to
+ *   not session history), plus whatever the same command stages or
+ *   names as a commit pathspec; any listing error, or paths the
+ *   command names but can't be read from its text, falls through to
  *   enforcing (fail safe).
  * @param options.listCommitFiles — injectable staged-file lister
  *   (defaults to reading git's staged set); present for testing. Its

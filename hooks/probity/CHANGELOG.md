@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+**A path-scoped commit gate no longer passes a commit that stages its files in the same command** ([#250](https://github.com/JJChill/agent-skills/issues/250), seen in JJChill/homelab). With `enforceForPaths` set, `requireGreenTestRun` decided whether a commit was in scope from git's staged files only. The hook runs before any part of the command, so in `git add ui/palace/x.ts && git commit -m …` nothing was staged yet, and `git commit -m … ui/palace/x.ts` (a pathspec commit) never stages first. Both saw an empty list and went through with no test run, in every preset's scoped gate. `git commit -am` and commits of already-staged files were blocked as they should be.
+
+- **Now:** the commit's files also include what the same command stages or names: the operands of `git add`, `git stage`, `git rm` and `git mv`, and pathspecs after `git commit` (including after `--`, `-o`/`--only` and `-i`/`--include`). A directory, `.`, a glob, `-A` or `-u` is resolved through git to the changed and untracked files it covers, and a relative `cd` or `git -C` is followed.
+- **Fails closed:** a command that stages or names paths the gate can't read from its text (`"$FILE"`, `$(…)`, `xargs git add`, `sh -c '…'`, `--pathspec-from-file`, a `cd` inside a subshell) is treated as in scope, as is any git error while listing.
+- **Unchanged:** a commit that stages only files outside `enforceForPaths` still passes without a run, including `git add docs && git commit` or `git add -A && git commit` when no matching file changed.
+- **Migration:** none.
+
 ## 0.4.75
 
 **`probity-scope-report --strict` no longer flags a core glob for the directories it names** ([#245](https://github.com/JJChill/agent-skills/issues/245), seen in JJChill/homelab). The core-purity check warned when any segment of a claimed file's path was `adapter(s)`, `infra(structure)`, `ui` or `di`, including the literal base of the glob that claimed it. A client kept under `ui/<app>/` with its core in `ui/<app>/src/domain/**` could never pass `--strict`, and no flag silenced it.
