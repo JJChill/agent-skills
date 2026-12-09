@@ -78,6 +78,24 @@ test('jsRuleEntries: layers covers only JS/TS files (#256 review)', () => {
   assert.ok(covers(narrowed.block, `${ROOT}/src/core/a.ts`))
 })
 
+test('jsRuleEntries: layers drops non-JS members of a trailing brace group (#256 second review)', () => {
+  const found = find(
+    jsRuleEntries({ layers: [{ name: 'domain', paths: ['src/domain/**/*.{ts,vue}', 'src/ui/*.{svelte,vue}'] }] }),
+    'enforceLayeredImports',
+  )!
+  assert.ok(covers(found.block, `${ROOT}/src/domain/a.ts`))
+  assert.equal(covers(found.block, `${ROOT}/src/domain/a.vue`), false)
+  assert.equal(covers(found.block, `${ROOT}/src/ui/a.svelte`), false)
+})
+
+test('jsRuleEntries: a directory-only layer glob covers the JS/TS files under it (#256 second review)', () => {
+  for (const dir of ['src/domain', 'src/domain/']) {
+    const found = find(jsRuleEntries({ layers: [{ name: 'domain', paths: [dir] }] }), 'enforceLayeredImports')!
+    assert.ok(covers(found.block, `${ROOT}/src/domain/deep/a.ts`), dir)
+    assert.equal(covers(found.block, `${ROOT}/src/domain/a.vue`), false, dir)
+  }
+})
+
 test('jsRuleEntries: layers leaves __tests__, stories, mocks and fixtures out (#256 review)', () => {
   const found = find(jsRuleEntries({ layers: LAYERS }), 'enforceLayeredImports')!
   for (const path of [

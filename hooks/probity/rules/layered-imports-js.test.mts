@@ -210,6 +210,19 @@ for (const [label, aliases] of [
   })
 }
 
+test("JS: an alias pasted from tsconfig with an array target uses its first entry", async () => {
+  const rule = enforceLayeredImports({
+    root: ROOT,
+    layers: [
+      { name: 'domain', paths: ['src/domain/**'] },
+      { name: 'adapters', paths: ['src/adapters/**'] },
+    ],
+    aliases: { '@/*': ['src/*', 'generated/*'] },
+  })
+  const result = await rule(write("import { save } from '@/adapters/db'\n"), onDisk(undefined))
+  assert.equal(result.kind, 'violation')
+})
+
 test('JS: an alias key without a wildcard matches only itself or its subpaths', async () => {
   const rule = enforceLayeredImports({
     root: ROOT,
@@ -302,7 +315,69 @@ test('JSX: a lone backtick in element text does not hide the rest of the file', 
   assert.equal(result.kind, 'violation')
 })
 
+test('JS: a directory-only layer glob places the files under it (#256 second review)', async () => {
+  const rule = enforceLayeredImports({
+    root: ROOT,
+    layers: [
+      { name: 'domain', paths: ['src/domain'] },
+      { name: 'adapters', paths: ['src/adapters/'] },
+    ],
+  })
+  const result = await rule(write("import { x } from '../adapters/x'\n"), onDisk(undefined))
+  assert.equal(result.kind, 'violation')
+})
+
+// ── Postfix operators before a division (#256 second review) ──────
+
+test('JS: a division after a TS non-null `!` is not a regex', async () => {
+  const result = await verdict(
+    [
+      'export function label(n: number | undefined, d: number) {',
+      '  return `${(n! / d) * 100}%`',
+      '}',
+      "import { save } from '../adapters/db'",
+      'export const greeting = `hi`',
+    ].join('\n'),
+  )
+  assert.equal(result.kind, 'violation')
+})
+
+test('JS: a division after postfix ++ inside a template substitution is not a regex', async () => {
+  const result = await verdict(
+    ['let i = 0', 'const s = `${i++ / 2}`', "import { save } from '../adapters/db'", 'export const t = `x`'].join('\n'),
+  )
+  assert.equal(result.kind, 'violation')
+})
+
+test('JS: a division after postfix ++ or -- on one line is not a regex', async () => {
+  const plus = await verdict("let i = 0; const h = i++ / 2; import { save } from '../adapters/db'\n")
+  assert.equal(plus.kind, 'violation')
+  const minus = await verdict("let i = 0; const h = a[0]-- / 2; import { save } from '../adapters/db'\n")
+  assert.equal(minus.kind, 'violation')
+})
+
+test('JS: a prefix ! still starts a regex, so its quote hides nothing', async () => {
+  const bang = await verdict("const ok = !/'/.test(s); import { save } from '../adapters/db'\n")
+  assert.equal(bang.kind, 'violation')
+  const keyword = await verdict("if (!x) return !/'/.test(s); import { save } from '../adapters/db'\n")
+  assert.equal(keyword.kind, 'violation')
+})
+
 // ── Performance (#256 review) ─────────────────────────────────────
+
+for (const [label, unit] of [
+  ['unclosed block comments', '/* '],
+  ['unclosed backticks', '\\`'],
+  ['lone backticks', '`'],
+] as const) {
+  test(`JS: 1 MB of ${label} is scanned in well under a second`, async () => {
+    const big = unit.repeat(Math.ceil(1_000_000 / unit.length))
+    const started = performance.now()
+    await verdict(big)
+    const took = performance.now() - started
+    assert.ok(took < 1000, `took ${Math.round(took)} ms`)
+  })
+}
 
 test('JS: a 1 MB file with many slashes is scanned in well under a second', async () => {
   const line = 'const r = a / b / c; const s = /x\\/y/g.test(t) ? 1 : 2 // note\n'
