@@ -17,6 +17,40 @@
 - **Now:** both presets check exactly the file `glossaryPath` names (JS: with `specsDir` also set, as before). Without `glossaryPath`, the JS preset still has no drift check and the Kotlin preset still checks `docs/GLOSSARY.md`. The KMP preset already followed `glossaryPath`, and the Swift preset has no such option.
 - **Migration:** none. A project that relied on other `GLOSSARY.md` files being checked should point `glossaryPath` at the one that holds its terms.
 
+**The JS/TS core screens catch browser I/O, non-`from` imports and module subpaths** ([#251](https://github.com/JJChill/agent-skills/issues/251), seen in JJChill/homelab). Scoping the JS preset to a three.js client showed the two free screens on `coreGlobs` missing common ways browser and TypeScript code reaches the outside world. `JS_AMBIENT_EFFECT_PATTERNS` knew only the clock, `Math.random()`, `randomUUID()` and `process.env`, so `fetch(…)`, `localStorage` and `document.` got through, as did `performance.now()` and an uncalled `const now = Date.now`. `KNOWN_INFRASTRUCTURE_IMPORTS` matched only `from '<x>'` with the module name closed by its quote, so `require('fs')`, `import('fs')`, `import 'fs'` and `from 'fs/promises'` all passed. Only the boundary judge, which is probabilistic, stood behind them.
+
+- **Now, the ambient screen:** it also blocks net-new:
+  - `fetch(…)`, including `fetch?.(…)` and `fetch!(…)`;
+  - `indexedDB`, `localStorage` and `sessionStorage`;
+  - `new WebSocket(…)` and `new XMLHttpRequest(…)`;
+  - `navigator.`, `document.` and `window.` member access;
+  - `performance.now()` and `crypto.getRandomValues()`;
+  - uncalled `Date.now`, `Math.random`, `performance.now` and `globalThis.fetch` references.
+
+  A `globalThis.`, `window.` or `self.` prefix counts as the global. These don't count:
+  - a property or method of the same name: `client.fetch(…)`, `this.document`, `fetchUser(…)`, a `fetch(id) { … }` method or a `fetch(id): Item` signature;
+  - a full stop ending prose (`'Could not find the document.'`);
+  - a storage name used as a string, an object key, a type member or an imported name (a ternary's colon still counts: `ok ? localStorage : memory` is caught);
+  - a `typeof` operand (`typeof Date.now`, `typeof localStorage`, `typeof window.location`);
+  - `navigator.`, `document.` or `window.` in a file whose code binds that name itself (a `const`/`let`/`var`, `for … of`, destructuring, a parameter, or `catch`). `window` and `document` are common domain names.
+
+  How the binding exemption works:
+  - **No screening through a bound name.** A file that really binds `window`, `document` or `navigator` gets no screening of DOM or navigation access through that name. One binding exempts the whole file, since this is a heuristic, not scope analysis. Storage and `fetch` are still screened there.
+  - **What isn't a binding:** a name in a comment, string, template (nested ones included) or regex literal; a parameter in an `interface`, `type` alias or `declare` statement; a local that only aliases the global (`const document = globalThis.document`). Other alias forms (`globalThis['document']`, `(globalThis).document`, a default parameter, an alias through another local) still count as bindings; `docs/rules.md` lists them.
+  - **A write can't exempt itself.** The exemption holds only if the file bound the name before the write too, or didn't use the global before (a new file, or one adopting a domain `window`). Removing a binding doesn't make the existing uses count as new.
+- **Not screened:** bracket access (`document["cookie"]`), a module named in a template literal (``import(`fs`)``), and a global reached through an alias (`const d = globalThis.document`). The boundary judge is the backstop.
+- **Now, the import screen:** it matches `from`, side-effect `import`, dynamic `import()` and `require()`, but not a method named `import` or `require` (`loader.import('fs')`). It accepts any subpath of a listed module (`fs/promises`, `node:child_process`) and adds `os`, `node:os`, bare `child_process`, `ws`, `idb`, `dexie` and `localforage`. Like the old screen, it reads the raw file: an import in a comment or a string blocks too.
+- **Now, the deny text in every preset that has this screen (JS, Kotlin, KMP):** the ambient deny text, which the Kotlin and KMP presets share, now reads "Clock, randomness, environment, and I/O globals are unowned dependencies" (it said "Clock, randomness, and environment are unowned OS dependencies"). For a hit on a JS global it adds that a local shadowing the global should be renamed. For a `navigator.`, `document.` or `window.` hit, it adds that a file whose code already binds the name gets no screening through it. Only the wording changed for the other presets, not their verdicts.
+
+  The exported `NamedPattern` type gains two optional fields: `unless`, a predicate on the file content that exempts it, and `hint`, extra deny text. Patterns without them behave as before.
+- **Unchanged:** `path` and `node:path` stay off the import list. Joining paths is computation, not I/O, and the import screen isn't delta-based, so listing `path` would block every edit to a core file that builds a path. Look-alike packages (`fs-extra`, `idbx`) and relative paths (`./fs`) still pass. The ambient screen is still delta-based, so existing call sites don't block. The Kotlin and KMP patterns are unchanged; the Swift preset has no ambient screen.
+- **Migration:** this can block core writes that passed before.
+  - The ambient screen blocks only what a write adds.
+  - The import screen blocks any write to a core file that holds a newly covered import (`require('fs')`, `from 'fs/promises'`, `from 'idb'`), even when the edit is elsewhere in the file. That includes a commented-out import.
+  - Move the dependency behind a port. If the file really is browser- or OS-bound (a DOM renderer, a storage adapter), it isn't core: take it out of `coreGlobs` with a `!` negation. To narrow the import list, pass your own regex as `infrastructureImports`.
+  - A local that shadows `fetch`, `performance` or a storage global (`const fetch = …`) is flagged. Rename it.
+  - A core file that already used the global `document.` (or `window.`, `navigator.`) and now gains a domain local of that name still blocks on that write. Rename the local, or move the global access behind a port first.
+
 ## 0.4.75
 
 **`probity-scope-report --strict` no longer flags a core glob for the directories it names** ([#245](https://github.com/JJChill/agent-skills/issues/245), seen in JJChill/homelab). The core-purity check warned when any segment of a claimed file's path was `adapter(s)`, `infra(structure)`, `ui` or `di`, including the literal base of the glob that claimed it. A client kept under `ui/<app>/` with its core in `ui/<app>/src/domain/**` could never pass `--strict`, and no flag silenced it.
