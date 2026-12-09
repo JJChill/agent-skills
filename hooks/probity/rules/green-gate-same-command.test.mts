@@ -429,3 +429,37 @@ test('staging in another repository than the commit enforces the gate', async (t
   write(root, 'README.md', '# app v2\n')
   await expectEach('violation', [`git -C ${other} add README.md && git add README.md && git commit -m m`])
 })
+
+// #257 third review: aliases and hooks defined in the same command.
+test('git aliases, unknown subcommands and hooks written in the command enforce the gate', async (t) => {
+  const root = repo(t)
+  write(root, 'ui/palace/src/world/x.ts', 'export const x = 2\n')
+  write(root, 'README.md', '# app v2\n')
+  const scoped = 'ui/palace/src/world/x.ts'
+  await expectEach('violation', [
+    `git config alias.stg add && git stg ${scoped} && git commit -m x`,
+    `git config alias.stg add; git stg ${scoped}; git commit -m x`,
+    'git config alias.ci "commit -a" && git ci -m x && git commit --allow-empty -m y',
+    `git aa ${scoped} && git commit -m x`,
+    'git config core.hooksPath .h && git add README.md && git commit -m x',
+    'git -c core.hooksPath=.h add README.md && git commit -m x',
+    'git -c core.hooksPath=.h commit -m x README.md',
+    `printf '#!/bin/sh\\ngit add ${scoped}\\n' > .git/hooks/pre-commit; chmod +x .git/hooks/pre-commit; git add README.md && git commit -m x`,
+    'cp hook.sh .git/hooks/pre-commit && git add README.md && git commit -m x',
+    'mv hook.sh .git/hooks/pre-commit && git add README.md && git commit -m x',
+    'echo x | tee .git/hooks/pre-commit && git add README.md && git commit -m x',
+    'chmod +x .git/hooks/pre-commit && git add README.md && git commit -m x',
+  ])
+  await expectEach('pass', [
+    'git config --get user.name && git add README.md && git commit -m x',
+    'cat .git/HEAD && git add README.md && git commit -m x',
+  ])
+})
+
+test('writing into a configured hooks directory enforces the gate', async (t) => {
+  const root = repo(t)
+  write(root, 'README.md', '# app v2\n')
+  git(root, 'config', 'core.hooksPath', '.husky')
+  await expectEach('violation', ['cp hook.sh .husky/pre-commit && git add README.md && git commit -m x'])
+  await expectEach('pass', ['git add README.md && git commit -m x'])
+})
