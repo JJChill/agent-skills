@@ -272,8 +272,9 @@ const D = 'com.example.ui.design'
 ```
 
 - **Placing a reference.** `packages` are Kotlin package prefixes or Swift module names; the prefix matching the most segments wins. A Kotlin file is placed by its `package` line, a Swift or JS/TS file by the layer's `paths` globs. A JS/TS import is placed by `paths` too, once resolved to a path (below). A reference or file in no layer is ignored.
-- **What counts.** Kotlin: `import` lines and fully-qualified names in code. Swift: `import` lines, including `@testable import` and `import struct M.T`. JS/TS: the specifier of `import … from 'x'`, `export … from 'x'`, `import 'x'`, `import('x')`, `require('x')` and `import x = require('x')`; `import type` counts, since a type is still a dependency on its layer. Comments and string literals are skipped, so is text in a template literal, and a dynamic `import()` or `require()` counts only when its argument is a single string literal.
-- **`paths` and `root`.** A relative glob in `paths` is anchored at `root` (default: the working directory, which is the project root when Probity runs as a hook). A glob starting with `**` or `/` is used as written.
+- **What counts.** Kotlin: `import` lines and fully-qualified names in code. Swift: `import` lines, including `@testable import` and `import struct M.T`. JS/TS: the specifier of `import … from 'x'`, `export … from 'x'`, `import 'x'`, `import('x')`, `require('x')`, `import x = require('x')` and `/// <reference path="x" />`; `import type` counts, since a type is still a dependency on its layer. Comments and other string literals are skipped, and so is text in a template literal. A dynamic `import()` or `require()` counts only when its argument is a single string, or a template literal with no `${…}`.
+- **`paths` and `root`.** A relative glob in `paths` is anchored at `root`. The default is the directory of the nearest `probity.config.{ts,mts,js,mjs}` at or above the working directory, which is where Probity anchors a block's `files`. If there is no config, it's the working directory. To be explicit, pass `root: import.meta.dirname` from the config file. A glob starting with `**`, `/` or a drive (`C:/`) is used as written.
+- **Swift and relative `paths`.** Before the JS/TS change, a relative Swift glob (`Sources/Atoms/**`) never matched, because a write carries an absolute path, so that layer order enforced nothing. It now matches under `root`, so new upward imports are blocked. Check your layer order before you upgrade. `**/…` globs behave as before.
 - **Siblings.** A nested array is a group at one rank (`[{ name: 'home', … }, { name: 'settings', … }]`): each may use lower ranks, not the others. A `*` segment does the same for packages nobody lists: `com.x.feature.*` makes `feature.home` and `feature.settings` siblings, while `feature.home.ui` may still use `feature.home`.
 - **`strict: true`.** A layer may use only the rank directly below it.
 - **Delta-based.** Only references the write adds block; an existing upward import doesn't freeze its file.
@@ -298,15 +299,17 @@ To add path aliases, `strict` or a `hint`, pass the rule's full options instead:
 jsRuleEntries({
   layers: {
     layers: [/* as above */],
-    aliases: { '@/': 'src/' }, // as in tsconfig "paths": { "@/*": ["src/*"] }
+    aliases: { '@/*': 'src/*' }, // copied from tsconfig "paths": { "@/*": ["src/*"] }
+    root: import.meta.dirname, // optional: the directory of this config file
     hint: 'see docs/adr/0003-hexagonal.md',
   },
 })
 ```
 
-- **Resolving a specifier.** A relative specifier (`../adapters/db`) resolves against the importing file. A specifier starting with an `aliases` key has the key replaced by its value, read from `root`; the longest key wins. tsconfig isn't read, so list the aliases you use. A bare package (`react`, `node:fs`) is in no layer; the core-purity screen (`infrastructureImports`) handles those.
-- **Extensions.** A resolved path is tried as written, with each JS/TS extension, and as a folder's `index` file, so `src/adapters/**/*.ts` still matches `import … from '../adapters/db'`.
-- **Scope.** The block covers every layer's `paths`, minus `*.test.*` and `*.spec.*` files (a test may reach across layers to wire a fake) and the preset's `excludeGlobs`. It's a free screen, so it runs before the TDD judge.
+- **Resolving a specifier.** A relative specifier (`../adapters/db`) resolves against the importing file. A specifier starting with an `aliases` key has the key replaced by its value, read from `root`; the longest key wins. Keys and values can be written the tsconfig way (`'@/*': 'src/*'`) or as prefixes (`'@/': 'src/'`); a key with no trailing `/` or `*` (`'@db'`) matches itself and its subpaths only. tsconfig isn't read, so list the aliases you use. A bare specifier is a package and in no layer: `react` and `node:fs`, but also a `baseUrl`-style `domain/order`, unless an alias maps it (`{ 'domain/': 'src/domain/' }`). The core-purity screen (`infrastructureImports`) handles packages.
+- **Extensions.** A resolved path is tried as written, with each JS/TS extension, with a `.js`-family extension swapped for the others (`'./x.js'` finds `x.ts`), and as a folder's `index` file. So `src/adapters/**/*.ts` still matches `import … from '../adapters/db'`.
+- **Scope.** The block covers the JS/TS files (`.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts`, `.cts`) under every layer's `paths`. A glob ending in `**` or `/*` is narrowed to those extensions, and a glob naming another extension (`**/*.vue`) is dropped, so `.vue` and `.svelte` files aren't read. Left out: `*.test.*`, `*.spec.*`, `*.stories.*`, and `__tests__/`, `__mocks__/`, `__fixtures__/` and `fixtures/` folders (test code may reach across layers to wire a fake), plus the preset's `excludeGlobs`. It's a free screen, so it runs before the TDD judge.
+- **JSX limits.** The lexer is not a parser. In `.tsx` and `.jsx` files, a `/` after `<` is never a regex, a `/*` straight after a word (`<p>src/*.ts</p>`) is not a comment, and a `/*` or backtick that never closes is read as text. Two backticks in element text still hide what lies between them, and an apostrophe in element text hides the rest of its line.
 - **Replacing a hand-written screen.** A project that blocked `from '../adapters/…'` with a `forbidContentPattern` regex can drop it: this one also sees aliases, `require()`, dynamic and side-effect imports.
 
 ## Spec↔test traceability

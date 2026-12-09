@@ -4,11 +4,14 @@
 // JS/TS layers are placed by path globs; relative specifiers resolve
 // against the importing file, aliases against `root`.
 import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 
 import type { RuleContext } from '@nizos/probity'
 
-import { enforceLayeredImports } from './layered-imports.ts'
+import { enforceLayeredImports, findProbityRoot } from './layered-imports.ts'
 
 function onDisk(content: string | undefined): RuleContext {
   return {
@@ -117,18 +120,198 @@ test('JS: bare package specifiers are not layers', async () => {
   assert.equal(result.kind, 'pass')
 })
 
-test('JS: without root, relative layer globs anchor at the working directory', async () => {
+// ── Default root: where Probity found the config (#256 review) ─────
+
+function project(configName: string | null): { top: string; nested: string } {
+  const top = realpathSync(mkdtempSync(join(tmpdir(), 'layered-root-')))
+  const nested = join(top, 'packages', 'web')
+  mkdirSync(nested, { recursive: true })
+  if (configName) writeFileSync(join(top, configName), 'export default {}\n')
+  return { top, nested }
+}
+
+function inDir<T>(dir: string, body: () => T): T {
+  const was = process.cwd()
+  process.chdir(dir)
+  try {
+    return body()
+  } finally {
+    process.chdir(was)
+  }
+}
+
+for (const name of ['probity.config.ts', 'probity.config.mts', 'probity.config.js', 'probity.config.mjs']) {
+  test(`JS: findProbityRoot walks up from a directory to the nearest ${name}`, () => {
+    const { top, nested } = project(name)
+    try {
+      assert.equal(findProbityRoot(nested), top)
+      assert.equal(findProbityRoot(top), top)
+    } finally {
+      rmSync(top, { recursive: true, force: true })
+    }
+  })
+}
+
+test('JS: findProbityRoot falls back to the start directory when no config is found', () => {
+  const { top, nested } = project(null)
+  try {
+    assert.equal(findProbityRoot(nested), nested)
+  } finally {
+    rmSync(top, { recursive: true, force: true })
+  }
+})
+
+test('JS: without root, relative layer globs anchor at the config directory, not cwd', async () => {
+  const { top, nested } = project('probity.config.ts')
+  try {
+    const rule = inDir(nested, () =>
+      enforceLayeredImports({
+        layers: [
+          { name: 'domain', paths: ['src/domain/**'] },
+          { name: 'adapters', paths: ['src/adapters/**'] },
+        ],
+        aliases: { '@/': 'src/' },
+      }),
+    )
+    const relative = await rule(
+      write("import { x } from '../adapters/x'\n", `${top}/src/domain/a.ts`),
+      onDisk(undefined),
+    )
+    assert.equal(relative.kind, 'violation')
+    const aliased = await rule(
+      write("import { x } from '@/adapters/x'\n", `${top}/src/domain/a.ts`),
+      onDisk(undefined),
+    )
+    assert.equal(aliased.kind, 'violation', 'alias targets anchor at the config directory too')
+  } finally {
+    rmSync(top, { recursive: true, force: true })
+  }
+})
+
+// ── tsconfig-style aliases (#256 review) ──────────────────────────
+
+for (const [label, aliases] of [
+  ['tsconfig spelling', { '@/*': 'src/*' }],
+  ['prefix spelling', { '@/': 'src/' }],
+  ['tsconfig spelling, one folder', { '@adapters/*': 'src/adapters/*' }],
+] as const) {
+  test(`JS: an alias in ${label} resolves`, async () => {
+    const rule = enforceLayeredImports({
+      root: ROOT,
+      layers: [
+        { name: 'domain', paths: ['src/domain/**'] },
+        { name: 'adapters', paths: ['src/adapters/**'] },
+      ],
+      aliases,
+    })
+    const spec = '@adapters/*' in aliases ? '@adapters/db' : '@/adapters/db'
+    const result = await rule(write(`import { save } from '${spec}'\n`), onDisk(undefined))
+    assert.equal(result.kind, 'violation', JSON.stringify(aliases))
+  })
+}
+
+test('JS: an alias key without a wildcard matches only itself or its subpaths', async () => {
   const rule = enforceLayeredImports({
+    root: ROOT,
     layers: [
       { name: 'domain', paths: ['src/domain/**'] },
       { name: 'adapters', paths: ['src/adapters/**'] },
     ],
+    aliases: { '@db': 'src/adapters/db' },
   })
-  const result = await rule(
-    write("import { x } from '../adapters/x'\n", `${process.cwd()}/src/domain/a.ts`),
+  assert.equal((await rule(write("import x from '@db'\n"), onDisk(undefined))).kind, 'violation')
+  assert.equal((await rule(write("import x from '@db/pool'\n"), onDisk(undefined))).kind, 'violation')
+  assert.equal((await rule(write("import x from '@dbx/tool'\n"), onDisk(undefined))).kind, 'pass')
+})
+
+// ── Extensions (#256 review) ──────────────────────────────────────
+
+test("JS: a '.js' specifier resolves to the '.ts' source", async () => {
+  const rule = enforceLayeredImports({
+    root: ROOT,
+    layers: [
+      { name: 'domain', paths: ['src/domain/**/*.ts'] },
+      { name: 'adapters', paths: ['src/adapters/**/*.ts'] },
+    ],
+  })
+  const result = await rule(write("import { x } from '../adapters/x.js'\n"), onDisk(undefined))
+  assert.equal(result.kind, 'violation')
+})
+
+// ── Windows paths (#256 review) ───────────────────────────────────
+
+test('JS: a Windows drive path resolves under its drive, not under cwd', async () => {
+  const rule = enforceLayeredImports({
+    root: 'C:\\repo',
+    layers: [
+      { name: 'domain', paths: ['src/domain/**'] },
+      { name: 'adapters', paths: ['src/adapters/**'] },
+    ],
+    aliases: { '@/*': 'src/*' },
+  })
+  for (const path of ['C:/repo/src/domain/a.ts', 'C:\\repo\\src\\domain\\a.ts']) {
+    for (const spec of ['../adapters/db', '@/adapters/db']) {
+      const result = await rule(write(`import x from '${spec}'\n`, path), onDisk(undefined))
+      assert.equal(result.kind, 'violation', `${path} ${spec}`)
+    }
+  }
+  const lower = await rule(
+    write("import x from '../domain/order'\n", 'C:/repo/src/adapters/db.ts'),
     onDisk(undefined),
   )
+  assert.equal(lower.kind, 'pass')
+})
+
+// ── More forms (#256 review) ──────────────────────────────────────
+
+test('JS: a template literal with no substitution is a constant specifier', async () => {
+  assert.equal((await verdict('const db = await import(`../adapters/db`)\n')).kind, 'violation')
+  assert.equal((await verdict('const db = require(`../adapters/db`)\n')).kind, 'violation')
+  assert.equal((await verdict('const s = `../adapters/db`\n')).kind, 'pass')
+})
+
+test('JS: a triple-slash reference path counts as an import', async () => {
+  const result = await verdict('/// <reference path="../adapters/globals.d.ts" />\nexport const x = 1\n')
   assert.equal(result.kind, 'violation')
+  const types = await verdict('/// <reference types="node" />\nexport const x = 1\n')
+  assert.equal(types.kind, 'pass')
+})
+
+// ── JSX text (#256 review) ────────────────────────────────────────
+
+const tsx = (content: string) => verdict(content, `${ROOT}/src/domain/view.tsx`)
+
+test('JSX: a closing tag is not a regex literal', async () => {
+  const result = await tsx(
+    "export const A = () => <div>ok</div>; import { save } from '../adapters/db'\n",
+  )
+  assert.equal(result.kind, 'violation')
+})
+
+test('JSX: a glob in element text does not hide the rest of the file', async () => {
+  const result = await tsx(
+    ["export const A = () => <p>src/*.ts</p>", "import { save } from '../adapters/db'"].join('\n'),
+  )
+  assert.equal(result.kind, 'violation')
+})
+
+test('JSX: a lone backtick in element text does not hide the rest of the file', async () => {
+  const result = await tsx(
+    ["export const A = () => <p>press ` to open</p>", "import { save } from '../adapters/db'"].join('\n'),
+  )
+  assert.equal(result.kind, 'violation')
+})
+
+// ── Performance (#256 review) ─────────────────────────────────────
+
+test('JS: a 1 MB file with many slashes is scanned in well under a second', async () => {
+  const line = 'const r = a / b / c; const s = /x\\/y/g.test(t) ? 1 : 2 // note\n'
+  const big = line.repeat(Math.ceil(1_000_000 / line.length)) + "import { save } from '../adapters/db'\n"
+  const started = performance.now()
+  const result = await verdict(big)
+  const took = performance.now() - started
+  assert.equal(result.kind, 'violation')
+  assert.ok(took < 1000, `took ${Math.round(took)} ms`)
 })
 
 // ── Allowed imports ───────────────────────────────────────────────
