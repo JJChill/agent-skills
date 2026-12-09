@@ -14,7 +14,7 @@
  * package.json next to gradlew is fine).
  */
 import { splitReviewedGlobs, tagReviewedBlock, type ReviewedExemption, type ReviewedGlobs } from '../rules/review-obligations.js'
-import { join } from 'node:path'
+import { join, relative, sep } from 'node:path'
 
 import { forbidContentPattern, type RuleEntry } from '@nizos/probity'
 
@@ -278,7 +278,9 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
     // that specs, tests, or code still use blocks the glossary edit
     // with the list of users.
     {
-      files: ['docs/GLOSSARY.md'],
+      // A custom glossaryPath moves the block with it, anchored at
+      // root as the KMP preset does (issue #252).
+      files: [relative(root, glossary).split(sep).join('/')],
       rules: [surfaceGlossaryTermBreakage({ searchRoots: [root] })],
     },
 
