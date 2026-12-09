@@ -8,8 +8,13 @@ import test from 'node:test'
 
 import type { RuleContext } from '@nizos/probity'
 
-import { KNOWN_INFRASTRUCTURE_IMPORTS } from '../presets/js.ts'
-import { introducedPatterns, JS_AMBIENT_EFFECT_PATTERNS } from './gates.ts'
+import { jsRuleEntries, KNOWN_INFRASTRUCTURE_IMPORTS } from '../presets/js.ts'
+import {
+  forbidNewAmbientEffects,
+  introducedPatterns,
+  JS_AMBIENT_EFFECT_PATTERNS,
+} from './gates.ts'
+import { isRuleBlock } from './scoping.ts'
 
 const noopCtx: RuleContext = {
   readFile: async () => ({ kind: 'absent' }),
@@ -188,6 +193,193 @@ const INFRA_NEGATIVES: string[] = [
 
 for (const content of INFRA_NEGATIVES) {
   test(`infrastructure screen passes ${JSON.stringify(content)}`, () => {
+    assert.equal(KNOWN_INFRASTRUCTURE_IMPORTS.test(content), false)
+  })
+}
+
+// ── PR #254 review ─────────────────────────────────────────────────
+
+const REVIEW_AMBIENT_POSITIVES: [string, string][] = [
+  // The global prefixes count for navigator/document/window too.
+  ['const up = globalThis.navigator.onLine', 'navigator.*'],
+  ['const t = globalThis.document.title', 'document.*'],
+  ['const w = self.window.innerWidth', 'window.*'],
+  // fetch call forms the first cut missed.
+  ['const r = await fetch?.(url)', 'fetch()'],
+  ['const r = await fetch!(url)', 'fetch()'],
+  ['const r = cond ? void fetch(a) : b', 'fetch()'],
+  ['const r = fetch(url)\n{\n  log(r)\n}', 'fetch()'],
+  ['const f = globalThis.fetch', 'fetch (uncalled reference)'],
+  ['const f = window.fetch.bind(window)', 'fetch (uncalled reference)'],
+  // Storage access is still caught next to the new exclusions.
+  ['const v = localStorage.getItem(k)', 'localStorage'],
+  ['const s = ok ? sessionStorage.getItem(k) : null', 'sessionStorage'],
+  // A binding of a different name doesn't hide the global.
+  ['const windowSize = 3\nconst w = window.innerWidth', 'window.*'],
+  ['function f(win: Window) { return window.innerWidth }', 'window.*'],
+  ['if (window.matchMedia) {\n  go()\n}', 'window.*'],
+  ['const o = { window: 3 }\nconst w = window.innerWidth', 'window.*'],
+  ['track(window, "resize")\nconst w = window.innerWidth', 'window.*'],
+]
+
+for (const [content, label] of REVIEW_AMBIENT_POSITIVES) {
+  test(`review: ambient screen flags ${JSON.stringify(content)} as ${label}`, async () => {
+    const hits = await ambientHits(content)
+    assert.ok(hits.includes(label), `expected ${label}, got ${JSON.stringify(hits)}`)
+  })
+}
+
+const REVIEW_AMBIENT_NEGATIVES: string[] = [
+  // A full stop ending prose isn't member access.
+  "throw new DomainError('Could not find the document.')",
+  '// Rejects bookings outside the cancellation window.',
+  ' * Returns the latest version of the document.',
+  '`Retry after the rate-limit window...`',
+  // The file binds the name itself.
+  'function withinWindow(window: TimeWindow, t) { return t >= window.start }',
+  'for (const window of windows) total += window.size',
+  'function sign(document: Doc) { return { ...document, id: document.id } }',
+  'const document = load(id)\nreturn document.title',
+  'let navigator = makeNavigator()\nnavigator.go(1)',
+  'const { window } = booking\nreturn window.end',
+  'const { start, window } = booking\nreturn window.end',
+  'const [document] = docs\nreturn document.id',
+  'const ends = windows.map((window) => window.end)',
+  'const ends = windows.map(window => window.end)',
+  'class Svc {\n  check(window, t) {\n    return window.start <= t\n  }\n}',
+  'try { go() } catch (document) { log(document.message) }',
+  // Method definitions with deeper nested parameters.
+  'class R {\n  async fetch(\n    id: string,\n    onProgress: (e: (p: number) => void) => void,\n  ): Promise<Item> {\n    return this.items[id]\n  }\n}',
+  'class R { fetch(id = makeId(a(b))) { return id } }',
+  // Storage names as keys, types, strings and imports.
+  "type Backend = 'localStorage' | 'memory'",
+  'const caps = { localStorage: true }',
+  'interface Caps { localStorage: boolean; sessionStorage?: boolean }',
+  "import { localStorage } from '../ports/storage'",
+  "import { indexedDB, sessionStorage as s } from '../ports/storage'",
+  // typeof through a global prefix.
+  'let tick: typeof globalThis.performance.now',
+  'type Now = typeof globalThis.Date.now',
+]
+
+for (const content of REVIEW_AMBIENT_NEGATIVES) {
+  test(`review: ambient screen passes ${JSON.stringify(content)}`, async () => {
+    assert.deepEqual(await ambientHits(content), [])
+  })
+}
+
+test('review: the ambient screen stays fast on long adversarial lines', async () => {
+  const lines = [
+    'fetch(' + '('.repeat(5000) + 'a'.repeat(50000),
+    'fetch(' + 'a('.repeat(20000),
+    ('x ? fetch(' + '(a)'.repeat(50) + ') ').repeat(2000),
+    'fetch(' + '((('.repeat(3000) + ')))'.repeat(3000) + ' {',
+    'fetch('.repeat(20000),
+    // The binding detector for navigator/document/window.
+    'const { a '.repeat(20000) + 'window.x',
+    '(' + 'a, '.repeat(30000) + ' window.x',
+    '(a, b) '.repeat(20000) + 'window.x',
+    'catch ( '.repeat(20000) + 'document.x',
+    // The storage import-braces exclusion.
+    'import { ' + 'a, '.repeat(30000) + 'localStorage',
+  ]
+  for (const line of lines) {
+    const start = performance.now()
+    await ambientHits(line)
+    const ms = performance.now() - start
+    assert.ok(ms < 500, `took ${ms.toFixed(0)}ms on a ${line.length}-char line`)
+  }
+})
+
+test('review: the JS deny text says to rename a local that shadows a global', async () => {
+  const rule = forbidNewAmbientEffects({ patterns: JS_AMBIENT_EFFECT_PATTERNS })
+  const result = await rule(
+    { kind: 'write', path: '/repo/src/core/x.ts', content: 'const fetch = make()\nfetch(u)\n' },
+    noopCtx,
+  )
+  assert.equal(result.kind, 'violation')
+  assert.match((result as { reason: string }).reason, /shadows the global.*rename/i)
+})
+
+// Delta behaviour through the real rule.
+function ctxWith(before: string): RuleContext {
+  return { readFile: async () => ({ kind: 'present', content: before }) }
+}
+
+test('review: an existing window.x plus an edit elsewhere passes', async () => {
+  const rule = forbidNewAmbientEffects({ patterns: JS_AMBIENT_EFFECT_PATTERNS })
+  const before = 'export const w = () => window.innerWidth\nexport const a = 1\n'
+  const after = 'export const w = () => window.innerWidth\nexport const a = 2\n'
+  const result = await rule({ kind: 'write', path: '/repo/src/core/x.ts', content: after }, ctxWith(before))
+  assert.equal(result.kind, 'pass')
+})
+
+test('review: a second window.x in a file that had one blocks', async () => {
+  const rule = forbidNewAmbientEffects({ patterns: JS_AMBIENT_EFFECT_PATTERNS })
+  const before = 'export const w = () => window.innerWidth\n'
+  const after = before + 'export const h = () => window.innerHeight\n'
+  const result = await rule({ kind: 'write', path: '/repo/src/core/x.ts', content: after }, ctxWith(before))
+  assert.equal(result.kind, 'violation')
+  assert.match((result as { reason: string }).reason, /window\.\*/)
+})
+
+test('review: an added fetch() blocks and names only the new effect', async () => {
+  const rule = forbidNewAmbientEffects({ patterns: JS_AMBIENT_EFFECT_PATTERNS })
+  const before = 'const t = Date.now()\n'
+  const after = before + 'const r = await fetch(url)\n'
+  const result = await rule({ kind: 'write', path: '/repo/src/core/x.ts', content: after }, ctxWith(before))
+  assert.equal(result.kind, 'violation')
+  assert.match((result as { reason: string }).reason, /fetch\(\)/)
+  assert.doesNotMatch((result as { reason: string }).reason, /Date\.now/)
+})
+
+// The import screen as jsRuleEntries wires it.
+function coreImportScreen() {
+  for (const entry of jsRuleEntries()) {
+    if (!isRuleBlock(entry)) continue
+    if (!(entry.files as readonly string[] | undefined)?.includes('src/core/**')) continue
+    const rule = entry.rules?.find((r) => r.name === 'forbidContentPattern')
+    if (rule) return rule
+  }
+  throw new Error('no forbidContentPattern on coreGlobs')
+}
+
+test('review: jsRuleEntries blocks a core write that requires fs/promises', async () => {
+  const result = await coreImportScreen()(
+    { kind: 'write', path: '/repo/src/core/x.ts', content: "const fs = require('fs/promises')\n" },
+    noopCtx,
+  )
+  assert.equal(result.kind, 'violation')
+})
+
+test('review: jsRuleEntries passes a core write importing node:path', async () => {
+  const result = await coreImportScreen()(
+    { kind: 'write', path: '/repo/src/core/x.ts', content: "import { join } from 'node:path'\n" },
+    noopCtx,
+  )
+  assert.equal(result.kind, 'pass')
+})
+
+const REVIEW_INFRA_POSITIVES: string[] = [
+  "import WebSocket from 'ws'",
+  "import localforage from 'localforage'",
+  "const { WebSocketServer } = require('ws')",
+]
+for (const content of REVIEW_INFRA_POSITIVES) {
+  test(`review: infrastructure screen flags ${JSON.stringify(content)}`, () => {
+    assert.ok(KNOWN_INFRASTRUCTURE_IMPORTS.test(content))
+  })
+}
+
+const REVIEW_INFRA_NEGATIVES: string[] = [
+  // A method named require/import is not a module load.
+  "x.require('fs')",
+  "loader.import('fs')",
+  "$require('fs')",
+  "import { a } from 'wsx'",
+]
+for (const content of REVIEW_INFRA_NEGATIVES) {
+  test(`review: infrastructure screen passes ${JSON.stringify(content)}`, () => {
     assert.equal(KNOWN_INFRASTRUCTURE_IMPORTS.test(content), false)
   })
 }
