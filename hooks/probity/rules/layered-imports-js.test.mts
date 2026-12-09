@@ -344,7 +344,13 @@ test('JS: a division after a TS non-null `!` is not a regex', async () => {
 
 test('JS: a division after postfix ++ inside a template substitution is not a regex', async () => {
   const result = await verdict(
-    ['let i = 0', 'const s = `${i++ / 2}`', "import { save } from '../adapters/db'", 'export const t = `x`'].join('\n'),
+    [
+      'export function half(i: number) {',
+      '  return `${i++ / 2}`',
+      '}',
+      "import { save } from '../adapters/db'",
+      'export const t = `x`',
+    ].join('\n'),
   )
   assert.equal(result.kind, 'violation')
 })
