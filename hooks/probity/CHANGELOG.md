@@ -10,11 +10,11 @@
 **A vitest run with unhandled errors no longer counts as green** ([#252](https://github.com/JJChill/agent-skills/issues/252), seen in JJChill/homelab). vitest exits 1 when a run has unhandled errors, but its summary still reads `Test Files  1 passed (1)` and `Tests  2 passed (2)`, with a separate `Errors  1 error` line. The JS preset's commit gate looked only for `failed` or `FAIL`, so it took that run as green and let the commit through.
 
 - **Now:** the JS preset's default `commitFailurePattern` also treats vitest's `Errors  N error(s)` summary line as a failure (a count of zero, or the word in a test name, doesn't count). Commit only after a run with no unhandled errors.
-- **Migration:** none with the default pattern. A config that sets its own `commitFailurePattern` keeps it; add `|^\s*Errors\s+[1-9]\d*\s+errors?\b` (with the `m` flag) to catch the same case.
+- **Migration:** none with the default pattern. A config that sets its own `commitFailurePattern` keeps it; add `|^[ \t]*Errors[ \t]+[1-9]\d*[ \t]+errors?\b` (with the `m` flag) to catch the same case.
 
 **The glossary drift check applies to the configured glossary only** ([#252](https://github.com/JJChill/agent-skills/issues/252), seen in JJChill/homelab). In the JS preset, `surfaceGlossaryTermBreakage` was scoped to every file named like the glossary (`**/GLOSSARY.md`), so any second `GLOSSARY.md` in a monorepo got the rule, and `glossaryPath` could not narrow it. The Kotlin preset had the opposite gap: it kept the check on `docs/GLOSSARY.md` even when `glossaryPath` named another file, so a custom glossary was never checked.
 
-- **Now:** both presets check exactly the file `glossaryPath` names. Without `glossaryPath`, the JS preset still has no drift check and the Kotlin preset still checks `docs/GLOSSARY.md`. The KMP preset already followed `glossaryPath`, and the Swift preset has no such option.
+- **Now:** both presets check exactly the file `glossaryPath` names (JS: with `specsDir` also set, as before). Without `glossaryPath`, the JS preset still has no drift check and the Kotlin preset still checks `docs/GLOSSARY.md`. The KMP preset already followed `glossaryPath`, and the Swift preset has no such option.
 - **Migration:** none. A project that relied on other `GLOSSARY.md` files being checked should point `glossaryPath` at the one that holds its terms.
 
 ## 0.4.75

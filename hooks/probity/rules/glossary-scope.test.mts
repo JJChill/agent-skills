@@ -9,7 +9,9 @@ import type { RuleBlock, RuleEntry } from '@nizos/probity'
 
 import { jsRuleEntries } from '../presets/js.ts'
 import { kotlinRuleEntries } from '../presets/kotlin.ts'
-import { anchorGlob, buildMatcher, isRuleBlock } from './scoping.ts'
+import { join } from 'node:path'
+
+import { anchorGlob, buildMatcher, exactPathGlob, isRuleBlock } from './scoping.ts'
 
 function glossaryBlock(entries: readonly RuleEntry[]): RuleBlock | undefined {
   return entries.find(
@@ -55,6 +57,27 @@ test('glob characters in the glossary path are matched literally', () => {
   assert.equal(matches('/repo/d/GLOSSARY (v2).md'), false)
 })
 
+test('exactPathGlob escapes | so it is not read as alternation', () => {
+  const matches = buildMatcher([exactPathGlob('/repo/a|b/GLOSSARY.md')])
+  assert.equal(matches('/repo/a|b/GLOSSARY.md'), true)
+  assert.equal(matches('/repo/a/GLOSSARY.md'), false)
+  assert.equal(matches('/repo/b/GLOSSARY.md'), false)
+})
+
+test('exactPathGlob normalises .. segments', () => {
+  const matches = buildMatcher([exactPathGlob('/repo/sub/../docs/GLOSSARY.md')])
+  assert.equal(matches('/repo/docs/GLOSSARY.md'), true)
+})
+
+test('exactPathGlob resolves ./ and relative paths against the working directory', () => {
+  const target = join(process.cwd(), 'docs/GLOSSARY.md')
+  for (const path of ['./docs/GLOSSARY.md', 'docs/GLOSSARY.md']) {
+    const matches = buildMatcher([exactPathGlob(path)])
+    assert.equal(matches(target), true, path)
+    assert.equal(matches('/elsewhere/pkg/docs/GLOSSARY.md'), false, path)
+  }
+})
+
 test('no glossary block without glossaryPath', () => {
   assert.equal(glossaryBlock(jsRuleEntries({ specsDir: '/repo/docs/specs' })), undefined)
 })
@@ -67,6 +90,8 @@ test('the Kotlin preset glossary block follows glossaryPath', () => {
   const matches = matcherFor(block, '/repo')
   assert.equal(matches('/repo/reference/TERMS.md'), true)
   assert.equal(matches('/repo/docs/GLOSSARY.md'), false)
+  // Anchored at root like the KMP preset, not a match-anywhere glob.
+  assert.equal(block.files[0], 'reference/TERMS.md')
 })
 
 test('the Kotlin preset glossary block defaults to docs/GLOSSARY.md', () => {

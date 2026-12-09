@@ -14,7 +14,7 @@
  * package.json next to gradlew is fine).
  */
 import { splitReviewedGlobs, tagReviewedBlock, type ReviewedExemption, type ReviewedGlobs } from '../rules/review-obligations.js'
-import { join } from 'node:path'
+import { join, relative, sep } from 'node:path'
 
 import { forbidContentPattern, type RuleEntry } from '@nizos/probity'
 
@@ -54,7 +54,7 @@ import {
 } from '../rules/ports-and-adapters.js'
 import { requireSpecBackedAcceptanceTest } from '../rules/spec-test-parity.js'
 import type { Globs } from '../rules/scoping.js'
-import { exactPathGlob, withExcludeGlobs } from '../rules/scoping.js'
+import { withExcludeGlobs } from '../rules/scoping.js'
 import { withShellWriteScreen } from '../rules/shell-writes.js'
 import { withJudgeTasks } from '../rules/judge-task.js'
 import { type CompactJudgeFilesOptions, compactingPreset } from '../rules/compact-judge-files.js'
@@ -278,8 +278,9 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
     // that specs, tests, or code still use blocks the glossary edit
     // with the list of users.
     {
-      // A custom glossaryPath moves the block with it (issue #252).
-      files: [options.glossaryPath ? exactPathGlob(options.glossaryPath) : 'docs/GLOSSARY.md'],
+      // A custom glossaryPath moves the block with it, anchored at
+      // root as the KMP preset does (issue #252).
+      files: [relative(root, glossary).split(sep).join('/')],
       rules: [surfaceGlossaryTermBreakage({ searchRoots: [root] })],
     },
 

@@ -362,7 +362,7 @@ for (const { block, globs } of unreviewedExemptionsOf(config.rules)) {
   }
 }
 
-for (const glob of args.allowEmpty) {
+for (const glob of new Set(args.allowEmpty)) {
   const listedBy = allowEmptyListedBy.get(glob)
   if (!listedBy) {
     warnings.push(

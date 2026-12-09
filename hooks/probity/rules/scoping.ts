@@ -1,6 +1,6 @@
 import picomatch from 'picomatch'
 
-import { posix } from 'node:path'
+import { posix, resolve } from 'node:path'
 import type { Action, RuleBlock, RuleEntry } from '@nizos/probity'
 
 /**
@@ -90,8 +90,11 @@ export function actionMatchesFilesScope(
  * a write outside the project could hit.
  */
 export function exactPathGlob(path: string): string {
-  const posixPath = path.replace(/\\/g, '/').replace(/^\/+/, '')
-  return `**/${posixPath.replace(/[*?[\]{}()!+@]/g, '\\$&')}`
+  // Resolved first: `..` and `./` segments would never match a write's
+  // normalised path, and a relative path would become `**/docs/…`,
+  // matching that file in every package of a monorepo.
+  const posixPath = resolve(path).replace(/\\/g, '/').replace(/^\/+/, '')
+  return `**/${posixPath.replace(/[*?[\]{}()!+@|]/g, '\\$&')}`
 }
 
 /**

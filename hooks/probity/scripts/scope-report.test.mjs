@@ -158,6 +158,18 @@ test('--allow-empty is stale once every block listing it has files', (t) => {
   assert.equal(out.match(/drop the flag/g)?.length, 1, out)
 })
 
+test('a stale --allow-empty given twice warns once', (t) => {
+  const dir = workspace(t, {
+    'probity.config.mjs': GREENFIELD_CONFIG,
+    'src/core/Thing.ts': 'export {}',
+    'src/adapters/Http.ts': 'export {}',
+  })
+  const { code, out } = strictReport(dir, ['--allow-empty', 'src/adapters/**', '--allow-empty', 'src/adapters/**'])
+  assert.equal(code, 1, out)
+  assert.equal(out.match(/is stale/g)?.length, 1, out)
+  assert.match(out, /1 warning\(s\)/, out)
+})
+
 // Issue #72: the JS preset's thin-driving-adapter block is reported
 // like any other, flagged when its globs match nothing, and not
 // mistaken for a core-purity rule pointed at UI files.

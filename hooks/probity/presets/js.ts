@@ -435,7 +435,7 @@ export function jsRuleEntries(options: JsPresetOptions = {}): RuleEntry[] {
         options.commitSuccessPattern ?? /Test Files\s+\d+ passed|Tests:\s+.*\b\d+ passed/,
       // vitest's `Errors  N error(s)` line (issue #252): unhandled
       // errors fail the run even when every test passed.
-      failurePattern: options.commitFailurePattern ?? /\d+ failed|FAIL\s|^\s*Errors\s+[1-9]\d*\s+errors?\b/m,
+      failurePattern: options.commitFailurePattern ?? /\d+ failed|FAIL\s|^[ \t]*Errors[ \t]+[1-9]\d*[ \t]+errors?\b/m,
     }),
   )
 
