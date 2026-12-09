@@ -54,7 +54,7 @@ import {
 } from '../rules/ports-and-adapters.js'
 import { requireSpecBackedAcceptanceTest } from '../rules/spec-test-parity.js'
 import type { Globs } from '../rules/scoping.js'
-import { withExcludeGlobs } from '../rules/scoping.js'
+import { exactPathGlob, withExcludeGlobs } from '../rules/scoping.js'
 import { withShellWriteScreen } from '../rules/shell-writes.js'
 import { withJudgeTasks } from '../rules/judge-task.js'
 import { type CompactJudgeFilesOptions, compactingPreset } from '../rules/compact-judge-files.js'
@@ -278,7 +278,8 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
     // that specs, tests, or code still use blocks the glossary edit
     // with the list of users.
     {
-      files: ['docs/GLOSSARY.md'],
+      // A custom glossaryPath moves the block with it (issue #252).
+      files: [options.glossaryPath ? exactPathGlob(options.glossaryPath) : 'docs/GLOSSARY.md'],
       rules: [surfaceGlossaryTermBreakage({ searchRoots: [root] })],
     },
 
