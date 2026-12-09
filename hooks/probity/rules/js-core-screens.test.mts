@@ -383,3 +383,158 @@ for (const content of REVIEW_INFRA_NEGATIVES) {
     assert.equal(KNOWN_INFRASTRUCTURE_IMPORTS.test(content), false)
   })
 }
+
+// ── PR #254 second review ──────────────────────────────────────────
+
+const REVIEW2_AMBIENT_POSITIVES: [string, string][] = [
+  // B1: a binding in a comment, string or template doesn't count.
+  ['// let document\ndocument.cookie = "x"', 'document.*'],
+  ['/* let navigator */\nnavigator.sendBeacon("u")', 'navigator.*'],
+  ['const s = "const document = 1"\ndocument.cookie = "x"', 'document.*'],
+  ["const s = 'let window'\nwindow.open()", 'window.*'],
+  ['const s = `var window`\nwindow.open()', 'window.*'],
+  // A local aliasing the global is not a domain binding.
+  ['const document = globalThis.document\ndocument.cookie = "x"', 'document.*'],
+  ['const { navigator } = globalThis\nnavigator.sendBeacon("u")', 'navigator.*'],
+  // R2: a parameter in a type-only declaration binds nothing at runtime.
+  ['interface R { render(document: Doc): void }\ndocument.title = "x"', 'document.*'],
+  ['type H = (e: Event, window?: Win) => void\nwindow.open()', 'window.*'],
+  [
+    'type H =\n  | ((window: Win) => void)\n  | null\nwindow.open()',
+    'window.*',
+  ],
+  ['declare function f(document: Doc): void\ndocument.title = "x"', 'document.*'],
+  ['export interface P {\n  go(navigator: Nav): void\n}\nnavigator.sendBeacon("u")', 'navigator.*'],
+  // A real binding still doesn't hide storage or fetch.
+  ['function f(window: W) { return localStorage.getItem(window.key) }', 'localStorage'],
+  ['function f(document: D) { return fetch(document.url) }', 'fetch()'],
+  // Non-blocking: a ternary colon isn't a key colon.
+  ['const s = ok ? localStorage : memory', 'localStorage'],
+  ['const s = ok ? sessionStorage : memory', 'sessionStorage'],
+  // Non-blocking: more forms between ? and fetch.
+  ['const r = a ? x || fetch(u) : b', 'fetch()'],
+  ['const r = a ? !fetch(u) : b', 'fetch()'],
+  ['const r = a ? (await fetch(u)) : b', 'fetch()'],
+]
+
+for (const [content, label] of REVIEW2_AMBIENT_POSITIVES) {
+  test(`review 2: ambient screen flags ${JSON.stringify(content)} as ${label}`, async () => {
+    const hits = await ambientHits(content)
+    assert.ok(hits.includes(label), `expected ${label}, got ${JSON.stringify(hits)}`)
+  })
+}
+
+const REVIEW2_AMBIENT_NEGATIVES: string[] = [
+  // A real binding next to a type-only one still counts.
+  'interface R { render(document: Doc): void }\nfunction sign(document: Doc) { return document.id }',
+  // A string after the binding doesn't undo it.
+  'const window = pick(w)\nlog("the window.")\nreturn window.end',
+  // Non-blocking: a ternary over a type member or key stays clean.
+  'type Caps = { a?: string; localStorage: boolean }',
+  'const o = ok ? { localStorage: true } : null',
+  'const s = a ? b : { sessionStorage: 1 }',
+  // Non-blocking: typeof on the member and storage patterns.
+  'if (typeof localStorage === "undefined") return',
+  'type T = typeof window.location',
+  'type D = typeof globalThis.document.body',
+  'let n: typeof navigator.language',
+]
+
+for (const content of REVIEW2_AMBIENT_NEGATIVES) {
+  test(`review 2: ambient screen passes ${JSON.stringify(content)}`, async () => {
+    assert.deepEqual(await ambientHits(content), [])
+  })
+}
+
+// B2: a write can't exempt itself; the binding has to be there before.
+const EXISTING = '/repo/src/core/x.ts'
+
+async function verdict(before: string | undefined, after: string) {
+  const rule = forbidNewAmbientEffects({ patterns: JS_AMBIENT_EFFECT_PATTERNS })
+  const ctx: RuleContext =
+    before === undefined
+      ? noopCtx
+      : { readFile: async () => ({ kind: 'present', content: before }) }
+  return rule({ kind: 'write', path: EXISTING, content: after }, ctx)
+}
+
+test('review 2: a commented binding added by the write does not exempt it', async () => {
+  const result = await verdict(
+    'document.title="a"\n',
+    '// const document\ndocument.title="a"\ndocument.cookie="b"\n',
+  )
+  assert.equal(result.kind, 'violation')
+})
+
+test('review 2: a real binding added to a file that used the global does not exempt it', async () => {
+  const result = await verdict(
+    'document.title="a"\n',
+    'const document = load()\ndocument.title="a"\ndocument.cookie="b"\n',
+  )
+  assert.equal(result.kind, 'violation')
+})
+
+test('review 2: a binding that was already there keeps the file exempt', async () => {
+  const before = 'function sign(document: Doc) { return document.id }\n'
+  const after = 'function sign(document: Doc) { return { id: document.id, v: document.version } }\n'
+  assert.equal((await verdict(before, after)).kind, 'pass')
+})
+
+test('review 2: a file that never used the global may introduce a local', async () => {
+  const before = 'export const a = 1\n'
+  const after = before + 'export function sign(document: Doc) { return document.id }\n'
+  assert.equal((await verdict(before, after)).kind, 'pass')
+})
+
+test('review 2: a new file with a real binding is exempt', async () => {
+  const after = 'export function sign(document: Doc) { return document.id }\n'
+  assert.equal((await verdict(undefined, after)).kind, 'pass')
+})
+
+test('review 2: removing the only binding does not count existing uses as new', async () => {
+  const before = 'function f(document: Doc) {\n  return document.id\n}\n'
+  const after = 'function f(doc: Doc) {\n  return document.id\n}\n'
+  assert.equal((await verdict(before, after)).kind, 'pass')
+})
+
+test('review 2: removing the binding and adding a use blocks', async () => {
+  const before = 'function f(document: Doc) {\n  return document.id\n}\n'
+  const after = 'function f(doc: Doc) {\n  return document.id + document.cookie\n}\n'
+  assert.equal((await verdict(before, after)).kind, 'violation')
+})
+
+test('review 2: the deny text says a binding file gets no DOM screening through that name', async () => {
+  const result = await verdict(undefined, 'document.title = "x"\n')
+  assert.equal(result.kind, 'violation')
+  assert.match(
+    (result as { reason: string }).reason,
+    /binds `window`, `document` or `navigator`.*no screening/,
+  )
+})
+
+// R1: 1 MB inputs that made the storage and binding regexes quadratic.
+test('review 2: the ambient screen stays fast on 1 MB adversarial inputs', async () => {
+  const MB = 1_000_000
+  const lines = [
+    'localStorage '.repeat(MB / 13),
+    '(' + ' '.repeat(MB) + 'window.x',
+    'catch (' + ' '.repeat(MB) + 'window.x',
+    '(' + 'window,'.repeat(MB / 7) + 'window.x',
+    '(' + 'a, '.repeat(MB / 3) + 'window.x',
+    'import { ' + 'a, '.repeat(MB / 3) + 'localStorage',
+    '? ' + ' '.repeat(MB) + 'fetch(x) : y',
+    ('a ? ' + 'x || '.repeat(50)).repeat(MB / 254) + 'fetch(u)',
+    ('ok ? ' + 'b '.repeat(100)).repeat(MB / 205) + 'localStorage',
+    'interface I {' + ' a: b;'.repeat(MB / 6) + '\nwindow.x',
+    'type T = ' + '('.repeat(MB) + '\nwindow.x',
+    '"'.repeat(MB) + '\nwindow.x',
+    '/*' + ' '.repeat(MB) + '\nwindow.x',
+    '`' + '${'.repeat(MB / 2) + '\nwindow.x',
+  ]
+  for (const line of lines) {
+    const start = performance.now()
+    await ambientHits(line)
+    const ms = performance.now() - start
+    assert.ok(ms < 1500, `took ${ms.toFixed(0)}ms on ${JSON.stringify(line.slice(0, 30))}…`)
+  }
+})
