@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.76
 
 **A stale `--allow-empty` flag fails `probity-scope-report --strict`** ([#252](https://github.com/JJChill/agent-skills/issues/252), seen in JJChill/homelab). Once a block marked `--allow-empty` gained files, the report only printed "still marked --allow-empty …; drop the flag" next to it and raised no warning, so `--strict` stayed green with a flag that did nothing, and the flag would silently allow the scope again if it ever emptied. The hint also printed on every other block that listed the same glob but had files of its own, even while an empty block still needed the flag.
 
