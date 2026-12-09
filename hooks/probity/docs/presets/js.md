@@ -26,6 +26,7 @@ Each rule is described in the [rule catalogue](../rules.md); the shared options 
 - **Glossary drift** is off until `glossaryPath` is set.
 - **The mutation-probe and characterization round-trips** aren't wired in this preset. They are language-neutral (`@jjchill/probity-rules` or `@jjchill/probity-rules/rules/round-trips`); wire them when you start backfilling coverage, as the [Kotlin preset](../../presets/kotlin.ts) does around its TDD rule.
 - **Test isolation** of the acceptance DSL is off until `dslIsolationGlobs` is set.
+- **Layered imports** are off until `layers` is set: `domain/` importing `../adapters/x` or `@/adapters/x` is then blocked free, at write time. See [Layered imports](../options.md#layered-imports-enforcelayeredimports).
 
 ## Spec-first
 
