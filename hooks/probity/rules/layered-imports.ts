@@ -93,13 +93,14 @@ function resolvePath(base: string, path: string): string {
   return drive + posix.resolve('/', base.slice(drive.length) || '/', target)
 }
 
-/** A glob naming a bare directory (`src/domain`, `src/domain/`: no
- *  wildcard or extension in its last segment) widened to the files
- *  under it; any other glob unchanged. */
+/** A glob naming a bare directory (`src/domain`, `src/domain/`,
+ *  `src/{domain,core}`: no wildcard or dot in its last segment) widened
+ *  to the files under it; any other glob unchanged. A directory whose
+ *  name has a dot (`src/core.v2`) reads as a file: write `src/core.v2/**`. */
 function directoryGlob(glob: string): string {
   const trimmed = glob.replace(/\/$/, '')
   const last = trimmed.slice(trimmed.lastIndexOf('/') + 1)
-  return /[*?[{.]/.test(last) || last === '' ? glob : `${trimmed}/**`
+  return /[*?[.]/.test(last) || last === '' ? glob : `${trimmed}/**`
 }
 
 /** Alias keys and targets with tsconfig's trailing `*` dropped. */

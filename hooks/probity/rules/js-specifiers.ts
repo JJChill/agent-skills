@@ -58,21 +58,32 @@ function lex(source: string, jsx: boolean): Lexed {
   // The last significant character emitted, and the identifier it ends.
   let lastSig = ''
   let lastWord = ''
+  // Whitespace, and a line break in it, since the last significant one.
   let spaced = false
-  // A `+` or `-` straight after an operand: a second one makes `++`/`--`
-  // postfix.
+  let newline = false
+  // `lastWord` follows `.` or `?.`: a property (`o.in`), not a keyword.
+  let property = false
+  // A `+` or `-` after an operand on the same line: a second one, right
+  // after it, makes `++`/`--` postfix. A line break resets it, as ASI
+  // makes `a\n++b` a prefix.
   let pendingPostfix = ''
   // Past this index a `/*` never closes (an unclosed one is read as text).
   const lastClose = source.lastIndexOf('*/')
   // Once one backtick fails to close, so does every later one.
   let templatesClosed = true
 
+  /** The last token is a keyword after which `/` starts a regex
+   *  (`return`), not a property that shares its name (`o.return`). */
+  function afterKeyword(): boolean {
+    return WORD.test(lastSig) && !property && BEFORE_REGEX_WORDS.has(lastWord)
+  }
+
   /** Whether the last significant token ends an operand: a name that
-   *  isn't a keyword like `return`, or `)`/`]`. Postfix `!`, `++` and
-   *  `--` keep it one, so a `/` after them is a division. */
+   *  isn't such a keyword, or `)`/`]`. Postfix `!`, `++` and `--` keep
+   *  it one, so a `/` after them is a division. */
   function afterOperand(): boolean {
     if (lastSig === ')' || lastSig === ']') return true
-    return WORD.test(lastSig) && !BEFORE_REGEX_WORDS.has(lastWord)
+    return WORD.test(lastSig) && !afterKeyword()
   }
 
   function emit(text: string): void {
@@ -80,24 +91,31 @@ function lex(source: string, jsx: boolean): Lexed {
     for (const c of text) {
       if (SPACE.test(c)) {
         spaced = true
+        if (c === '\n') newline = true
         continue
       }
+      const sign = c === '+' || c === '-'
       const postfix =
-        !spaced &&
-        ((c === '!' && afterOperand()) || ((c === '+' || c === '-') && c === pendingPostfix && lastSig === c))
-      pendingPostfix = (c === '+' || c === '-') && !spaced && afterOperand() ? c : ''
+        (c === '!' && !spaced && afterOperand()) ||
+        (sign && c === pendingPostfix && lastSig === c && !spaced)
+      pendingPostfix = sign && !newline && afterOperand() ? c : ''
       if (postfix) {
         // Reads as the operand it follows.
         lastWord = ''
         lastSig = ')'
+        property = false
       } else if (WORD.test(c)) {
-        lastWord = WORD.test(lastSig) && !spaced ? lastWord + c : c
+        const continues = WORD.test(lastSig) && !spaced
+        if (!continues) property = lastSig === '.'
+        lastWord = continues ? lastWord + c : c
         lastSig = c
       } else {
         lastWord = ''
         lastSig = c
+        property = false
       }
       spaced = false
+      newline = false
     }
   }
 
@@ -110,7 +128,7 @@ function lex(source: string, jsx: boolean): Lexed {
     if (lastSig === '') return true
     if (jsx && lastSig === '<') return false
     if (BEFORE_REGEX_PUNCT.has(lastSig)) return true
-    return WORD.test(lastSig) && BEFORE_REGEX_WORDS.has(lastWord)
+    return afterKeyword()
   }
 
   /** Skips template text from `i` to its closing backtick or next `${`. */
