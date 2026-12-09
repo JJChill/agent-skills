@@ -38,6 +38,13 @@ Probity's built-in; `enforceJsTdd()` in the JS preset, `enforceKotlinTdd()` in t
 
 Deterministic: known framework, vendor and OS-I/O imports never enter core code. Caught free, before any AI call.
 
+- **Every load form:** `from '<x>'` (imports and re-exports), a side-effect `import '<x>'`, a dynamic `import('<x>')` and `require('<x>')`. A method with one of those names (`loader.import('fs')`, `x.require('fs')`) doesn't count.
+- **Subpaths count:** `fs/promises`, `node:fs/promises`, `node:child_process`, `express/lib/router`. A look-alike package (`fs-extra`) or a relative path (`./fs`) doesn't match.
+- **What's listed:** Node's `fs`, `os`, `child_process`, `http` and `https` (with or without `node:`) and `node:net` and `node:process`; server frameworks; database clients; HTTP and WebSocket clients (`ws`); cloud SDKs; and the browser storage wrappers `idb`, `dexie` and `localforage`. `path` is left out: joining paths is computation, not I/O.
+- **Comments and strings count.** The screen reads the raw file, so a commented-out import or an import statement quoted in a string blocks too.
+- **Not screened:** a module named in a template literal (``import(`fs`)``, ``require(`node:fs`)``) or built at runtime. The boundary judge is the backstop.
+- **Not delta-based:** any write to a core file holding one of these imports blocks, so move the import behind a port. Replace the list with the JS preset's `infrastructureImports` option.
+
 ## `enforcePortsBoundary()`
 
 AI-validated: the Dependency Rule, thin adapters (no business conditionals), and vendor types kept out of port signatures.
@@ -70,7 +77,7 @@ Deterministic: blocks newly introduced `jest.mock()` / `vi.mock()` of the team's
 
 ## `enforceLayeredImports()`
 
-Deterministic, delta-based, opt-in: an ordered set of layers (atomic design levels, presentation over data), lowest first. Blocks a write that adds a reference to a layer above, or to a sibling at the same rank. Configuration is in [Layered imports](options.md#layered-imports-enforcelayeredimports).
+Deterministic, delta-based, opt-in: an ordered set of layers (atomic design levels, presentation over data), lowest first. Blocks a write that adds a reference to a layer above, or to a sibling at the same rank. Reads Kotlin references, Swift `import` lines, and JS/TS import specifiers (`import`, `export … from`, `import()`, `require()`). The JS/TS preset wires it with its `layers` option. Configuration is in [Layered imports](options.md#layered-imports-enforcelayeredimports).
 
 ## `enforceAcceptanceLanguage()`
 
@@ -123,7 +130,45 @@ All presets (`gates.ts`). Deterministic: `git commit` is blocked unless the test
 
 ## `forbidNewAmbientEffects()`
 
-All presets (`gates.ts`). Deterministic, delta-based: net-new direct clock, randomness and environment reads in core code are blocked. `JS_AMBIENT_EFFECT_PATTERNS` covers `Date.now()`, argument-less `new Date()`, `Math.random()`, `randomUUID()` and `process.env`; the Kotlin re-export covers the JVM equivalents. Clock, randomness and configuration are ports, and `seamHint` names your canonical one. Existing call sites don't block; only what a write introduces.
+JS, Kotlin and KMP presets (`gates.ts`). Deterministic, delta-based: net-new direct clock, randomness and environment reads, and in JS/TS browser I/O globals, are blocked in core code. `JS_AMBIENT_EFFECT_PATTERNS` covers:
+
+- **Clock and randomness:** `Date.now()`, argument-less `new Date()`, `Math.random()`, `performance.now()`, `randomUUID()` and `crypto.getRandomValues()`, plus uncalled references such as `const now = Date.now` (also `Math.random`, `performance.now`, and `globalThis.fetch` or `window.fetch`). `typeof Date.now` in a type doesn't count.
+- **Environment:** `process.env`.
+- **Browser I/O globals:** `fetch(…)` (also `fetch?.(…)` and `fetch!(…)`), `indexedDB`, `localStorage`, `sessionStorage`, `new WebSocket(…)`, `new XMLHttpRequest(…)`, and any `navigator.`, `document.` or `window.` member access. A `globalThis.`, `window.` or `self.` prefix counts as the global.
+
+What doesn't count:
+
+- A property or method with the same name: `client.fetch(…)`, `this.document`, `fetchUser(…)`, or a method defined as `fetch(id) { … }` or declared as `fetch(id): Item`.
+- A full stop ending prose: `'Could not find the document.'`.
+- A storage name used as a string, an object key or type member, or an imported name: `'localStorage'`, `{ localStorage: true }`, `import { localStorage } from '../ports/storage'`. A ternary's colon isn't a key colon, so `ok ? localStorage : memory` counts.
+- A `typeof` operand: `typeof localStorage`, `typeof window.location`.
+- `navigator.`, `document.` or `window.` in a file whose code binds that name itself: a `const`, `let` or `var` (including `for (const window of …)` and destructuring), a parameter, or `catch (document)`.
+
+How the binding exemption works:
+
+- **No screening through a bound name.** A file that really binds `window`, `document` or `navigator` gets no screening of DOM or navigation access through that name. One binding exempts the whole file, since this is a heuristic, not scope analysis. Storage and `fetch` are still screened in that file, and so is the other two names' access.
+- **What isn't a binding:**
+  - a name in a comment, a string, a template (nested templates and `${…}` included) or a regex literal. Whether a `/` starts a regex or divides is decided from the code before it, the usual heuristic;
+  - a parameter in a type-only declaration (`interface`, `type X = …`, `declare …`);
+  - a local that only aliases the global (`const document = globalThis.document`, `const { navigator } = globalThis`).
+- **A write can't exempt itself.** The exemption holds only when the file bound the name before the write too, or when it didn't use the global before (a new file, or one adopting a domain `window`). Adding `const document = …` to a file that already used the global `document.` doesn't hide its new uses. Removing the binding doesn't make the existing uses count as new; added ones block.
+
+Any other local that shadows a global (`const fetch = …`) is flagged, and the deny text says to rename it.
+
+**Not screened:**
+
+- bracket access (`document["cookie"]`, `window[key]`);
+- a global reached through another local (`const d = globalThis.document; d.cookie`);
+- a parameter in a function type inside a real parameter list (`(cb: (window: W) => void)`), which counts as a binding.
+
+**Aliases the binding check can't see.** Only `const document = globalThis.document` (or `window.` / `self.`) and `const { document } = globalThis` (or `window` / `self`) are recognised as aliases. These still count as real bindings and exempt the file:
+
+- `const document = globalThis['document']`;
+- `const document = (globalThis).document`;
+- a default parameter, `function f(document = globalThis.document)`;
+- an alias through another name, `const g = globalThis; const document = g.document`.
+
+The deny text, shared with the Kotlin and KMP presets, names "clock, randomness, environment, and I/O globals". The Kotlin re-export covers the JVM equivalents. Clock, randomness, configuration and I/O are ports, and `seamHint` names your canonical one. Existing call sites don't block; only what a write introduces.
 
 ## `surfaceRemovedStringUsage()`
 
