@@ -17,6 +17,7 @@ import {
 } from './commit-target.js'
 import { sameCommandCommitPaths } from './commit-files.js'
 import { withJudgeTask } from './judge-task.js'
+import { sessionCwd } from './shell-writes.js'
 
 /**
  * Language-neutral gate rules. These accumulated in the Kotlin preset
@@ -201,11 +202,12 @@ export function forbidNewFixedWaits(options: { patterns: NamedPattern[] }): Rule
  * tracked files. The hook runs before the command does, so it also adds
  * what the same command stages (`git add x && git commit`) or names as a
  * commit pathspec (`git commit -m … x`), resolved through git (issue
- * #250). `shellDir` is where the command starts, for its `cd`s. Throws
+ * #250). `shellDir` is where the command starts (the session's cwd,
+ * `PROBITY_SESSION_CWD`, when the hook passes it). Throws
  * if git is unavailable or the command's paths can't be read — callers
  * fail safe.
  */
-function defaultListCommitFiles(command: string, cwd = process.cwd(), shellDir = process.cwd()): string[] {
+function defaultListCommitFiles(command: string, cwd = process.cwd(), shellDir = sessionCwd(process.cwd())): string[] {
   const run = (args: string[]): string[] =>
     execFileSync('git', args, { cwd, encoding: 'utf8' })
       .split('\n')

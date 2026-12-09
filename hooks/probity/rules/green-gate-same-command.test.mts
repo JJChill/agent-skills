@@ -38,8 +38,12 @@ function write(root: string, rel: string, content: string) {
 function repo(t: { after: (fn: () => void) => void }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'probity-same-cmd-')))
   const originalCwd = process.cwd()
+  const sessionCwd = process.env.PROBITY_SESSION_CWD
+  delete process.env.PROBITY_SESSION_CWD
   t.after(() => {
     process.chdir(originalCwd)
+    if (sessionCwd === undefined) delete process.env.PROBITY_SESSION_CWD
+    else process.env.PROBITY_SESSION_CWD = sessionCwd
     rmSync(root, { recursive: true, force: true })
   })
   git(root, 'init', '-q', '-b', 'main')
@@ -193,4 +197,136 @@ test('a nested worktree commit reads what it stages relative to its own tree', a
     `cd ${worktree} && git add -A && git commit -m wip`,
   ])
   await expectEach('pass', ['cd .claude/worktrees/agent-a && git add README.md && git commit -m docs'])
+})
+
+// #257 review
+test('relative paths resolve from the session cwd the hook passes', async (t) => {
+  const root = repo(t)
+  write(root, 'ui/palace/src/world/x.ts', 'export const x = 2\n')
+  write(root, 'docs/guide.md', '# guide v2\n')
+  process.env.PROBITY_SESSION_CWD = join(root, 'ui/palace/src/world')
+  await expectEach('violation', ['git add x.ts && git commit -m m', 'git commit -m m x.ts'])
+  process.env.PROBITY_SESSION_CWD = join(root, 'docs')
+  await expectEach('pass', ['git add guide.md && git commit -m m'])
+})
+
+test('paths are relative to the repository top, wherever the hook runs', async (t) => {
+  const root = repo(t)
+  write(root, 'ui/palace/src/world/x.ts', 'export const x = 2\n')
+  process.chdir(join(root, 'ui'))
+  await expectEach('violation', ['git add palace/src/world/x.ts && git commit -m m', 'git commit -m m palace/src/world/x.ts'])
+  process.chdir(join(root, 'docs'))
+  await expectEach('violation', ['git add ../ui/palace/src/world/x.ts && git commit -m m'])
+})
+
+test('interactive staging with no pathspec counts as the whole tree', async (t) => {
+  const root = repo(t)
+  write(root, 'ui/palace/src/world/x.ts', 'export const x = 2\n')
+  await expectEach('violation', [
+    'git add -p && git commit -m m',
+    'git add --patch && git commit -m m',
+    'git add -i && git commit -m m',
+    'git add --interactive && git commit -m m',
+    'git add -e && git commit -m m',
+    'git add --edit && git commit -m m',
+    'git commit -p -m m',
+    'git commit --patch -m m',
+    'git commit --interactive -m m',
+  ])
+  git(root, 'checkout', '--', 'ui')
+  write(root, 'README.md', '# app v2\n')
+  await expectEach('pass', ['git add -p && git commit -m m', 'git commit -p -m m'])
+})
+
+test('abbreviated long options are read the way git reads them', async (t) => {
+  const root = repo(t)
+  write(root, 'ui/palace/src/world/x.ts', 'export const x = 2\n')
+  await expectEach('violation', [
+    'git add --upd && git commit -m m',
+    'git add --al && git commit -m m',
+    'git add --no-ignore && git commit -m m',
+  ])
+})
+
+test('xargs feeding git add through a pipe fails closed', async (t) => {
+  const root = repo(t)
+  write(root, 'README.md', '# app v2\n')
+  await expectEach('violation', ['git diff --name-only | xargs git -C . add && git commit -m m'])
+})
+
+test('a wide spec after a command that may change the tree fails closed', async (t) => {
+  const root = repo(t)
+  write(root, 'README.md', '# app v2\n')
+  await expectEach('violation', [
+    'cp README.md ui/palace/z.ts && git add -A && git commit -m m',
+    'echo x > ui/palace/z.ts && git add . && git commit -m m',
+    'echo x | tee ui/palace/z.ts && git add -A && git commit -m m',
+    'npm run fmt && git add docs && git commit -m m',
+    "./gen.sh && git add 'ui/*.ts' && git commit -m m",
+  ])
+  await expectEach('pass', [
+    'git add -A && git commit -m m',
+    'git status && git add -A && git commit -m m',
+    'cp README.md ui/palace/z.ts && git add README.md && git commit -m m',
+  ])
+})
+
+test('git commands that write the index fail closed in a committing command', async (t) => {
+  const root = repo(t)
+  write(root, 'README.md', '# app v2\n')
+  await expectEach('violation', [
+    'git apply --cached p.diff && git commit -m m',
+    'git apply --index p.diff && git commit -m m',
+    'git update-index --add ui/palace/z.ts && git commit -m m',
+    'git read-tree HEAD && git commit -m m',
+    'git restore --staged README.md && git commit -m m',
+    'git checkout HEAD -- ui/palace/src/world/x.ts && git commit -m m',
+    'git reset HEAD~1 && git commit -m m',
+    'git stash pop && git add -A && git commit -m m',
+    'git stash pop && git commit -m m',
+    'git merge --squash topic && git commit -m m',
+    'git pull && git commit -m m',
+    'git am p.mbox && git commit -m m',
+  ])
+})
+
+test('an unknown git command name, subcommand or alias fails closed', async (t) => {
+  const root = repo(t)
+  write(root, 'README.md', '# app v2\n')
+  await expectEach('violation', [
+    '$GIT add README.md && git commit -m m',
+    'git $SUB README.md && git commit -m m',
+    'git -c alias.s=add s README.md && git commit -m m',
+  ])
+})
+
+test('forced staging lists ignored files, and an in-scope directory operand counts', async (t) => {
+  const root = repo(t)
+  write(root, '.gitignore', 'ui/palace/gen/\n')
+  git(root, 'add', '.gitignore')
+  git(root, 'commit', '-q', '-m', 'ignore gen')
+  write(root, 'ui/palace/gen/out.ts', 'export const g = 1\n')
+  await expectEach('violation', [
+    'git add -f ui && git commit -m m',
+    'git add --force ui && git commit -m m',
+    'git add ui/palace && git commit -m m',
+  ])
+  await expectEach('pass', ['git add ui && git commit -m m'])
+})
+
+test('no false positives from -u, commit pathspecs, subshells or staging after the commit', async (t) => {
+  const root = repo(t)
+  write(root, 'README.md', '# app v2\n')
+  write(root, 'ui/palace/src/world/new.ts', 'export const y = 1\n')
+  await expectEach('pass', [
+    'git add -u && git commit -m m',
+    'git commit -m m ui README.md',
+    '(cd docs && npm run lint) && git add README.md && git commit -m m',
+    'git add README.md && git commit -m m; git add ui/palace/src/world/new.ts',
+    `cd ${root} && git add README.md && git commit -m "$(cat <<'EOF'\ndocs: don't stage (all) of it\n\nCo-Authored-By: x\nEOF\n)"`,
+    `cd ${root} && git add README.md && git commit -F - <<'EOF'\nfix(docs): it's done)\nEOF`,
+  ])
+  await expectEach('violation', [
+    `(cd docs && true) && git commit -F - <<'EOF'\nmsg (\nEOF\ngit add ui/palace/src/world/new.ts && git commit -m again`,
+  ])
 })
