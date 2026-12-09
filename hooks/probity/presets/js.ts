@@ -33,6 +33,7 @@ import {
   JS_FIXED_WAIT_PATTERNS,
 } from '../rules/gates.js'
 import { enforceJsTdd } from '../rules/js-tdd.js'
+import type { LayeredImportsOptions } from '../rules/layered-imports.js'
 import {
   enforcePortsBoundary,
   forbidInternalModuleMocks,
@@ -46,6 +47,7 @@ import { drivingAdapterBlock } from './driving-adapter.js'
 import { testIsolationBlock } from './test-isolation.js'
 import { scenarioFidelityBlock } from './scenario-fidelity.js'
 import { fixedWaitBlock } from './fixed-waits.js'
+import { layeredImportsBlock } from './layered-imports.js'
 import {
   enforceSpecTestParity,
   JS_TEST_DECLARATION,
@@ -209,6 +211,14 @@ export type JsPresetOptions = {
    *  (issue #168). Rules still see the whole file. Default on:
    *  `{ minBytes: 8000, contextLines: 20 }`; `false` sends whole files. */
   compactJudgeFiles?: false | CompactJudgeFilesOptions
+  /** Ordered layers (issues #251, #253): a file may import only the
+   *  layers below it, enforced by `enforceLayeredImports` with no AI
+   *  call. Lowest first, each placed by `paths` globs, e.g.
+   *  `[{ name: 'domain', paths: ['src/domain/**'] }, { name: 'adapters',
+   *  paths: ['src/adapters/**'] }]`; or the rule's full options, to add
+   *  `aliases`, `strict` or `hint`. Scoped to the layers' paths minus
+   *  test files. OFF by default. */
+  layers?: LayeredImportsOptions['layers'] | LayeredImportsOptions
 }
 
 /**
@@ -275,6 +285,11 @@ export function jsRuleEntries(options: JsPresetOptions = {}): RuleEntry[] {
     // Delta-based, so waits already in a file don't block edits to it.
     ...fixedWaitBlock(options.fixedWaitGlobs, JS_FIXED_WAIT_PATTERNS),
   ]
+
+  // Ordered layers (issue #253): opt-in, deterministic, so it sits
+  // with the free screens ahead of every AI-validated rule.
+  const layered = layeredImportsBlock(options.layers)
+  if (layered) entries.push(layered)
 
   // Driving adapters must be thin (issue #72). The core-purity block
   // above stops vendors getting INTO core code; this stops business

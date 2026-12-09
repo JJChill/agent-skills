@@ -247,7 +247,7 @@ rules: withShellWriteScreen(
 
 ## Layered imports (`enforceLayeredImports`)
 
-For code organised as ordered layers, where each layer may use only the layers below it: atomic design levels in a design system (tokens, atoms, molecules, organisms, templates), or presentation over domain over data. A test that scans the sources catches an upward import after the write; this rule refuses it at write time and names the layer order. No preset turns it on. Add a block for the layered code:
+For code organised as ordered layers, where each layer may use only the layers below it: atomic design levels in a design system (tokens, atoms, molecules, organisms, templates), or presentation over domain over data. A test that scans the sources catches an upward import after the write; this rule refuses it at write time and names the layer order. No preset turns it on by default; the JS/TS preset has a `layers` option ([below](#jsts-the-layers-option)). In the Kotlin and Swift presets, add a block for the layered code:
 
 ```ts
 import { enforceLayeredImports } from '@jjchill/probity-rules'
@@ -271,11 +271,43 @@ const D = 'com.example.ui.design'
 }
 ```
 
-- **Placing a reference.** `packages` are Kotlin package prefixes or Swift module names; the prefix matching the most segments wins. A Kotlin file is placed by its `package` line, a Swift file by the layer's `paths` globs. A reference or file in no layer is ignored.
-- **What counts.** Kotlin: `import` lines and fully-qualified names in code. Swift: `import` lines, including `@testable import` and `import struct M.T`. Comments and string literals are skipped.
+- **Placing a reference.** `packages` are Kotlin package prefixes or Swift module names; the prefix matching the most segments wins. A Kotlin file is placed by its `package` line, a Swift or JS/TS file by the layer's `paths` globs. A JS/TS import is placed by `paths` too, once resolved to a path (below). A reference or file in no layer is ignored.
+- **What counts.** Kotlin: `import` lines and fully-qualified names in code. Swift: `import` lines, including `@testable import` and `import struct M.T`. JS/TS: the specifier of `import … from 'x'`, `export … from 'x'`, `import 'x'`, `import('x')`, `require('x')` and `import x = require('x')`; `import type` counts, since a type is still a dependency on its layer. Comments and string literals are skipped, so is text in a template literal, and a dynamic `import()` or `require()` counts only when its argument is a single string literal.
+- **`paths` and `root`.** A relative glob in `paths` is anchored at `root` (default: the working directory, which is the project root when Probity runs as a hook). A glob starting with `**` or `/` is used as written.
 - **Siblings.** A nested array is a group at one rank (`[{ name: 'home', … }, { name: 'settings', … }]`): each may use lower ranks, not the others. A `*` segment does the same for packages nobody lists: `com.x.feature.*` makes `feature.home` and `feature.settings` siblings, while `feature.home.ui` may still use `feature.home`.
 - **`strict: true`.** A layer may use only the rank directly below it.
 - **Delta-based.** Only references the write adds block; an existing upward import doesn't freeze its file.
+
+### JS/TS: the `layers` option
+
+`jsRuleEntries({ layers })` wires the rule on `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts` and `.cts` files. Give each layer `paths` globs, lowest first:
+
+```ts
+jsRuleEntries({
+  layers: [
+    { name: 'domain', paths: ['src/domain/**'] },
+    { name: 'application', paths: ['src/application/**'] },
+    { name: 'adapters', paths: ['src/adapters/**', 'src/ui/**'] },
+  ],
+})
+```
+
+To add path aliases, `strict` or a `hint`, pass the rule's full options instead:
+
+```ts
+jsRuleEntries({
+  layers: {
+    layers: [/* as above */],
+    aliases: { '@/': 'src/' }, // as in tsconfig "paths": { "@/*": ["src/*"] }
+    hint: 'see docs/adr/0003-hexagonal.md',
+  },
+})
+```
+
+- **Resolving a specifier.** A relative specifier (`../adapters/db`) resolves against the importing file. A specifier starting with an `aliases` key has the key replaced by its value, read from `root`; the longest key wins. tsconfig isn't read, so list the aliases you use. A bare package (`react`, `node:fs`) is in no layer; the core-purity screen (`infrastructureImports`) handles those.
+- **Extensions.** A resolved path is tried as written, with each JS/TS extension, and as a folder's `index` file, so `src/adapters/**/*.ts` still matches `import … from '../adapters/db'`.
+- **Scope.** The block covers every layer's `paths`, minus `*.test.*` and `*.spec.*` files (a test may reach across layers to wire a fake) and the preset's `excludeGlobs`. It's a free screen, so it runs before the TDD judge.
+- **Replacing a hand-written screen.** A project that blocked `from '../adapters/…'` with a `forbidContentPattern` regex can drop it: this one also sees aliases, `require()`, dynamic and side-effect imports.
 
 ## Spec↔test traceability
 
