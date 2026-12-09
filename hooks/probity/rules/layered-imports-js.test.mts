@@ -325,6 +325,15 @@ test('JS: a directory-only layer glob places the files under it (#256 second rev
   })
   const result = await rule(write("import { x } from '../adapters/x'\n"), onDisk(undefined))
   assert.equal(result.kind, 'violation')
+  const grouped = enforceLayeredImports({
+    root: ROOT,
+    layers: [
+      { name: 'core', paths: ['src/{domain,core}'] },
+      { name: 'adapters', paths: ['src/adapters'] },
+    ],
+  })
+  const fromGroup = await grouped(write("import { x } from '../adapters/x'\n"), onDisk(undefined))
+  assert.equal(fromGroup.kind, 'violation', 'a brace group of directories places the files under each')
 })
 
 // ── Postfix operators before a division (#256 second review) ──────
@@ -361,6 +370,29 @@ test('JS: a division after postfix ++ or -- on one line is not a regex', async (
   const minus = await verdict("let i = 0; const h = a[0]-- / 2; import { save } from '../adapters/db'\n")
   assert.equal(minus.kind, 'violation')
 })
+
+test('JS: a spaced postfix ++ before a division is not a regex (#256 third check)', async () => {
+  const oneLine = await verdict("let n = a ++ / 2; import {x} from '../adapters/db'\n")
+  assert.equal(oneLine.kind, 'violation')
+  const tabbed = await verdict("let n = a\t-- / 2; import {x} from '../adapters/db'\n")
+  assert.equal(tabbed.kind, 'violation')
+  const crossLine = await verdict("n = a ++ / b + `/${c}`\nimport {x} from '../adapters/db'\n``\n")
+  assert.equal(crossLine.kind, 'violation')
+})
+
+test('JS: ++ on the next line is a prefix, so a regex after it still hides its quote', async () => {
+  const result = await verdict("let n = a\n++/'/.lastIndex; import {x} from '../adapters/db'\n")
+  assert.equal(result.kind, 'violation')
+})
+
+for (const word of ['in', 'of', 'return', 'delete', 'typeof']) {
+  test(`JS: a property named ${word} is an operand, so the next / divides (#256 third check)`, async () => {
+    const dot = await verdict(`const r = o.${word} / 2; import { save } from '../adapters/db'\n`)
+    assert.equal(dot.kind, 'violation', `o.${word}`)
+    const optional = await verdict(`const r = o?.${word} / 2; import { save } from '../adapters/db'\n`)
+    assert.equal(optional.kind, 'violation', `o?.${word}`)
+  })
+}
 
 test('JS: a prefix ! still starts a regex, so its quote hides nothing', async () => {
   const bang = await verdict("const ok = !/'/.test(s); import { save } from '../adapters/db'\n")
