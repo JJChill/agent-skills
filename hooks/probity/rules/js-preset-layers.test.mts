@@ -62,6 +62,35 @@ test('jsRuleEntries: layers covers every layer but leaves tests and excluded pat
   assert.equal(covers(found.block, `${ROOT}/src/domain/build/out.js`), false, 'excludeGlobs still apply')
 })
 
+test('jsRuleEntries: layers covers only JS/TS files (#256 review)', () => {
+  const found = find(jsRuleEntries({ layers: LAYERS }), 'enforceLayeredImports')!
+  for (const ext of ['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'mts', 'cts']) {
+    assert.ok(covers(found.block, `${ROOT}/src/domain/deep/a.${ext}`), ext)
+  }
+  for (const ext of ['vue', 'svelte', 'css', 'json', 'md']) {
+    assert.equal(covers(found.block, `${ROOT}/src/domain/a.${ext}`), false, ext)
+  }
+  const narrowed = find(
+    jsRuleEntries({ layers: [{ name: 'domain', paths: ['src/domain/**/*.vue', 'src/core/*.ts'] }] }),
+    'enforceLayeredImports',
+  )!
+  assert.equal(covers(narrowed.block, `${ROOT}/src/domain/a.vue`), false)
+  assert.ok(covers(narrowed.block, `${ROOT}/src/core/a.ts`))
+})
+
+test('jsRuleEntries: layers leaves __tests__, stories, mocks and fixtures out (#256 review)', () => {
+  const found = find(jsRuleEntries({ layers: LAYERS }), 'enforceLayeredImports')!
+  for (const path of [
+    'src/domain/__tests__/order.ts',
+    'src/domain/order.stories.tsx',
+    'src/domain/__mocks__/clock.ts',
+    'src/domain/__fixtures__/orders.ts',
+    'src/domain/fixtures/orders.ts',
+  ]) {
+    assert.equal(covers(found.block, `${ROOT}/${path}`), false, path)
+  }
+})
+
 test('jsRuleEntries: layers accepts the rule options, aliases and hint included', async () => {
   const entries = jsRuleEntries({
     layers: { layers: LAYERS, aliases: { '@/': 'src/' }, hint: 'see ADR 0003' },

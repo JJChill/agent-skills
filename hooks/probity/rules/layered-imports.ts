@@ -1,7 +1,9 @@
 import type { Action, Rule, RuleContext, RuleResult } from '@nizos/probity'
 
-import { posix } from 'node:path'
+import { existsSync } from 'node:fs'
+import { dirname, join, posix } from 'node:path'
 
+import { JS_EXTENSIONS, JS_FILE, jsSpecifiers } from './js-specifiers.js'
 import { anchorGlob, buildMatcher } from './scoping.js'
 
 /**
@@ -40,17 +42,70 @@ export type LayeredImportsOptions = {
   /** Appended to the block message, e.g. where the layering is
    *  decided ("see ADR 0012"). */
   hint?: string
-  /** JS/TS path aliases, as in tsconfig `paths`: a specifier starting
-   *  with a key (`'@/'`) has it replaced by the value (`'src/'`), read
-   *  from `root`. Longest key first. tsconfig itself is not read. */
+  /** JS/TS path aliases, as in tsconfig `paths` (whose file is not
+   *  read). A specifier starting with a key has it replaced by the
+   *  value, read from `root`: `{ '@/*': 'src/*' }` or `{ '@/': 'src/' }`
+   *  (a trailing `*` is dropped from both). A key with no trailing `/`
+   *  (`'@db'`) matches itself and its subpaths only. Longest key first. */
   aliases?: Readonly<Record<string, string>>
   /** Project root that relative `paths` globs and alias targets are
-   *  anchored at. Default: the working directory, which is the
-   *  project root in a Probity hook process. */
+   *  anchored at. Default: the directory of the nearest
+   *  `probity.config.{ts,mts,js,mjs}` above the working directory,
+   *  where Probity anchors a block's `files` ({@link findProbityRoot});
+   *  the working directory when there is none. */
   root?: string
 }
 
 type Placement = { rank: number; unit: string; label: string }
+
+const CONFIG_EXTENSIONS = ['ts', 'mts', 'js', 'mjs']
+
+/**
+ * The directory of the nearest `probity.config.{ts,mts,js,mjs}` at or
+ * above `startDir`: where Probity anchors relative block globs. Port of
+ * @nizos/probity `src/config.ts#findConfig` (not exported); returns
+ * `startDir` where that throws for want of a config.
+ */
+export function findProbityRoot(startDir: string): string {
+  let dir = startDir
+  while (true) {
+    if (CONFIG_EXTENSIONS.some((ext) => existsSync(join(dir, `probity.config.${ext}`)))) return dir
+    const parent = dirname(dir)
+    if (parent === dir) return startDir
+    dir = parent
+  }
+}
+
+/** Forward slashes, so a Windows path reads like a POSIX one. */
+const slashed = (path: string) => path.replace(/\\/g, '/')
+
+const DRIVE = /^[A-Za-z]:(?=\/|$)/
+
+/** `posix.resolve` that keeps a Windows drive (`C:/repo`) as the root
+ *  instead of resolving it under the working directory. */
+function resolvePath(base: string, path: string): string {
+  const target = slashed(path)
+  if (DRIVE.test(target)) return resolvePath(target, '.')
+  const drive = base.match(DRIVE)?.[0]
+  if (!drive) return posix.resolve(base, target)
+  return drive + posix.resolve('/', base.slice(drive.length) || '/', target)
+}
+
+/** Alias keys and targets with tsconfig's trailing `*` dropped. */
+function aliasTable(aliases: Readonly<Record<string, string>>): [string, string][] {
+  const bare = (s: string) => s.replace(/\*$/, '')
+  return Object.entries(aliases)
+    .map(([key, value]): [string, string] => [bare(key), bare(value)])
+    .sort(([a], [b]) => b.length - a.length)
+}
+
+function applyAlias(specifier: string, [key, value]: [string, string]): string | null {
+  if (key.endsWith('/') || key === '') {
+    return specifier.startsWith(key) ? value + specifier.slice(key.length) : null
+  }
+  if (specifier === key) return value
+  return specifier.startsWith(`${key}/`) ? value + specifier.slice(key.length) : null
+}
 
 /** Blanks comments and string literals so only code is scanned. */
 function codeOnly(source: string): string {
@@ -90,127 +145,10 @@ const QUALIFIED_NAME = /(?<![\w.])[A-Za-z_]\w*(?:\.(?:[A-Za-z_]\w*|\*))+/g
 const SWIFT_IMPORT =
   /^\s*(?:@\w+(?:\([^)]*\))?\s+)*import\s+(?:(?:typealias|struct|class|enum|protocol|let|var|func)\s+)?([\w.]+)/gm
 
-const JS_FILE = /\.(?:[cm]?[jt]s|[jt]sx)$/
-const JS_EXTENSIONS = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts']
-
-/** Words after which a `/` starts a regex literal, not a division. */
-const BEFORE_REGEX =
-  /(?:^|[^\w$])(?:return|typeof|instanceof|in|of|new|delete|void|throw|case|do|else|yield|await)$/
-
-function regexAllowed(code: string): boolean {
-  const before = code.trimEnd()
-  if (before === '') return true
-  if ('(,=:[!&|?{};+-*%<>~^'.includes(before[before.length - 1]!)) return true
-  return BEFORE_REGEX.test(before)
-}
-
-/**
- * Blanks JS/TS comments, template literal text and regex literals, and
- * swaps each string literal for a `"#n"` token indexing `strings`, so
- * the import forms are matched on code alone. Code inside a template's
- * `${…}` is kept. A best-effort lexer, not a parser: JSX text holding
- * an apostrophe blanks the rest of its line.
- */
-function jsCode(source: string): { code: string; strings: string[] } {
-  const strings: string[] = []
-  let out = ''
-  let i = 0
-  let depth = 0
-  // Brace depth outside each open `${`, innermost last.
-  const substitutions: number[] = []
-
-  /** Skips template text from `i` to its closing backtick or next `${`. */
-  function skipTemplate(): void {
-    while (i < source.length) {
-      if (source[i] === '\\') i += 2
-      else if (source[i] === '`') {
-        i += 1
-        return
-      } else if (source[i] === '$' && source[i + 1] === '{') {
-        i += 2
-        substitutions.push(depth)
-        depth += 1
-        return
-      } else i += 1
-    }
-  }
-
-  while (i < source.length) {
-    const ch = source[i]!
-    const next = source[i + 1]
-    if (ch === '/' && next === '/') {
-      const end = source.indexOf('\n', i)
-      i = end === -1 ? source.length : end
-    } else if (ch === '/' && next === '*') {
-      const end = source.indexOf('*/', i + 2)
-      i = end === -1 ? source.length : end + 2
-      out += ' '
-    } else if (ch === '"' || ch === "'") {
-      let j = i + 1
-      let value = ''
-      while (j < source.length && source[j] !== ch && source[j] !== '\n') {
-        if (source[j] === '\\') {
-          value += source[j + 1] ?? ''
-          j += 2
-        } else {
-          value += source[j]
-          j += 1
-        }
-      }
-      i = j + 1
-      out += `"#${strings.length}"`
-      strings.push(value)
-    } else if (ch === '`') {
-      i += 1
-      out += '``'
-      skipTemplate()
-    } else if (ch === '/' && regexAllowed(out)) {
-      let j = i + 1
-      let inClass = false
-      while (j < source.length && source[j] !== '\n') {
-        if (source[j] === '\\') j += 1
-        else if (source[j] === '[') inClass = true
-        else if (source[j] === ']') inClass = false
-        else if (source[j] === '/' && !inClass) break
-        j += 1
-      }
-      i = j + 1
-      out += '/./'
-    } else if (ch === '}' && substitutions.at(-1) === depth - 1) {
-      substitutions.pop()
-      depth -= 1
-      i += 1
-      out += '``'
-      skipTemplate()
-    } else {
-      if (ch === '{') depth += 1
-      if (ch === '}') depth -= 1
-      out += ch
-      i += 1
-    }
-  }
-  return { code: out, strings }
-}
-
-/**
- * JS/TS import forms whose specifier is a lone string literal:
- * `import … from 'x'`, `export … from 'x'`, `import 'x'`,
- * `import('x')`, `require('x')` and `import x = require('x')`.
- * `from "x"` is valid only in an import or export declaration, so the
- * keyword is enough to tell it from other code.
- */
-const JS_IMPORT =
-  /(?<![\w$.])(?:(?:from|import)\s*"#(\d+)"|(?:import|require)\s*\(\s*"#(\d+)"\s*[,)])/g
-
-function jsSpecifiers(content: string): string[] {
-  const { code, strings } = jsCode(content)
-  return [...code.matchAll(JS_IMPORT)].map((m) => strings[Number(m[1] ?? m[2])]!)
-}
-
 /** What the code references: every qualified name in Kotlin, import
  *  paths in Swift, import specifiers in JS/TS. */
 function references(path: string, content: string): string[] {
-  if (JS_FILE.test(path)) return jsSpecifiers(content)
+  if (JS_FILE.test(path)) return jsSpecifiers(path, content)
   const code = codeOnly(content)
   if (path.endsWith('.swift')) return [...code.matchAll(SWIFT_IMPORT)].map((m) => m[1]!)
   return [...code.replace(KOTLIN_PACKAGE, '').matchAll(QUALIFIED_NAME)].map((m) => m[0])
@@ -227,13 +165,15 @@ function references(path: string, content: string): string[] {
  *
  * JS/TS (.ts .tsx .js .jsx .mjs .cjs .mts .cts): `import … from`,
  * `export … from`, `import 'x'`, `import('x')` and `require('x')` with
- * a lone string-literal argument, and `import x = require('x')`.
+ * a lone string-literal (or substitution-free template) argument,
+ * `import x = require('x')`, and `/// <reference path="x" />`.
  * `import type` counts: a type is still a dependency on its layer, as
  * a Kotlin import of a type is. A relative specifier resolves against
  * the importing file and an `aliases` one against `root`; the path is
  * placed by the layers' `paths` globs, tried as written, with each JS
- * extension and as a folder's `index` file. A bare package specifier
- * (`react`) is in no layer.
+ * extension (`./x.js` also as `./x.ts`) and as a folder's `index`
+ * file. A bare specifier (`react`, or a `baseUrl`-style `domain/x`)
+ * is a package, in no layer, unless an alias maps it.
  *
  * Delta-based, like the other import screens: only references the
  * write adds beyond what the file on disk already has block, so an
@@ -264,10 +204,13 @@ function references(path: string, content: string): string[] {
  * })] }
  */
 export function enforceLayeredImports(options: LayeredImportsOptions): Rule {
-  const root = (options.root ?? process.cwd()).replace(/\\/g, '/')
+  const root = slashed(options.root ?? findProbityRoot(process.cwd()))
   // Probity anchors a block's `files`, not a rule's own globs.
-  const anchor = (glob: string) => (glob.replace(/^!/, '').startsWith('/') ? glob : anchorGlob(glob, root))
-  const aliases = Object.entries(options.aliases ?? {}).sort(([a], [b]) => b.length - a.length)
+  const anchor = (glob: string) => {
+    const bare = glob.replace(/^!/, '')
+    return bare.startsWith('/') || DRIVE.test(bare) ? glob : anchorGlob(glob, root)
+  }
+  const aliases = aliasTable(options.aliases ?? {})
   // Array.isArray doesn't narrow a readonly array, hence the cast.
   const ranks: (readonly ImportLayer[])[] = options.layers.map((entry) =>
     Array.isArray(entry) ? (entry as readonly ImportLayer[]) : [entry as ImportLayer],
@@ -317,28 +260,31 @@ export function enforceLayeredImports(options: LayeredImportsOptions): Rule {
     const pkg = byName ? null : codeOnly(content).match(KOTLIN_PACKAGE)?.[1]
     const byPackage = pkg ? place(pkg) : null
     if (byPackage) return byPackage
-    return placePath(path)
+    return placePath(slashed(path))
   }
 
   /** The path a JS/TS specifier names, or null for a bare package. */
   function resolveSpecifier(from: string, specifier: string): string | null {
-    if (/^\.\.?(?:\/|$)/.test(specifier)) {
-      return posix.resolve(posix.dirname(from.replace(/\\/g, '/')), specifier)
+    if (/^\.\.?(?:\/|$)/.test(specifier)) return resolvePath(posix.dirname(slashed(from)), specifier)
+    if (specifier.startsWith('/') || DRIVE.test(specifier)) return resolvePath(root, specifier)
+    for (const alias of aliases) {
+      const mapped = applyAlias(specifier, alias)
+      if (mapped !== null) return resolvePath(root, mapped)
     }
-    if (specifier.startsWith('/')) return posix.normalize(specifier)
-    const alias = aliases.find(([key]) => specifier.startsWith(key))
-    return alias ? posix.resolve(root, alias[1] + specifier.slice(alias[0].length)) : null
+    return null
   }
 
-  /** A JS/TS specifier is placed by the path it resolves to (as
-   *  written, with each extension, or as a folder's index file); any
-   *  other reference by package. */
+  /** A JS/TS specifier is placed by the path it resolves to: as
+   *  written, with each extension (`./x.js` also as `./x.ts`), or as a
+   *  folder's index file. Any other reference is placed by package. */
   function placeRef(path: string, ref: string): Placement | null {
     if (!JS_FILE.test(path)) return place(ref)
     const target = resolveSpecifier(path, ref)
     if (!target) return null
+    const stem = target.replace(JS_FILE, '')
     return placePath(
       target,
+      ...JS_EXTENSIONS.map((ext) => stem + ext),
       ...JS_EXTENSIONS.map((ext) => target + ext),
       ...JS_EXTENSIONS.map((ext) => `${target}/index${ext}`),
     )
