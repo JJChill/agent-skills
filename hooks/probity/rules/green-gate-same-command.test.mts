@@ -314,19 +314,118 @@ test('forced staging lists ignored files, and an in-scope directory operand coun
   await expectEach('pass', ['git add ui && git commit -m m'])
 })
 
-test('no false positives from -u, commit pathspecs, subshells or staging after the commit', async (t) => {
+test('no false positives from -u, commit pathspecs or heredoc messages', async (t) => {
   const root = repo(t)
   write(root, 'README.md', '# app v2\n')
   write(root, 'ui/palace/src/world/new.ts', 'export const y = 1\n')
   await expectEach('pass', [
     'git add -u && git commit -m m',
     'git commit -m m ui README.md',
-    '(cd docs && npm run lint) && git add README.md && git commit -m m',
-    'git add README.md && git commit -m m; git add ui/palace/src/world/new.ts',
     `cd ${root} && git add README.md && git commit -m "$(cat <<'EOF'\ndocs: don't stage (all) of it\n\nCo-Authored-By: x\nEOF\n)"`,
     `cd ${root} && git add README.md && git commit -F - <<'EOF'\nfix(docs): it's done)\nEOF`,
   ])
   await expectEach('violation', [
+    // Not a flat list, or staging after the commit: the gate enforces.
+    '(cd docs && npm run lint) && git add README.md && git commit -m m',
+    'git add README.md && git commit -m m; git add ui/palace/src/world/new.ts',
     `(cd docs && true) && git commit -F - <<'EOF'\nmsg (\nEOF\ngit add ui/palace/src/world/new.ts && git commit -m again`,
   ])
+})
+
+// #257 second review: only a flat list of simple commands is read; anything
+// more complex enforces the gate.
+test('commands that are not a flat list enforce the gate', async (t) => {
+  const root = repo(t)
+  write(root, 'ui/palace/src/world/x.ts', 'export const x = 2\n')
+  const scoped = 'ui/palace/src/world/x.ts'
+  await expectEach('violation', [
+    // parentheses in a comment or a parameter expansion faking a subshell
+    `cd docs # (\n) && git add ${scoped} && git commit -m m`,
+    `cd docs # )\ncd .. ; git add ${scoped}\ngit commit -m m`,
+    `echo \${a:-(} && cd docs && echo \${a:-)} && cd .. && git add ${scoped} && git commit -m m`,
+    `cd docs && : \${x:-(} && git add ../${scoped} && git commit -m m`,
+    // a heredoc delimiter that isn't a plain word
+    `cat <<'E'x\n(\nE\nEx\ngit add ${scoped} && git commit -m m`,
+    `cat <<E'x'\n)\nEx\ngit add ${scoped} && git commit -m m`,
+    // staging hidden from "after the commit" by background, loops or functions
+    `git commit -m m & git add ${scoped}; wait`,
+    `for f in ${scoped}; do git add $f; done; git commit -m m`,
+    `while false; do :; done; git add ${scoped} && git commit -m m`,
+    `f() { git add ${scoped}; }; f && git commit -m m`,
+    `f() { cd docs; }; git add ${scoped} && git commit -m m`,
+    `function f { cd docs; } ; git add ${scoped} && git commit -m m`,
+    `if true; then git add ${scoped}; fi && git commit -m m`,
+    `trap 'git add ${scoped}' EXIT; git commit -m m`,
+    `eval git add ${scoped} && git commit -m m`,
+    // brace expansion
+    `git add {${scoped},README.md} && git commit -m m`,
+    `git add ui/palace/src/world/{x,y}.ts && git commit -m m`,
+    // CDPATH
+    'CDPATH=ui cd palace && git add src/world/x.ts && git commit -m m',
+    'export CDPATH=ui; cd palace && git add src/world/x.ts && git commit -m m',
+    // directory stacks, unreadable cd targets, other joins
+    `pushd docs && popd && git add ${scoped} && git commit -m m`,
+    'cd ~/x && git add ../ui && git commit -m m',
+    `git add ${scoped} || git commit -m m`,
+    `git add ${scoped} | cat && git commit -m m`,
+  ])
+})
+
+test('CDPATH in the environment enforces the gate for a command that cds', async (t) => {
+  const root = repo(t)
+  write(root, 'ui/palace/src/world/x.ts', 'export const x = 2\n')
+  const saved = process.env.CDPATH
+  t.after(() => {
+    if (saved === undefined) delete process.env.CDPATH
+    else process.env.CDPATH = saved
+  })
+  process.env.CDPATH = 'ui'
+  await expectEach('violation', ['cd palace && git add src/world/x.ts && git commit -m m'])
+})
+
+test('flat commands, comments and heredoc messages still read precisely', async (t) => {
+  const root = repo(t)
+  write(root, 'README.md', '# app v2\n')
+  write(root, 'docs/guide.md', '# guide v2\n')
+  await expectEach('pass', [
+    'git add -A && git commit -m m',
+    'npm run lint && git add README.md && git commit -m m',
+    'cd docs && git add guide.md && cd .. && git commit -m m',
+    "git add README.md # it's the readme\ngit commit -m m",
+    'git -C docs add guide.md && git commit -m m',
+    'npm test && git add -A && git commit -m m',
+    `git add README.md && git commit -m "$(cat <<'EOF'\nfix(docs): it's (finally) done\n\nCo-Authored-By: x\nEOF\n)"`,
+    `git add README.md && git commit -F - <<'EOF'\nfix(docs): don't (x)\nEOF`,
+    'git add README.md && git commit -m m | tail -1',
+  ])
+})
+
+test('the commit tree follows the session cwd and the command into a nested worktree', async (t) => {
+  const root = repo(t)
+  write(root, '.gitignore', '.claude/worktrees/\n')
+  git(root, 'add', '.gitignore')
+  git(root, 'commit', '-q', '-m', 'ignore worktrees')
+  const worktree = join(root, '.claude/worktrees/w')
+  git(root, 'worktree', 'add', '-q', worktree, '-b', 'w')
+  write(worktree, 'ui/palace/src/world/x.ts', 'export const x = 2\n')
+  write(worktree, 'README.md', '# app v2\n')
+  // Case A: reached through two cds.
+  await expectEach('violation', ['cd ui && cd ../.claude/worktrees/w && git add ui/palace/src/world/x.ts && git commit -m m'])
+  await expectEach('pass', ['cd ui && cd ../.claude/worktrees/w && git add README.md && git commit -m m'])
+  // Case B: the session is inside the worktree, which has no config of its own.
+  process.env.PROBITY_SESSION_CWD = worktree
+  await expectEach('violation', ['git add ui/palace/src/world/x.ts && git commit -m m'])
+  await expectEach('pass', ['git add README.md && git commit -m m'])
+  git(worktree, 'add', 'ui/palace/src/world/x.ts')
+  await expectEach('violation', ['git commit -m x'])
+})
+
+test('staging in another repository than the commit enforces the gate', async (t) => {
+  const root = repo(t)
+  const other = realpathSync(mkdtempSync(join(tmpdir(), 'probity-other-')))
+  t.after(() => rmSync(other, { recursive: true, force: true }))
+  git(other, 'init', '-q', '-b', 'main')
+  write(other, 'README.md', 'x\n')
+  write(root, 'README.md', '# app v2\n')
+  await expectEach('violation', [`git -C ${other} add README.md && git add README.md && git commit -m m`])
 })
