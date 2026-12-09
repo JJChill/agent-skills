@@ -1,5 +1,4 @@
 import { readdirSync, readFileSync } from 'node:fs'
-import { execFileSync } from 'node:child_process'
 import { join } from 'node:path'
 
 import type { Action, Rule, RuleContext, RuleResult } from '@nizos/probity'
@@ -15,7 +14,9 @@ import {
   splitTopLevelCommands,
   worktreeRoots,
 } from './commit-target.js'
+import { commitFiles } from './commit-files.js'
 import { withJudgeTask } from './judge-task.js'
+import { sessionCwd } from './shell-writes.js'
 
 /**
  * Language-neutral gate rules. These accumulated in the Kotlin preset
@@ -612,28 +613,6 @@ export function forbidNewFixedWaits(options: { patterns: NamedPattern[] }): Rule
   }
 }
 
-/**
- * Files the pending commit will record, relative to the root of the
- * tree being committed (`cwd`). Reads the
- * staged set (`git diff --cached --name-only`); for a `git commit`
- * with `-a`/`-am`/`--all` it also folds in modified-but-unstaged
- * tracked files. Throws if git is unavailable — callers fail safe.
- */
-function defaultListCommitFiles(command: string, cwd = process.cwd()): string[] {
-  const run = (args: string[]): string[] =>
-    execFileSync('git', args, { cwd, encoding: 'utf8' })
-      .split('\n')
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0)
-  const files = run(['diff', '--cached', '--name-only'])
-  if (/\s-\w*a\w*\b/.test(command) || /--all\b/.test(command)) {
-    for (const file of run(['diff', '--name-only'])) {
-      if (!files.includes(file)) files.push(file)
-    }
-  }
-  return files
-}
-
 // Probity's transcript reader refuses files over 100 MiB and throws
 // "file at <path> exceeds <n> bytes" from ctx.history() (issue #54).
 const TRANSCRIPT_TOO_LARGE = /^file at (.+) exceeds (\d+) bytes$/
@@ -704,11 +683,13 @@ export function transcriptLimitViolation(error: unknown): RuleResult {
  *   pending commit stages a file whose repo-relative path matches.
  *   Scopes an expensive suite to the code it covers — infra/docs-only
  *   commits pay no friction. Commit-accurate (reads git's staged set,
- *   not session history); any listing error falls through to
- *   enforcing (fail safe).
- * @param options.listCommitFiles — injectable staged-file lister
- *   (defaults to reading git's staged set); present for testing. Its
- *   second argument is the root of the tree being committed.
+ *   not session history), plus whatever the same command stages or
+ *   names as a commit pathspec (see commit-files.ts). Only a flat
+ *   command is read that way: anything more complex, and any listing
+ *   error, falls through to enforcing (fail safe).
+ * @param options.listCommitFiles — injectable commit-file lister
+ *   (defaults to commit-files.ts' `commitFiles`); present for testing.
+ *   Its second argument is the root of the tree being committed.
  * @param options.reason — appended to either deny path to name the
  *   suite, accepted forms, and any setup it needs.
  */
@@ -723,7 +704,8 @@ export function requireGreenTestRun(options: {
   listCommitFiles?: (command: string, cwd: string) => string[]
   reason?: string
 }): Rule {
-  const listCommitFiles = options.listCommitFiles ?? defaultListCommitFiles
+  const isTestCommand = (command: string) =>
+    options.command.test(command) && (!options.commandPredicate || options.commandPredicate(command))
   return async function requireGreenTestRun(
     action: Action,
     ctx?: RuleContext,
@@ -736,12 +718,17 @@ export function requireGreenTestRun(options: {
       const pattern = options.enforceForPaths
       // A commit inside a git tree nested in the project (a linked
       // worktree at .claude/worktrees/<name>) is scoped by that tree's
-      // staged files, not the project's (issue #63).
-      const cwd = process.cwd()
-      const tree = nestedCommitTree(action.command, gitToplevel(cwd) ?? cwd) ?? cwd
+      // staged files, not the project's (issue #63). The command starts
+      // in the session's cwd, which may be inside such a tree (#250).
+      const session = sessionCwd(process.cwd())
       let files: string[] | undefined
       try {
-        files = listCommitFiles(action.command, tree)
+        if (options.listCommitFiles) {
+          const tree = nestedCommitTree(action.command, gitToplevel(session) ?? session, session) ?? session
+          files = options.listCommitFiles(action.command, tree)
+        } else {
+          files = commitFiles(action.command, session, isTestCommand)
+        }
       } catch {
         files = undefined
       }
@@ -760,7 +747,7 @@ export function requireGreenTestRun(options: {
     // commit (issue #152). A run places itself only by a leading absolute
     // `cd`; anything not placed still counts, so the gate fails closed.
     const commitTree = canonical(
-      gitToplevel(commitDirectory(action.command)) ?? gitToplevel(process.cwd()) ?? process.cwd(),
+      gitToplevel(commitDirectory(action.command, sessionCwd(process.cwd()))) ?? gitToplevel(process.cwd()) ?? process.cwd(),
     )
     const roots = worktreeRoots(commitTree)
     const elsewhere = (path: string | null): boolean => {
