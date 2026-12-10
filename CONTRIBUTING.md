@@ -69,6 +69,7 @@ Before proposing a change, search the [skill-change rejection ledger](evals/skil
 - Keep changes focused and minimal
 - Preserve the existing structure and tone
 - Test that YAML frontmatter remains valid after edits
+- After editing a skill's `## Always-On Rules` section, run `node scripts/generate-agents-template.js` and commit the regenerated `hooks/probity/AGENTS.template.md` ([skill anatomy](docs/skill-anatomy.md))
 
 If a skill or description change is rejected based on eval results, add one row to the ledger with the date, affected skill, concise attempted change, before-to-after rank-1 score, and rejected PR link and outcome. Land that ledger-only update separately on the default branch; do not leave it only on the rejected proposal branch, where closing or force-pushing the proposal could discard the record.
 
