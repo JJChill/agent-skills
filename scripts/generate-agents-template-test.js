@@ -147,6 +147,61 @@ test('--out writes to the given path and --check reads it there', () => {
   assert.equal(run(root, '--bogus').status, 1);
 });
 
+test('copies $ sequences in a bullet literally, without pasting frame text', () => {
+  const root = makeSandbox({ bullets: ["Quote with $'\\n', read $$ and $& as text, and keep $` too."] });
+  const result = run(root);
+  assert.equal(result.status, 0, result.stderr);
+  const text = read(root);
+  assert.ok(text.includes("- Quote with $'\\n', read $$ and $& as text, and keep $` too."), text);
+  assert.equal(text.split('<!-- agent-skills:end -->').length, 2);
+  assert.equal(text.split('<!-- agent-skills:begin -->').length, 2);
+});
+
+test('fails when a section heading appears twice', () => {
+  const root = makeSandbox();
+  writeFile(root, `skills/${SKILLS[0]}/SKILL.md`, skill(['One.']).replace('## When to Use', '## Always-On Rules\n\n- Two.\n\n## When to Use'));
+  const result = run(root);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /## Always-On Rules appears 2 times; keep one section/);
+});
+
+test('fails when a section has no bullets', () => {
+  const root = makeSandbox({ bullets: [] });
+  const result = run(root);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /## Always-On Rules has no bullets/);
+});
+
+test('fails when a bullet holds an @ import or an HTML comment', () => {
+  const root = makeSandbox({ bullets: ['Read @.env first.', 'Hidden <!-- note --> text.'] });
+  const result = run(root);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /bullet holds an @ import/);
+  assert.match(result.stderr, /bullet holds an HTML comment or marker/);
+});
+
+test('fails when the frame has its markers out of order', () => {
+  const swapped = FRAME.replace('<!-- agent-skills:begin -->', '@@B@@').replace('<!-- agent-skills:end -->', '<!-- agent-skills:begin -->').replace('@@B@@', '<!-- agent-skills:end -->');
+  const result = run(makeSandbox({ frame: swapped }));
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /once each, in that order/);
+});
+
+test('fails when a listed skill has no SKILL.md', () => {
+  const root = makeSandbox();
+  fs.rmSync(path.join(root, 'skills', SKILLS[0]), { recursive: true });
+  const result = run(root);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, new RegExp(`skills/${SKILLS[0]}/SKILL\\.md is missing`));
+});
+
+test('--out does not take another flag as its path', () => {
+  const root = makeSandbox();
+  const result = run(root, '--out', '--check');
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /--out needs a path/);
+});
+
 test('the template in this repository is current', () => {
   const result = spawnSync(process.execPath, [path.join(__dirname, 'generate-agents-template.js'), '--check'], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
