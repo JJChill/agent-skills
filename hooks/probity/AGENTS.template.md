@@ -36,7 +36,7 @@ Generated from the agent-skills skills; don't edit between the markers. Each lis
 - Reach every dependency you don't own, or that isn't deployed with your code, only through a port the core defines: frameworks, databases, third-party APIs and SDKs, other teams' services, and the OS clock, filesystem, environment and randomness.
 - Name ports for the domain and give them core types only; a vendor or framework type in a port signature means the boundary has leaked.
 - Core code imports nothing from adapters, frameworks, vendors or OS I/O.
-- Keep adapters to translation: no conditional that expresses a business rule, and no retry with fallback decisions, caching policy or validation. Move those into the core.
+- Keep adapters to translation: no conditional that expresses a business rule, and no retry policy, fallback decision, caching rule or validation. Move those into the core.
 - A driving adapter (UI component, route handler, CLI command) calls one use case per user intent and asks the domain for every decision.
 - Substitute fakes, stubs and mocks at ports and nowhere else; never mock your own modules or internal classes.
 - Run a port's contract tests against both its fake and its real adapter, so the fake can't drift.
@@ -63,11 +63,11 @@ Generated from the agent-skills skills; don't edit between the markers. Each lis
 ### code-review-and-quality
 
 - Every change is reviewed before merge, on five axes: correctness, readability, architecture, security and performance.
-- Review the tests first: they exist, test behaviour rather than implementation, and substitute test doubles only at ports.
-- Label findings Critical (blocks merge), Required (no prefix) or Nit, and lead with correctness and security. Don't rubber-stamp, and don't soften a real issue.
+- Review the tests first: they exist and test behaviour rather than implementation.
+- Label findings Critical (blocks merge), Required (no prefix), Optional or Nit, and lead with correctness and security. Don't rubber-stamp, and don't soften a real issue.
 - A new synonym for a glossary term, a domain term with no glossary entry, or a new call from core code to an unowned dependency without a port is a Required finding.
 - Keep a change to one self-contained thing with its tests; split one nearing 1000 changed lines, and submit refactoring apart from new behaviour.
-- Close every review with a review record: git trailers in the last paragraph of the merge commit message, one line per reviewer considered, ran or skipped with a reason. Merge with `git merge --no-ff`.
+- Close every review with a review record: git trailers in the last paragraph of the merge commit message, one line per reviewer considered, ran or skipped with a reason. When you merge, use `git merge --no-ff`.
 - Ask before deleting code a change left unused.
 - Prefer the standard library and existing utilities over a new dependency.
 <!-- agent-skills:end -->
