@@ -796,3 +796,23 @@ test('parseAlwaysOnRules joins wrapped bullets, ignores fenced headings and hand
   assert.deepEqual(parseAlwaysOnRules(content), { found: true, bullets: ['One, wrapped.', 'Two.'], errors: [] });
   assert.deepEqual(parseAlwaysOnRules('## Overview\n'), { found: false, bullets: [], errors: [] });
 });
+
+test('an Always-On Rules bullet may not hold an @ import or an HTML comment', () => {
+  const { errors } = lintSkillContent('alpha', alwaysOnSkill('alpha', '## Always-On Rules\n\n- Load @docs/x.md.\n- Use `@wip` tags.\n- A <!-- hidden --> note.\n\n'), KNOWN);
+  assert.equal(errors.filter((e) => /@ import/.test(e)).length, 1, errors.join('\n'));
+  assert.equal(errors.filter((e) => /HTML comment or marker/.test(e)).length, 1, errors.join('\n'));
+});
+
+test('an Always-On Rules section in an unlisted skill draws a warning', () => {
+  const { errors, warnings } = lintSkillContent('alpha', alwaysOnSkill('alpha', '## Always-On Rules\n\n- One.\n\n'), KNOWN);
+  assert.deepEqual(errors, []);
+  assert.ok(warnings.some((w) => /collected only from skills listed in ALWAYS_ON_SKILLS/.test(w)), warnings.join('\n'));
+});
+
+test('an Always-On Rules section must come right after Overview', () => {
+  const name = alwaysOnSkills()[0];
+  const content = withAllSections(VALID_FRONTMATTER.replace('name: alpha', `name: ${name}`))
+    .replace('## Red Flags', '## Always-On Rules\n\n- One.\n\n## Red Flags');
+  const { errors } = lintSkillContent(name, content, new Set([name]));
+  assert.ok(errors.includes('## Always-On Rules must come right after ## Overview, not after ## Common Rationalizations'), errors.join('\n'));
+});
