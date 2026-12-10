@@ -70,12 +70,14 @@ Also check the Claude Code hook command in `.claude/settings.json`. From 0.4.2, 
 
 ## 5. Refresh the Kiro shim
 
-If `.kiro/hooks/probity-kiro.sh` exists, this project also runs Kiro. Compare each file in `node_modules/@jjchill/probity-rules/kiro/` against its copy in `.kiro/hooks/` (sha256 both sides). Re-copy any that changed — these are vendored files nobody hand-edits — and `chmod +x` the scripts. Skip this step entirely if there's no `.kiro/hooks/` directory.
+If `.kiro/hooks/probity-kiro.sh` exists, this project also runs Kiro. Compare each file in `node_modules/@jjchill/probity-rules/kiro/` against its copy in `.kiro/hooks/` (sha256 both sides). Re-copy any that changed — these are vendored files nobody hand-edits — and `chmod +x` the scripts. Skip this refresh if there's no `.kiro/hooks/` directory; the agent check below runs either way.
 
-Then, if `.kiro/agents/` exists, check that each agent file there can load this framework's skills, and warn about each one that can't. Change an agent file only with the user's approval.
+Whether or not `.kiro/hooks/` exists, if `.kiro/agents/` exists, check the Kiro agents that use this framework: those that list a `skill://` resource or whose hooks run `probity-kiro.sh` or `skill-activation-forced-eval.sh`. Warn about each one that can't load this framework's skills. Change agent files only with the user's approval.
 
-- **Skills resource.** Expand each `skill://` glob in its `resources` from the project root. Warn when none of them matches a `test-driven-development/SKILL.md`: a glob that reaches only the project's own skills loads none of this framework's. Also warn when `.kiro/skills` is a symlink to a directory outside the project: kiro-cli 3.x refuses to read a skill's `references/` through it, so propose a copy instead (docs/kiro-setup.md, step 1).
-- **Skill permission.** Warn when its `permissions.rules` has no `allow` rule for the `skill` capability: without one, a headless run (`kiro-cli chat --no-interactive`) loads no skill. Propose `{"capability": "skill", "match": ["*"], "effect": "allow"}`. If the file has no `permissions` yet, propose `fs_read` and `fs_write` allow rules for `./**` with it, since kiro-cli 3.x stops converting `toolsSettings` into rules once `permissions` exists (docs/kiro-setup.md, step 3).
+- **Skills resource.** Expand each `skill://` glob in its `resources` from the project root. Warn when none of them matches a `test-driven-development/SKILL.md`: a glob that reaches only the project's own skills loads none of this framework's. Also warn when `.kiro/skills` is a symlink to a directory outside the project: in headless runs on kiro-cli 3.10.1 a skill loads through it but its other files, such as `references/`, can't be read (docs/kiro-setup.md, Installation step 1). Propose a copy instead.
+- **Skill permission.** Warn when its `permissions.rules` has no `allow` rule for the `skill` capability: without one, a headless run (`kiro-cli chat --no-interactive`) on kiro-cli 3.10.1 loads no skill (docs/kiro-setup.md, Installation step 3). To fix it, never write `fs_read`, `fs_write` or `shell` rules by hand: a hand-added `permissions` block stops kiro-cli converting the file's `toolsSettings`, and its denied paths and denied commands are lost.
+  1. If any of these agents has no `permissions` block, show the output of `kiro-cli agent upgrade --dry-run .kiro/agents`, and with approval run `kiro-cli agent upgrade .kiro/agents`. Kiro rewrites each such file into permission rules that keep its own allowed and denied paths and denied commands, and saves the original as `<name>.json.bak`.
+  2. Then propose adding only `{"capability": "skill", "match": ["*"], "effect": "allow"}` to each agent's `permissions.rules`.
 
 ## 6. Verify
 

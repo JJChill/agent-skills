@@ -20,7 +20,7 @@ Assets live in [`hooks/probity/kiro/`](../hooks/probity/kiro/):
 | `probity-kiro-translate.py` | `event` (Kiro event → claude payload) and `reason` (deny → reason) helpers |
 | `kiro-transcript-to-claude.py` | transduces Kiro's session JSONL to the Anthropic shape Probity's history rules read |
 | `skill-activation-forced-eval.sh` | userPromptSubmit hook that forces explicit skill evaluation each turn |
-| `kiro-agent.template.json` | agent config template wiring the skills + both hooks |
+| `kiro-agent.template.json` | agent config template wiring the skills, permission rules and both hooks |
 
 ---
 
@@ -101,27 +101,62 @@ Run from the project root.
 ### 1. Make the skills discoverable
 
 Kiro loads skills from `.kiro/skills/`. Copy this framework's `skills/`
-directory in, and keep the copy out of git (adjust the path to your
-checkout of this repository or of the plugin):
+directory in and keep the copy out of git. Run this from the project's root
+directory, with `SRC` set to the `skills/` directory of your checkout of this
+repository or of the plugin:
 
 ```bash
-mkdir -p .kiro
-rm -rf .kiro/skills && cp -R /path/to/agent-skills/skills .kiro/skills
-printf 'skills/\n' > .kiro/.gitignore
+SRC=/path/to/agent-skills/skills
+DEST=.kiro/skills
+while [ "${DEST%/}" != "$DEST" ]; do DEST=${DEST%/}; done  # never rm a link's target
+if [ ! -f "$SRC/test-driven-development/SKILL.md" ]; then
+  echo "SRC is not this framework's skills/ directory; nothing changed." >&2
+elif [ "$(git rev-parse --show-toplevel 2>/dev/null)" != "$(pwd -P)" ]; then
+  echo "Run this from the project's root directory; nothing changed." >&2
+elif case "$DEST" in .kiro/?*) false ;; *) true ;; esac || [ "${DEST#*..}" != "$DEST" ]; then
+  echo "DEST must be a directory under .kiro/; nothing changed." >&2
+elif [ -d "$DEST" ] && [ ! -L "$DEST" ] && [ ! -f "$DEST/.agent-skills-copy" ]; then
+  echo "$DEST holds other skills; set DEST to another directory. Nothing changed." >&2
+elif mkdir -p .kiro && rm -rf "$DEST.new" && cp -RL "$SRC" "$DEST.new" \
+     && touch "$DEST.new/.agent-skills-copy"; then
+  rm -rf "$DEST" && mv "$DEST.new" "$DEST"
+  entry="${DEST#.kiro/}/"
+  if ! grep -qxF "$entry" .kiro/.gitignore 2>/dev/null; then
+    [ -s .kiro/.gitignore ] && [ -n "$(tail -c 1 .kiro/.gitignore)" ] && echo >> .kiro/.gitignore
+    printf '%s\n' "$entry" >> .kiro/.gitignore
+  fi
+else
+  rm -rf "$DEST.new"
+  echo "Copy failed; $DEST unchanged." >&2
+fi
 ```
 
-Run the same `rm -rf … && cp -R …` line again to refresh the copy after
+The command changes nothing unless `SRC` is this framework's `skills/`
+directory, the current directory is the root of a git repository, and
+`DEST` is a directory under `.kiro/`. It copies into `$DEST.new` first
+(`cp -RL`, so a `SRC` that is itself a link is copied as files) and
+replaces `$DEST` only once that copy is complete, and only when `$DEST` is
+missing, a symlink, or a copy this command made (it leaves a
+`.agent-skills-copy` marker). It strips trailing slashes from `DEST`:
+`rm -rf .kiro/skills/` on an old symlink would delete the directory the
+link points to, not the link. Run it again to refresh the copy after
 updating this framework. Each worktree needs its own copy, since an ignored
 directory is not checked out into a new one.
 
-Don't use a symlink to a directory outside the project. kiro-cli 3.x lists
-the linked skills and can load a `SKILL.md`, but refuses to read any other
-file through the link (`Blocked by a permission rule (deny filesystem
+If `.kiro/skills` already holds the project's own skills, the command
+stops. Set `DEST=.kiro/agent-skills` instead and add
+`skill://.kiro/agent-skills/*/SKILL.md` to each agent's `resources`, next
+to the entry for the project's own skills.
+
+Don't use a symlink to a directory outside the project. In headless runs on
+kiro-cli 3.10.1, a skill loads through such a link, but reading any other
+file through it is refused (`Blocked by a permission rule (deny filesystem
 matching "**") … Source: kiro-scope:workspace-escape`), so a skill's
-`references/` can't be opened. A copy of `skills/` carries each skill's
-`references/shared/` with it. A few skills also link to `../../agents/` or
-`../../hooks/`, which a copy doesn't include; those links point at this
-repository's personas and Probity docs.
+`references/` can't be opened. Interactive sessions were not tested and may
+ask instead. A copy of `skills/` carries each skill's `references/shared/`
+with it. A few skills also link to `../../agents/` or `../../hooks/`, which
+a copy doesn't include; those links point at this repository's personas and
+Probity docs.
 
 ### 2. Install the hooks
 
@@ -160,17 +195,27 @@ Then edit `.kiro/agents/<agent-name>.json`:
   Otherwise pick any name and select it with `/agent`.
 - **`description`** — replace the `REPLACE:` text.
 - **`resources`** — `docs/GLOSSARY.md` is optional; remove it if the project
-  has none. Keep `file://AGENTS.md` and `skill://.kiro/skills/**/SKILL.md`.
+  has none. Keep `file://AGENTS.md` and `skill://.kiro/skills/*/SKILL.md`.
 - **`prompt`** — optionally name the specific skills that govern the project's
   workflow, so the per-turn evaluation has a strong prior.
-- **`permissions`** — keep all three rules. On kiro-cli 3.x, loading a skill
-  is a `load_resource` call, and a non-interactive run (`kiro-cli chat
-  --no-interactive`) refuses it unless a `skill` rule allows it. The rule
-  allows only ids in Kiro's resource catalogue (`skill::<name>`); a file
-  path given as an id is refused. Keep the `fs_read` and `fs_write` rules
-  too: kiro-cli 3.x converts `toolsSettings` into such rules only for an
-  agent file with no `permissions`, so without them a headless run refuses
-  reads in the workspace.
+- **`permissions`** — keep these rules as they are. Checked in headless
+  runs on kiro-cli 3.10.1:
+  - **`skill` allow.** Loading a skill is a `load_resource` call, which a
+    non-interactive run (`kiro-cli chat --no-interactive`) refuses unless a
+    `skill` rule allows it. The rule allows only ids in Kiro's resource
+    catalogue (`skill::<name>`); a file path given as an id is refused.
+    Interactive sessions were not tested and may ask instead.
+  - **`fs_read` and `fs_write`.** They mirror `toolsSettings`. kiro-cli
+    converts `toolsSettings` into such rules only for an agent file with no
+    `permissions`, so without them a headless run refuses reads in the
+    workspace. If you change `toolsSettings`, change the rules to match.
+  - **Deny rules.** Writes are denied to `.kiro/` (at the root and in any
+    subdirectory), `.git`, and `probity.config.*`, so an agent that reads
+    hostile text can't rewrite the hooks that judge it, its own agent file,
+    git hooks or the Probity config; reads of `.env` files are denied. A
+    mixed-case path such as `.KIRO/` was refused as well. The matching
+    `toolsSettings` `deniedPaths` keep kiro-cli 2.x to the same limits (not
+    tested on 2.x).
 
 Nothing else needs changing: the `userPromptSubmit` and `preToolUse` hook
 commands already point at the scripts you copied in step 2.
@@ -212,7 +257,9 @@ commands already point at the scripts you copied in step 2.
    - its `permissions.rules` include `{"capability": "skill", "match":
      ["*"], "effect": "allow"}`. Without it, headless runs load no skill.
 
-   `/probity-update` makes the same check.
+   `/probity-update` checks the same two things for each agent that lists
+   a `skill://` resource or runs this framework's hooks, and also warns
+   about a `.kiro/skills` symlink to a directory outside the project.
 4. Confirm the transducer emits valid JSONL against a real session:
 
    ```bash
