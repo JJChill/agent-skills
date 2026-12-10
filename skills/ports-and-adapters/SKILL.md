@@ -13,6 +13,16 @@ The core of the system — all business logic, all decisions, all state transiti
 
 Adapters are **as thin as possible**: pure translation, no logic. Ports — and only ports — are where tests substitute fakes, so every test exercises the maximum amount of our own code with complete control over its state.
 
+## Always-On Rules
+
+- Reach every dependency you don't own, or that isn't deployed with your code, only through a port the core defines: frameworks, databases, third-party APIs and SDKs, other teams' services, and the OS clock, filesystem, environment and randomness.
+- Name ports for the domain and give them core types only; a vendor or framework type in a port signature means the boundary has leaked.
+- Core code imports nothing from adapters, frameworks, vendors or OS I/O.
+- Keep adapters to translation: no conditional that expresses a business rule, and no retry policy, fallback decision, caching rule or validation. Move those into the core.
+- A driving adapter (UI component, route handler, CLI command) calls one use case per user intent and asks the domain for every decision.
+- Substitute fakes, stubs and mocks at ports and nowhere else; never mock your own modules or internal classes.
+- Run a port's contract tests against both its fake and its real adapter, so the fake can't drift.
+
 ## When to Use
 
 - Introducing any new dependency: a library, SDK, HTTP API, database, queue, or OS facility
