@@ -154,7 +154,7 @@ test('with the Kotlin green-run options, a red iosSimulatorArm64Test run leaves 
   }
   const compileRed: SessionEvent = {
     kind: 'command',
-    command: './gradlew :harness:ios-framework:iosSimulatorArm64Test -Pexample.targets.native=true 2>&1 | grep -E "^e:|BUILD|FAILED" | head -5',
+    command: './gradlew :harness:ios-framework:iosSimulatorArm64Test -Psample.targets.native=true 2>&1 | grep -E "^e:|BUILD|FAILED" | head -5',
     output: "> Task :harness:ios-framework:compileTestKotlinIosSimulatorArm64 FAILED\ne: HarnessChecksTest.kt:15:24 Unresolved reference 'HarnessChecks'.\nBUILD FAILED in 6s",
   }
   const ctx = {
@@ -193,7 +193,7 @@ test('the extraction judge call is labelled as its own judging task', async () =
   assert.deepEqual(tasks, ['extractionUnderGreen'])
 })
 
-// Issue #226 (consuming-project #755): a failing use-case test referenced a new
+// Issue #226 (a consuming project's issue 755): a failing use-case test referenced a new
 // fixture, FakeSpeechModelGateway, and the compile failed. A compile-only task
 // (compileTestKotlinJvm) is not a matching test run, so the wrapper saw the
 // older green, asked the extraction judge whether the new fixture was a move,
