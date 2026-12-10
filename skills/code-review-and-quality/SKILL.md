@@ -14,11 +14,11 @@ Multi-dimensional code review with quality gates. Every change gets reviewed bef
 ## Always-On Rules
 
 - Every change is reviewed before merge, on five axes: correctness, readability, architecture, security and performance.
-- Review the tests first: they exist, test behaviour rather than implementation, and substitute test doubles only at ports.
-- Label findings Critical (blocks merge), Required (no prefix) or Nit, and lead with correctness and security. Don't rubber-stamp, and don't soften a real issue.
+- Review the tests first: they exist and test behaviour rather than implementation.
+- Label findings Critical (blocks merge), Required (no prefix), Optional or Nit, and lead with correctness and security. Don't rubber-stamp, and don't soften a real issue.
 - A new synonym for a glossary term, a domain term with no glossary entry, or a new call from core code to an unowned dependency without a port is a Required finding.
 - Keep a change to one self-contained thing with its tests; split one nearing 1000 changed lines, and submit refactoring apart from new behaviour.
-- Close every review with a review record: git trailers in the last paragraph of the merge commit message, one line per reviewer considered, ran or skipped with a reason. Merge with `git merge --no-ff`.
+- Close every review with a review record: git trailers in the last paragraph of the merge commit message, one line per reviewer considered, ran or skipped with a reason. When you merge, use `git merge --no-ff`.
 - Ask before deleting code a change left unused.
 - Prefer the standard library and existing utilities over a new dependency.
 
