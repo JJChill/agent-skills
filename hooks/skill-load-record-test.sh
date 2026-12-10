@@ -22,7 +22,8 @@ run() {
   [ -z "$out" ] || fail "hook printed output: $out"
 }
 
-mode() { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1"; }
+# GNU form first: GNU stat takes -f as "file system" and prints that before failing.
+mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 
 lines() { if [ -f "$record" ]; then wc -l < "$record" | tr -d ' '; else echo 0; fi; }
 
@@ -45,9 +46,9 @@ tail -n 1 "$record" | jq -e '.skill == "agent-skills:spec" and .via == "typed-co
   || fail "typed command record wrong: $(tail -n 1 "$record")"
 
 # Created as 0700 / 0600 even under a permissive umask (the runs above use 022).
-[ "$(stat -f %Lp "$state/agent-skills" 2>/dev/null || stat -c %a "$state/agent-skills")" = 700 ] \
+[ "$(mode "$state/agent-skills")" = 700 ] \
   || fail "record directory is not 0700"
-[ "$(stat -f %Lp "$record" 2>/dev/null || stat -c %a "$record")" = 600 ] \
+[ "$(mode "$record")" = 600 ] \
   || fail "record file is not 0600"
 
 # A plugin command or skill typed without the prefix is stored with it.
