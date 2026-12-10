@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/kiro-agent.json",
   "name": "REPLACE_WITH_AGENT_NAME",
-  "description": "REPLACE: Workspace agent that surfaces the agent-skills library (via the .kiro/skills symlink) and enforces this project's Probity rules on every write/shell through the Kiro preToolUse shim.",
+  "description": "REPLACE: Workspace agent that surfaces the agent-skills library (copied into .kiro/skills) and enforces this project's Probity rules on every write/shell through the Kiro preToolUse shim.",
   "prompt": "You are the default agent for this workspace. Treat AGENTS.md as the highest-priority context after the user's direct instructions. Honor the mandatory skill-activation sequence injected on every user prompt before implementing. Probity enforces this project's spec-first / test-first workflow mechanically as a preToolUse hook.",
   "tools": [
     "*"
@@ -10,18 +10,79 @@
     "read": {
       "allowedPaths": [
         "./**"
+      ],
+      "deniedPaths": [
+        "./.env",
+        "./.env.*",
+        "./**/.env",
+        "./**/.env.*"
       ]
     },
     "write": {
       "allowedPaths": [
         "./**"
+      ],
+      "deniedPaths": [
+        "./.kiro/**",
+        "./**/.kiro/**",
+        "./.git",
+        "./.git/**",
+        "./probity.config.*",
+        "./**/probity.config.*"
       ]
     }
+  },
+  "permissions": {
+    "rules": [
+      {
+        "capability": "fs_read",
+        "match": [
+          "./**"
+        ],
+        "effect": "allow"
+      },
+      {
+        "capability": "fs_read",
+        "match": [
+          "./.env",
+          "./.env.*",
+          "./**/.env",
+          "./**/.env.*"
+        ],
+        "effect": "deny"
+      },
+      {
+        "capability": "fs_write",
+        "match": [
+          "./**"
+        ],
+        "effect": "allow"
+      },
+      {
+        "capability": "fs_write",
+        "match": [
+          "./.kiro/**",
+          "./**/.kiro/**",
+          "./.git",
+          "./.git/**",
+          "./probity.config.*",
+          "./**/probity.config.*"
+        ],
+        "effect": "deny"
+      },
+      {
+        "capability": "skill",
+        "match": [
+          "*"
+        ],
+        "effect": "allow"
+      }
+    ]
   },
   "resources": [
     "file://AGENTS.md",
     "file://docs/GLOSSARY.md",
-    "skill://.kiro/skills/**/SKILL.md"
+    "skill://.kiro/skills/*/SKILL.md"
   ],
   "hooks": {
     "userPromptSubmit": [
