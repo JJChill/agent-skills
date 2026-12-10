@@ -9,7 +9,7 @@ const fs   = require('node:fs');
 const os   = require('node:os');
 const path = require('node:path');
 
-const { lintSkillContent, lintSkillLayout, topLevelFrontmatterKeys, parseFrontmatter, frontmatterYamlErrors, lintPersonaContent } = require('./skill-lint.js');
+const { lintSkillContent, lintSkillLayout, topLevelFrontmatterKeys, parseFrontmatter, frontmatterYamlErrors, lintPersonaContent, parseAlwaysOnRules, alwaysOnSkills } = require('./skill-lint.js');
 
 const KNOWN = new Set(['alpha', 'beta']);
 
@@ -759,4 +759,40 @@ test('persona: a heading inside a fenced example after Composition is not a late
 test('persona: the Composition heading match is case-insensitive and tolerates trailing spaces', () => {
   const body = '# Persona\n\n## composition   \n\n- **Invoke via:** `/ship`.\n';
   assert.deepEqual(lintPersonaContent('code-reviewer', personaFile({ body })).errors, []);
+});
+
+// ─── Always-On Rules ─────────────────────────────────────────────────────────
+
+function alwaysOnSkill(name, section) {
+  return withAllSections(VALID_FRONTMATTER.replace('name: alpha', `name: ${name}`))
+    .replace('## When to Use', `${section}## When to Use`);
+}
+
+test('a skill the AGENTS.md template is generated from must have an Always-On Rules section', () => {
+  const name = alwaysOnSkills()[0];
+  const { errors } = lintSkillContent(name, alwaysOnSkill(name, ''), new Set([name]));
+  assert.ok(errors.some((e) => /Missing ## Always-On Rules section/.test(e)), errors.join('\n'));
+});
+
+test('a listed skill with a well-formed section passes', () => {
+  const name = alwaysOnSkills()[0];
+  const { errors } = lintSkillContent(name, alwaysOnSkill(name, '## Always-On Rules\n\n- One.\n- Two,\n  wrapped.\n\n'), new Set([name]));
+  assert.deepEqual(errors, []);
+});
+
+test('an Always-On Rules section with 9 bullets is rejected', () => {
+  const bullets = Array.from({ length: 9 }, (_, i) => `- Rule ${i}.`).join('\n');
+  const { errors } = lintSkillContent('alpha', alwaysOnSkill('alpha', `## Always-On Rules\n\n${bullets}\n\n`), KNOWN);
+  assert.ok(errors.includes('## Always-On Rules has 9 bullets; the limit is 8'), errors.join('\n'));
+});
+
+test('an Always-On Rules section may hold only bullets', () => {
+  const { errors } = lintSkillContent('alpha', alwaysOnSkill('alpha', '## Always-On Rules\n\nSome prose.\n- One.\n\n'), KNOWN);
+  assert.ok(errors.some((e) => /may hold only "- " bullets; line \d+ is not one: "Some prose\."/.test(e)), errors.join('\n'));
+});
+
+test('parseAlwaysOnRules joins wrapped bullets, ignores fenced headings and handles CRLF', () => {
+  const content = '```\n## Always-On Rules\n```\n## Always-On Rules\r\n\r\n- One,\r\n  wrapped.\r\n- Two.\r\n\r\n## Next\r\n- Not a rule.\r\n';
+  assert.deepEqual(parseAlwaysOnRules(content), { found: true, bullets: ['One, wrapped.', 'Two.'], errors: [] });
+  assert.deepEqual(parseAlwaysOnRules('## Overview\n'), { found: false, bullets: [], errors: [] });
 });
