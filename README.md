@@ -273,6 +273,8 @@ Keep `probity.config.ts` at the project root: Probity discovers it by searching 
 
 If the project will use the glossary or spec-parity rules, seed the files they read: copy `node_modules/@jjchill/probity-rules/GLOSSARY.template.md` to `docs/GLOSSARY.md`, and create `docs/specs/` for feature files. Both degrade gracefully while absent, but the Kotlin Multiplatform and Swift presets are built around them.
 
+Give every agent session the skills' always-on rules: copy `node_modules/@jjchill/probity-rules/AGENTS.template.md` to `AGENTS.md`, or, if the project already has one, paste in the template's block from `<!-- agent-skills:begin -->` to `<!-- agent-skills:end -->`. The block lists the rules Probity enforces, as the skills state them, so an agent meets them before it meets a denial. Claude Code reads `AGENTS.md` only when `CLAUDE.md` imports it, so add the line `@AGENTS.md` to `CLAUDE.md` (create the file if there is none; in a `.claude/CLAUDE.md` the line is `@../AGENTS.md`, since an import resolves from the file that holds it). Any other `@path` in `AGENTS.md` then becomes an import too. Kiro agents built from the package's agent template already list `file://AGENTS.md`.
+
 **3. Edit the config for this project.** The thin template calls the preset's rule factory (`jsRuleEntries`, `kotlinRuleEntries`, `kmpRuleEntries`, or `swiftRuleEntries`) with an options object — that options object, not the package internals, is what you edit. The presets describe a *typical* layout and **will not match yours as-is**. Open `probity.config.ts` and set its factory options to change, at minimum:
 
 - **Core-purity globs.** Point them at the project's domain, use-case, and port code only. Adapters, DI modules, composition roots, and UI must *not* match, or the boundary rule blocks work those files are supposed to do.
@@ -330,9 +332,9 @@ AI-validated rules reuse the agent's own authentication through the vendor SDK. 
 
 **6. Prove a gate fires.** Start a fresh agent session in the project and ask it to add a small production function under a core path with no test. The write must be blocked with a Probity message naming the TDD rule. Then ask it to `git commit` without running the tests; the commit must be blocked by the green-run gate. If either action goes through, the hook is not wired or the globs do not claim that path. Go back to step 4.
 
-**7. Commit the setup.** `package.json`, the lockfile, `probity.config.ts`, the hook settings, and any glossary or baseline files belong in the target repo. Enforcement that lives on one machine is not enforcement.
+**7. Commit the setup.** `package.json`, the lockfile, `probity.config.ts`, the hook settings, `AGENTS.md`, `CLAUDE.md`, and any glossary or baseline files belong in the target repo. Enforcement that lives on one machine is not enforcement.
 
-**Updating.** Once this is set up, keep it current with `/probity-update` instead of re-running these steps by hand. It upgrades the `@jjchill/probity-rules` package, proposes config migrations for anything the new version wires that your `probity.config.ts` doesn't yet, refreshes the Kiro shim files if the project uses Kiro, and re-verifies scoping.
+**Updating.** Once this is set up, keep it current with `/probity-update` instead of re-running these steps by hand. It upgrades the `@jjchill/probity-rules` package, proposes config migrations for anything the new version wires that your `probity.config.ts` doesn't yet, refreshes the Kiro shim files if the project uses Kiro, refreshes the agent-skills block in `AGENTS.md`, and re-verifies scoping.
 
 ### Install checklist
 
@@ -345,7 +347,8 @@ An install of this pack is complete when all of the following are true in the ta
 - [ ] `npx probity-scope-report` runs clean (no dead scopes, no mis-claimed layers)
 - [ ] PreToolUse hook wired for the agent (plugin or settings file), anchored to the project directory
 - [ ] A deliberate violation was blocked in a live session (step 6)
-- [ ] Config, package.json, lockfile, and hook settings committed to the repo
+- [ ] `AGENTS.md` holds the agent-skills block from `AGENTS.template.md`, and `CLAUDE.md` imports it with `@AGENTS.md`
+- [ ] Config, package.json, lockfile, hook settings, `AGENTS.md` and `CLAUDE.md` committed to the repo
 - [ ] If the agent in use is one Probity cannot hook (Cursor, Gemini CLI, Windsurf, ...), that limitation is written into the project's agent instructions
 
 ---
