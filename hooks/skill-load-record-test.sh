@@ -1,0 +1,115 @@
+#!/bin/bash
+# skill-load-record-test.sh - Tests for the skill-load record hook
+
+set -euo pipefail
+
+script="$PWD/hooks/skill-load-record.sh"
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "$tmp_dir"' EXIT
+
+state="$tmp_dir/state"
+record="$state/agent-skills/skill-loads.jsonl"
+repo="$tmp_dir/repo"
+mkdir -p "$repo/sub"
+git -C "$repo" init -q
+
+fail() { echo "FAIL: $1" >&2; exit 1; }
+
+# Runs the hook with $1 as stdin; fails on any stdout or a non-zero exit.
+run() {
+  local out
+  out=$(printf '%s' "$1" | (umask 022; XDG_STATE_HOME="$state" bash "$script")) || fail "hook exited non-zero for: $1"
+  [ -z "$out" ] || fail "hook printed output: $out"
+}
+
+lines() { if [ -f "$record" ]; then wc -l < "$record" | tr -d ' '; else echo 0; fi; }
+
+skill_payload="{\"hook_event_name\":\"PostToolUse\",\"session_id\":\"s1\",\"cwd\":\"$repo/sub\",\"tool_name\":\"Skill\",\"tool_input\":{\"skill\":\"agent-skills:test-driven-development\",\"args\":\"\"}}"
+typed_payload="{\"hook_event_name\":\"UserPromptSubmit\",\"session_id\":\"s2\",\"cwd\":\"$repo\",\"prompt\":\"/agent-skills:spec a login page\"}"
+
+# A Skill tool call is recorded with its name and the git top level.
+run "$skill_payload"
+[ "$(lines)" = 1 ] || fail "Skill call not recorded"
+jq -e --arg wt "$(git -C "$repo" rev-parse --show-toplevel)" '
+  .skill == "agent-skills:test-driven-development" and .via == "skill-tool"
+  and .harness == "claude-code" and .session == "s1" and .worktree == $wt
+  and (.time | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T"))' "$record" >/dev/null \
+  || fail "Skill record fields wrong: $(cat "$record")"
+
+# A typed slash command is recorded as a typed command.
+run "$typed_payload"
+[ "$(lines)" = 2 ] || fail "typed command not recorded"
+tail -n 1 "$record" | jq -e '.skill == "agent-skills:spec" and .via == "typed-command" and .session == "s2"' >/dev/null \
+  || fail "typed command record wrong: $(tail -n 1 "$record")"
+
+# Created as 0700 / 0600 even under a permissive umask (the runs above use 022).
+[ "$(stat -f %Lp "$state/agent-skills" 2>/dev/null || stat -c %a "$state/agent-skills")" = 700 ] \
+  || fail "record directory is not 0700"
+[ "$(stat -f %Lp "$record" 2>/dev/null || stat -c %a "$record")" = 600 ] \
+  || fail "record file is not 0600"
+
+# A plugin command or skill typed without the prefix is stored with it.
+prompt() { printf '{"hook_event_name":"UserPromptSubmit","session_id":"s3","cwd":"/","prompt":"%s"}' "$1"; }
+run "$(prompt '/spec a login page')"
+run "$(prompt '/test-driven-development')"
+[ "$(lines)" = 4 ] || fail "unprefixed plugin command or skill not recorded"
+tail -n 2 "$record" | jq -se '.[0].skill == "agent-skills:spec" and .[1].skill == "agent-skills:test-driven-development"
+  and all(.[]; .via == "typed-command")' >/dev/null || fail "unprefixed names not stored with the prefix: $(tail -n 2 "$record")"
+
+# Slash words that are not this plugin's commands or skills.
+run "$(prompt '/tmp is full, why?')"
+run "$(prompt '/model')"
+run "$(prompt '/agent-skills:no-such-skill')"
+run "$(prompt '/other-plugin:spec')"
+run "$(prompt '/agent-skills:..')"
+run "$(prompt '/hooks')"
+[ "$(lines)" = 4 ] || fail "a slash word that is not a plugin command was recorded: $(tail -n 1 "$record")"
+
+# Not skill loads: another tool, a plain prompt, a prompt that starts
+# with a path, malformed input, an empty skill name.
+run '{"hook_event_name":"PostToolUse","session_id":"s","cwd":"/","tool_name":"Bash","tool_input":{"command":"ls"}}'
+run '{"hook_event_name":"UserPromptSubmit","session_id":"s","cwd":"/","prompt":"please run /agent-skills:spec"}'
+run '{"hook_event_name":"UserPromptSubmit","session_id":"s","cwd":"/","prompt":"/Users/me/file.txt is broken"}'
+run '{"hook_event_name":"PostToolUse","tool_name":"Skill","tool_input":{"skill":""}}'
+run 'not json'
+run ''
+[ "$(lines)" = 4 ] || fail "a non-load was recorded: $(cat "$record")"
+
+# AGENT_SKILLS_SKILL_LOADS=off turns recording off.
+out=$(printf '%s' "$skill_payload" | AGENT_SKILLS_SKILL_LOADS=off XDG_STATE_HOME="$state" bash "$script")
+[ -z "$out" ] && [ "$(lines)" = 4 ] || fail "recording not turned off"
+
+# Without jq the hook records nothing and still exits 0 silently.
+nojq="$tmp_dir/nojq-bin"
+mkdir -p "$nojq"
+for tool in cat git date mkdir; do ln -s "$(command -v "$tool")" "$nojq/$tool"; done
+out=$(printf '%s' "$skill_payload" | PATH="$nojq" XDG_STATE_HOME="$state" "$(command -v bash)" "$script") \
+  || fail "hook exited non-zero without jq"
+[ -z "$out" ] && [ "$(lines)" = 4 ] || fail "hook recorded or printed without jq"
+
+# A symlink at the record path is not followed.
+other="$tmp_dir/other-state"
+mkdir -p "$other/agent-skills"
+target="$tmp_dir/target.txt"
+: > "$target"
+ln -s "$target" "$other/agent-skills/skill-loads.jsonl"
+out=$(printf '%s' "$skill_payload" | XDG_STATE_HOME="$other" bash "$script") || fail "hook failed on symlink"
+[ -z "$out" ] && [ ! -s "$target" ] || fail "hook wrote through a symlink"
+
+# A FIFO at the record path neither blocks the hook nor receives a line.
+fifo_state="$tmp_dir/fifo-state"
+mkdir -p "$fifo_state/agent-skills"
+mkfifo "$fifo_state/agent-skills/skill-loads.jsonl"
+printf '%s' "$skill_payload" | XDG_STATE_HOME="$fifo_state" bash "$script" &
+pid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  kill -0 "$pid" 2>/dev/null || break
+  sleep 0.1
+done
+if kill -0 "$pid" 2>/dev/null; then
+  kill "$pid" 2>/dev/null || true
+  fail "hook blocked on a FIFO at the record path"
+fi
+wait "$pid" || fail "hook exited non-zero on a FIFO"
+
+echo "skill-load record OK"
