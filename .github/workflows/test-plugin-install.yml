@@ -1,7 +1,11 @@
 name: Test Plugin Installation
 
 on:
+  # Pushes to main only: a pull request's branch is tested by its
+  # pull_request run, so a branch pushed without a pull request, or a
+  # tag, gets no run.
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -97,13 +101,15 @@ jobs:
         run: node --test scripts/validate-artifact-paths-test.js
 
   # Ubuntu coverage stays in the existing jobs above, preserving their check names.
+  # No macOS leg: queued macOS jobs were often cancelled without a runner, and
+  # validate and test-install, which need this job, were then skipped.
   validate-platforms:
     name: Validate tooling (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [windows-latest]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -157,7 +163,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS runners are scarce, so the macOS leg runs only for a push to
+        # main; pull requests and manual runs get the Ubuntu leg.
+        os: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     # The hooks run under whatever bash the host has, and versions disagree:
     # bash 5.2 corrupted protected blocks on Linux while macOS stayed clean
     # (7b31a90). On macOS, put /bin first so the suites run under the stock
