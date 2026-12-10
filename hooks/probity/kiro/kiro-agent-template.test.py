@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Pins the permission rules in kiro-agent.template.json (issue #261).
+"""Pins the permissions in kiro-agent.template.json (issue #261).
 
 Run: python3 hooks/probity/kiro/kiro-agent-template.test.py
 
 kiro-cli 3.x loads a skill through a `load_resource` call that a
 non-interactive run refuses unless a `skill` allow rule exists. It also
-rewrites an agent file that has no `permissions` into its V3 format,
-turning `toolsSettings` allowedPaths into fs_read/fs_write rules, but
-leaves a file that has `permissions` as it is. So the template carries
-all three rules itself, or adding the skill rule loses the read and
-write rules.
+converts `toolsSettings` into permission rules only for an agent file
+with no `permissions`, so the template writes those rules out itself.
+The test pins the exact rule list, so a widened or extra rule fails as
+well as a missing one, and checks the rules still mirror `toolsSettings`.
 """
 import json
 import pathlib
@@ -18,32 +17,58 @@ _HERE = pathlib.Path(__file__).resolve().parent
 failures = []
 
 
-def check(name, condition):
+def check(name, condition, detail=""):
     print(f"  {'ok' if condition else 'FAIL'}: {name}")
     if not condition:
         failures.append(name)
+        if detail:
+            print(f"    {detail}")
 
+
+READ_ALLOWED = ["./**"]
+READ_DENIED = ["./.env", "./.env.*", "./**/.env", "./**/.env.*"]
+WRITE_ALLOWED = ["./**"]
+# The hooks that judge the agent, its own agent file, git hooks and the
+# Probity config: an agent must not be able to rewrite them.
+WRITE_DENIED = [
+    "./.kiro/**",
+    "./**/.kiro/**",
+    "./.git",
+    "./.git/**",
+    "./probity.config.*",
+    "./**/probity.config.*",
+]
+
+EXPECTED_RULES = [
+    {"capability": "fs_read", "match": READ_ALLOWED, "effect": "allow"},
+    {"capability": "fs_read", "match": READ_DENIED, "effect": "deny"},
+    {"capability": "fs_write", "match": WRITE_ALLOWED, "effect": "allow"},
+    {"capability": "fs_write", "match": WRITE_DENIED, "effect": "deny"},
+    {"capability": "skill", "match": ["*"], "effect": "allow"},
+]
 
 agent = json.loads((_HERE / "kiro-agent.template.json").read_text())
-rules = agent.get("permissions", {}).get("rules", [])
+rules = agent.get("permissions", {}).get("rules")
+settings = agent.get("toolsSettings", {})
 
-
-def allows(capability, pattern):
-    return any(
-        r.get("capability") == capability
-        and r.get("effect") == "allow"
-        and pattern in r.get("match", [])
-        for r in rules
-    )
-
-
-check("a skill allow rule lets a headless run load skills", allows("skill", "*"))
-for tool, capability in (("read", "fs_read"), ("write", "fs_write")):
-    for path in agent.get("toolsSettings", {}).get(tool, {}).get("allowedPaths", []):
-        check(f"{tool} allowedPaths {path} has a matching {capability} rule", allows(capability, path))
 check(
-    "skills come from .kiro/skills",
-    "skill://.kiro/skills/**/SKILL.md" in agent.get("resources", []),
+    "permissions.rules are exactly the intended rules",
+    rules == EXPECTED_RULES,
+    f"got {json.dumps(rules)}",
+)
+check(
+    "toolsSettings.read is what the fs_read rules mirror",
+    settings.get("read") == {"allowedPaths": READ_ALLOWED, "deniedPaths": READ_DENIED},
+    f"got {json.dumps(settings.get('read'))}",
+)
+check(
+    "toolsSettings.write is what the fs_write rules mirror",
+    settings.get("write") == {"allowedPaths": WRITE_ALLOWED, "deniedPaths": WRITE_DENIED},
+    f"got {json.dumps(settings.get('write'))}",
+)
+check(
+    "skills come from one level below .kiro/skills, no deeper",
+    [r for r in agent.get("resources", []) if r.startswith("skill://")] == ["skill://.kiro/skills/*/SKILL.md"],
 )
 
 if failures:
