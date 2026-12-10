@@ -478,6 +478,16 @@ function lintSkillContent(dirName, content, knownSkills) {
   if (ALWAYS_ON_SKILLS.includes(dirName) && !alwaysOn.found) {
     errors.push(`Missing ${ALWAYS_ON_HEADING} section (hooks/probity/AGENTS.template.md is generated from it)`);
   }
+  if (alwaysOn.found && !ALWAYS_ON_SKILLS.includes(dirName)) {
+    warnings.push(`${ALWAYS_ON_HEADING} is collected only from skills listed in ALWAYS_ON_SKILLS (scripts/lib/skill-lint.js); this one is ignored`);
+  }
+  if (alwaysOn.found) {
+    const headings = stripFencedCodeBlocks(content).match(/^## .*$/gm) || [];
+    const at = headings.findIndex((h) => h.trimEnd() === ALWAYS_ON_HEADING);
+    if (at > 0 && headings[at - 1].trimEnd() !== '## Overview') {
+      errors.push(`${ALWAYS_ON_HEADING} must come right after ## Overview, not after ${headings[at - 1].trimEnd()}`);
+    }
+  }
   errors.push(...alwaysOn.errors);
 
   // ── Context budget ───────────────────────────────────────────────────────
@@ -635,6 +645,12 @@ function parseAlwaysOnRules(content) {
     if (/^- \S/.test(line)) bullets.push(line.slice(2).trim());
     else if (/^\s+\S/.test(line) && bullets.length) bullets[bullets.length - 1] += ` ${line.trim()}`;
     else errors.push(`${ALWAYS_ON_HEADING} may hold only "- " bullets; line ${i + 1} is not one: "${line.trim().slice(0, 60)}"`);
+  }
+  // The bullets become always-loaded instructions in other projects' AGENTS.md:
+  // an HTML comment is hidden from readers, and an @path is a Claude Code import.
+  for (const bullet of bullets) {
+    if (/<!--|-->/.test(bullet)) errors.push(`${ALWAYS_ON_HEADING} bullet holds an HTML comment or marker: "${bullet.slice(0, 60)}"`);
+    if (/(^|\s)@\S/.test(bullet)) errors.push(`${ALWAYS_ON_HEADING} bullet holds an @ import (Claude Code would load that file): "${bullet.slice(0, 60)}"`);
   }
   if (bullets.length === 0) errors.push(`${ALWAYS_ON_HEADING} has no bullets`);
   if (bullets.length > MAX_ALWAYS_ON_BULLETS) {

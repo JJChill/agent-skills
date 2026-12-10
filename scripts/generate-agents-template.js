@@ -66,7 +66,13 @@ function build(skills = alwaysOnSkills()) {
     sections.push(`### ${skill}\n\n${rules.bullets.map((bullet) => `- ${bullet}`).join('\n')}`);
   }
 
-  const text = frame.replace(PLACEHOLDER, sections.join('\n\n'));
+  // split/join, not replace: a replacement string would expand $$, $& and $'
+  // in a bullet, and $' would paste the end marker into the block.
+  const text = frame.split(PLACEHOLDER).join(sections.join('\n\n'));
+  if (once(text, BEGIN) === -1 || once(text, END) === -1) {
+    errors.push(`the generated template must hold ${BEGIN} and ${END} exactly once each; a skill's rules added another`);
+    return { text: null, lines: 0, words: 0, errors };
+  }
   const block = text.slice(text.indexOf(BEGIN), text.indexOf(END) + END.length);
   const lines = block.split('\n').length;
   const words = block.replace(/<!--[\s\S]*?-->/g, ' ').split(/\s+/).filter(Boolean).length;
@@ -80,7 +86,7 @@ function main(args = process.argv.slice(2)) {
   let out = DEFAULT_OUT;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--check') check = true;
-    else if (args[i] === '--out' && args[i + 1]) out = path.resolve(args[++i]);
+    else if (args[i] === '--out' && args[i + 1] && !args[i + 1].startsWith('--')) out = path.resolve(args[++i]);
     else {
       console.error(args[i] === '--out' ? '--out needs a path' : `Unknown argument: ${args[i]}`);
       return 1;
