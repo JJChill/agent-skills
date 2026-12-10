@@ -46,7 +46,7 @@ async function assertAllowed(command: string) {
 
 test('blocks the #79 Kiro case: a python heredoc writing a file named by a shell variable', async () => {
   const command = [
-    'f=sdk/anonyome/src/jvmMain/kotlin/com/anonyome/AnonyomePushReader.kt',
+    'f=sdk/platform/src/jvmMain/kotlin/com/example/PlatformPushReader.kt',
     `python3 - "$f" <<'EOF'`,
     'import sys',
     'p = sys.argv[1]',
@@ -54,7 +54,7 @@ test('blocks the #79 Kiro case: a python heredoc writing a file named by a shell
     "open(p, 'w').write(s.replace('!!', '?: return'))",
     'EOF',
   ].join('\n')
-  await assertBlocked(command, 'sdk/anonyome/src/jvmMain/kotlin/com/anonyome/AnonyomePushReader.kt')
+  await assertBlocked(command, 'sdk/platform/src/jvmMain/kotlin/com/example/PlatformPushReader.kt')
 })
 
 test('blocks redirection into a scoped file, including a heredoc', async () => {

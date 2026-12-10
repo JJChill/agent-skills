@@ -4,7 +4,7 @@
 #
 # Probity (github.com/nizos/probity) ships vendor adapters for
 # claude-code, codex, and github-copilot -- but not Kiro. This shim lets
-# the SAME probity.config.ts enforce the mysudovpn-ios workflow under Kiro
+# the SAME probity.config.ts enforce a consuming iOS project's workflow under Kiro
 # by translating between Kiro's hook contract and the claude-code one:
 #
 #   1. Kiro fires `preToolUse` with an event JSON on stdin:

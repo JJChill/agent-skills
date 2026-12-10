@@ -12,7 +12,7 @@ import { appendWholePromptRecord, sha256, type WholePromptRecordOptions } from '
  * always carries the whole file, and the judge prompts (Probity's
  * `enforceTdd` and this package's AI rules alike) hold it twice: the
  * current content and the pending content. A run of small edits to a
- * large file resent it every time; in mysudo-core-sdk the judge was a
+ * large file resent it every time; in a consuming project the judge was a
  * quarter of the agent's spend.
  *
  * The wrapper changes only what the judge is sent. The rule still sees
