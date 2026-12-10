@@ -41,6 +41,7 @@
     "ci/github-actions.yml",
     "ci/gitlab-ci.yml",
     "GLOSSARY.template.md",
+    "AGENTS.template.md",
     "README.md",
     "CHANGELOG.md"
   ],
