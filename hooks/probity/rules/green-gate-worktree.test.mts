@@ -134,7 +134,7 @@ const run = (command: string, output: string) => ({ kind: 'command' as const, co
 const edit = (path: string) => ({ kind: 'write' as const, path, content: '' })
 const historyOf = (...events: unknown[]) => ({ history: async () => events }) as unknown as RuleContext
 const GREEN = 'BUILD SUCCESSFUL in 4s'
-const RED = 'ExamplePushesTest FAILED\nBUILD FAILED in 3s'
+const RED = 'SamplePushesTest FAILED\nBUILD FAILED in 3s'
 
 test('a red run in another worktree does not judge this worktree\'s commit', async (t) => {
   const { a, b } = siblings(t)
@@ -142,7 +142,7 @@ test('a red run in another worktree does not judge this worktree\'s commit', asy
     edit(join(a, 'README.md')),
     run(`cd ${a} && ./gradlew test`, GREEN),
     edit(join(b, 'src/main/kotlin/App.kt')),
-    run(`cd ${b} && ./gradlew test --tests '*ExamplePushesTest*'`, RED),
+    run(`cd ${b} && ./gradlew test --tests '*SamplePushesTest*'`, RED),
   )
   const inA = await gate()({ kind: 'command', command: `cd ${a} && git commit -m docs` }, history)
   assert.equal(inA.kind, 'pass', inA.kind === 'violation' ? inA.reason : '')
