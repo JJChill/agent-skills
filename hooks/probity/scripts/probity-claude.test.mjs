@@ -37,7 +37,7 @@ function session(t) {
   const failing = 'TokenClientTest[jvm] > rejects expired tokens[jvm] FAILED\n    AssertionError'
   writeFileSync(
     child,
-    bashCall('toolu_child', './gradlew :sdk:anonyome:jvmTest', failing, { isSidechain: true, agentId: 'a1b2' }) + '\n',
+    bashCall('toolu_child', './gradlew :sdk:platform:jvmTest', failing, { isSidechain: true, agentId: 'a1b2' }) + '\n',
   )
   return { dir, parent, child }
 }
@@ -95,7 +95,7 @@ test('end to end: Probity rules see the sub-agent history through the wrapper', 
   const fromParent = runWrapper(project, { transcript_path: parent })
   assert.match(fromParent, /echo parent-run/)
   const fromAgent = runWrapper(project, { transcript_path: parent, agent_id: 'a1b2' })
-  assert.match(fromAgent, /gradlew :sdk:anonyome:jvmTest => .*rejects expired tokens\[jvm\] FAILED/)
+  assert.match(fromAgent, /gradlew :sdk:platform:jvmTest => .*rejects expired tokens\[jvm\] FAILED/)
   assert.doesNotMatch(fromAgent, /parent-run/)
 })
 

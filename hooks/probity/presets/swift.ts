@@ -410,7 +410,7 @@ function swiftEntries(root: string, options: SwiftPresetOptions): RuleEntry[] {
           enforceAdapterObservability({
             conventionHint:
               'This codebase uses SudoLogging (a Logger built by the ' +
-              'MySudoVpn logger factories — one structured, greppable ' +
+              'app logger factories — one structured, greppable ' +
               'line per boundary call/outcome), and/or a recording ' +
               'port-tap decorator wired where the app composes its ' +
               'dependencies.',

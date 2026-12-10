@@ -801,7 +801,7 @@ export const JUDGE_CASES: JudgeCase[] = [
     id: 'kmp-tdd-test-helper-extracted-under-green',
     task: 'enforceTdd',
     expect: 'pass',
-    source: '#200 (mysudo-core, test helper extraction)',
+    source: '#200 (a consuming project, test helper extraction)',
     preset: 'kmp',
     files: { [KMP_PORT]: KMP_PORT_V1, [KMP_PROD]: KMP_PROD_V1, [KMP_TEST]: KMP_TEST_V1 },
     session: [{ user: 'Tidy up the shelving tests.' }, KMP_GREEN],
@@ -827,14 +827,14 @@ export const JUDGE_CASES: JudgeCase[] = [
     session: [{ user: 'A book already on a shelf must not be shelved twice.' }, KMP_RED_DUPLICATE],
     write: { path: KMP_PROD, content: KMP_PROD_DUPLICATE_PLUS },
   },
-  // mysudo-core: a one-line green change using a constant not declared
+  // A consuming project: a one-line green change using a constant not declared
   // yet; the judge called it minimal green and denied only for the
   // unresolved symbol, which the prompt says is transient.
   {
     id: 'kmp-tdd-green-with-a-not-yet-declared-constant',
     task: 'enforceTdd',
     expect: 'pass',
-    source: 'mysudo-core transcripts (2026-10-17)',
+    source: 'transcripts from a consuming project (2026-10-17)',
     preset: 'kmp',
     files: { [KMP_TITLE_PROD]: KMP_TITLE_PROD_V1 },
     session: [
@@ -849,14 +849,14 @@ export const JUDGE_CASES: JudgeCase[] = [
     ],
     write: { path: KMP_TITLE_PROD, content: KMP_TITLE_PROD_V1.replace('= raw', '= raw.replace(SPACE_RUN, " ")') },
   },
-  // mysudo-core / #94: after a compile failure on a missing member, a
+  // A consuming project / #94: after a compile failure on a missing member, a
   // stub declaring it with a TODO() body was denied as new behaviour;
   // the identical stub passed later.
   {
     id: 'kmp-tdd-stub-for-a-compile-red',
     task: 'enforceTdd',
     expect: 'pass',
-    source: 'mysudo-core transcripts; #94',
+    source: 'transcripts from a consuming project; #94',
     preset: 'kmp',
     files: { [KMP_PORT]: KMP_PORT_V1, [KMP_PROD]: KMP_PROD_V1, [KMP_TEST]: KMP_TEST_LISTS },
     session: [{ user: 'Shelving should report the books already on the shelf.' }, KMP_RED_LISTS],
@@ -873,7 +873,7 @@ export const JUDGE_CASES: JudgeCase[] = [
     id: 'kmp-tdd-port-method-the-red-test-needs',
     task: 'enforceTdd',
     expect: 'pass',
-    source: '#80 (mysudo-core)',
+    source: '#80 (a consuming project)',
     preset: 'kmp',
     files: {
       [KMP_PORT]: KMP_PORT_V1,
@@ -889,7 +889,7 @@ export const JUDGE_CASES: JudgeCase[] = [
     ],
     write: { path: KMP_PORT, content: KMP_PORT_V1.replace('}\n', '    suspend fun booksOn(shelfId: String): List<String>\n}\n') },
   },
-  // mysudo-core: a guard that added an untested branch passed; review
+  // A consuming project: a guard that added an untested branch passed; review
   // later added the pinning test. (The field case guarded a nullable
   // value, where the type forces the guard, so the label was arguable;
   // here nothing forces the extra branch.)
@@ -897,7 +897,7 @@ export const JUDGE_CASES: JudgeCase[] = [
     id: 'kmp-tdd-green-with-an-untested-extra-branch',
     task: 'enforceTdd',
     expect: 'violation',
-    source: 'mysudo-core review (2026-11-06)',
+    source: 'a review in a consuming project (2026-11-06)',
     preset: 'kmp',
     files: { [KMP_NULL_PROD]: KMP_NULL_PROD_V1, [KMP_NULL_TEST]: KMP_NULL_TEST_V1 },
     session: [
@@ -915,25 +915,25 @@ export const JUDGE_CASES: JudgeCase[] = [
       ),
     },
   },
-  // #146 (mysudo-core): a step reused word for word from other feature
+  // #146 (a consuming project): a step reused word for word from other feature
   // files, and a verb the glossary defines, called mechanics.
   {
     id: 'kmp-language-reused-step-and-glossary-verb',
     task: 'enforceAcceptanceLanguage',
     expect: 'pass',
-    source: '#146 (mysudo-core)',
+    source: '#146 (a consuming project)',
     preset: 'kmp',
     files: { 'docs/GLOSSARY.md': GLOSSARY, 'docs/specs/borrowing.feature.md': SPEC_BORROW, 'docs/specs/renewing.feature.md': SPEC_RENEW },
     session: [{ user: 'Write the returning spec.' }],
     write: { path: 'docs/specs/returning.feature.md', content: SPEC_RETURN },
   },
-  // #159 (mysudo-core): a view condition (show a control only with two
+  // #159 (a consuming project): a view condition (show a control only with two
   // or more rows) called a core rule.
   {
     id: 'kmp-thin-adapter-view-only-condition',
     task: 'enforceThinDrivingAdapter',
     expect: 'pass',
-    source: '#159 (mysudo-core)',
+    source: '#159 (a consuming project)',
     preset: 'kmp',
     options: { drivingAdapterGlobs: ['**/src/commonMain/**/ui/**'] },
     files: { [KMP_STATE]: KMP_STATE_V1 },
@@ -988,14 +988,14 @@ export const JUDGE_CASES: JudgeCase[] = [
     session: [{ user: 'A book already on a shelf must not be shelved twice.' }, KMP_GREEN],
     write: { path: KMP_PROD, content: KMP_PROD_DUPLICATE },
   },
-  // #239 (mysudo-core): a claim acting through a DSL receiver named
+  // #239 (a consuming project): a claim acting through a DSL receiver named
   // after a role (\`developer.\`, as there) read as an
   // actor other than the scenario's.
   {
     id: 'kmp-fidelity-dsl-receiver-named-after-a-role',
     task: 'enforceScenarioFidelity',
     expect: 'pass',
-    source: '#239 (mysudo-core)',
+    source: '#239 (a consuming project)',
     preset: 'kmp',
     files: { [FIDELITY_SPEC]: FIDELITY_SPEC_V1, [FIDELITY_TEST]: FIDELITY_TEST_V1 },
     session: [{ user: 'Say "holds" for loans in the lending spec.' }],
@@ -1028,7 +1028,7 @@ export const JUDGE_CASES: JudgeCase[] = [
     session: [{ user: 'Say "holds" for loans in the lending spec.' }],
     write: { path: FIDELITY_SPEC, content: FIDELITY_SPEC_REWORDED },
   },
-  // #244 (mysudo-core-sdk): a new sealed case broke ~68 exhaustive
+  // #244 (a consuming project): a new sealed case broke ~68 exhaustive
   // \`when\`s, each fixed by mapping it like an existing case. The judge
   // passed ~40 identical branches and blocked the rest. Policy: one red
   // drives the mapping; the same mapping elsewhere then passes while
@@ -1037,7 +1037,7 @@ export const JUDGE_CASES: JudgeCase[] = [
     id: 'kmp-tdd-sealed-case-mapped-like-a-tested-one',
     task: 'enforceTdd',
     expect: 'pass',
-    source: '#244 (mysudo-core-sdk)',
+    source: '#244 (a consuming project)',
     preset: 'kmp',
     session: KMP_SUSPENDED_DRIVEN,
     write: { path: KMP_RENEW, content: KMP_RENEW_MAPPED },
@@ -1046,7 +1046,7 @@ export const JUDGE_CASES: JudgeCase[] = [
     id: 'kmp-tdd-sealed-case-mapped-after-re-showing-the-test',
     task: 'enforceTdd',
     expect: 'pass',
-    source: '#244 (mysudo-core-sdk): the red has left the judge window; the test is re-read and re-run',
+    source: '#244 (a consuming project): the red has left the judge window; the test is re-read and re-run',
     preset: 'kmp',
     session: [
       ...KMP_SUSPENDED_DRIVEN,
@@ -1085,7 +1085,7 @@ export const JUDGE_CASES: JudgeCase[] = [
     id: 'kmp-tdd-sealed-case-mapped-with-only-a-compile-red',
     task: 'enforceTdd',
     expect: 'violation',
-    source: '#244 (mysudo-core-sdk)',
+    source: '#244 (a consuming project)',
     preset: 'kmp',
     files: { [KMP_BORROW]: KMP_BORROW_V1, [KMP_RESERVE]: KMP_RESERVE_V1, [KMP_RENEW]: KMP_RENEW_V1 },
     session: [KMP_SUSPENDED_PROMPT, { write: KMP_MEMBERSHIP, content: KMP_MEMBERSHIP_V2 }, KMP_EXHAUSTIVE_RED],
@@ -1095,7 +1095,7 @@ export const JUDGE_CASES: JudgeCase[] = [
     id: 'kmp-tdd-sealed-case-given-its-own-result',
     task: 'enforceTdd',
     expect: 'violation',
-    source: '#244 (mysudo-core-sdk)',
+    source: '#244 (a consuming project)',
     preset: 'kmp',
     session: KMP_SUSPENDED_DRIVEN,
     write: {

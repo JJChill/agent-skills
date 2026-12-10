@@ -1,6 +1,6 @@
 // A Probity judge on kiro-cli, and a chain that falls back between
 // judges, so judged writes keep working when the Claude login's spend
-// limit is reached (requested from mysudo-core).
+// limit is reached (requested by a consuming project).
 import assert from 'node:assert/strict'
 import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'

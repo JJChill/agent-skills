@@ -110,7 +110,7 @@ const commit = { kind: 'command', command: 'git commit -m x' } as const
       listCommitFiles: () => commitFiles,
     })
     const unrelated = await rule(commit as any)
-    commitFiles = ['sdk/mysudo/src/jvmTest/kotlin/acceptance/SudosSpec.kt']
+    commitFiles = ['sdk/sample/src/jvmTest/kotlin/acceptance/SudosSpec.kt']
     const acceptanceTest = await rule(commit as any)
     commitFiles = ['specs']
     const specsPointer = await rule(commit as any)

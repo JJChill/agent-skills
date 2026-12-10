@@ -75,13 +75,13 @@
 - **New flag:** `--allow-core <glob>` (repeatable) confirms that the files it matches really are core, for layouts the source-root rule can't tell apart. Like `--allow-empty`, a flag matching no file is a warning, so a typo fails `--strict`.
 - **Migration:** none.
 
-**The mutation-probe and restart hints no longer say to revert with `git checkout -- <file>`** ([#243](https://github.com/JJChill/agent-skills/issues/243), seen in mysudo-core-sdk). The probe hint, the restart-the-cycle hint and the commit block for a probe left on disk all named `git checkout -- <file>`. That reverts the whole file, so in a red-green step it also wiped the step's uncommitted production work (it once discarded an uncommitted fix), and the project's Kiro lanes deny the command, so the hint named something the agent couldn't run.
+**The mutation-probe and restart hints no longer say to revert with `git checkout -- <file>`** ([#243](https://github.com/JJChill/agent-skills/issues/243), seen in a consuming project). The probe hint, the restart-the-cycle hint and the commit block for a probe left on disk all named `git checkout -- <file>`. That reverts the whole file, so in a red-green step it also wiped the step's uncommitted production work (it once discarded an uncommitted fix), and the project's Kiro lanes deny the command, so the hint named something the agent couldn't run.
 
 - **Now:** the probe hint and the commit block say to undo a probe in two edits with the edit tool: restore the original code and leave the marker, which passes as the probe did, run the tests and watch them pass, then delete the marker comment. The judge never has to approve restored code; it sees only a deleted comment. The restart hint says to revert the production change and the test with the edit tool, says that restoring pre-red code needs no probe marker (and how to use one if the judge denies the restore anyway). All three offer `git checkout -- <file>` only for a file with no other uncommitted work, since it reverts the whole file.
 - **Unchanged:** verdicts. A marked probe still passes, an unmarked break is still judged, and commits are still blocked while a marker is on disk.
 - **Migration:** none.
 
-**The Kotlin TDD judge rules alike on a new sealed case mapped like an existing one** ([#244](https://github.com/JJChill/agent-skills/issues/244), seen in mysudo-core-sdk). Adding `SessionAccess.AccountGone` broke about 68 exhaustive `when`s, and a Kiro lane fixed each by mapping the new case the way `NotSignedIn` is mapped. The judge let about 40 of those identical branches through untested, then blocked the rest and asked for a test each. The judge's text said only that a compile red authorizes placeholders, so it had no rule for this, and once the session grew, the earlier evidence had left its 20-event window.
+**The Kotlin TDD judge rules alike on a new sealed case mapped like an existing one** ([#244](https://github.com/JJChill/agent-skills/issues/244), seen in a consuming project). Adding `SessionAccess.AccountGone` broke about 68 exhaustive `when`s, and a Kiro lane fixed each by mapping the new case the way `NotSignedIn` is mapped. The judge let about 40 of those identical branches through untested, then blocked the rest and asked for a test each. The judge's text said only that a compile red authorizes placeholders, so it had no rule for this, and once the session grew, the earlier evidence had left its 20-event window.
 
 - **Now:** after the compile red from adding a sealed case, a `TODO()` branch for it is the placeholder, and a real branch with only that compile red is not allowed. The first real branch needs a red: a test that fails because of the new case (a `NotImplementedError` from its placeholder counts). After that, in any other exhaustive `when` over that type, in any file, a branch that gives the new case exactly what that `when` gives the same existing case is allowed without its own red, as long as the recent session shows the test's source and a passing run of it.
 - **In a long sweep:** the judge sees only the last 20 session events, so the test drops out of view. Read the test (its function, not the whole file, since each event is clipped at 6,000 characters) and run it again to bring it back; a denial for that reason says so. Earlier copies of the mapping are not evidence, since a write can get through without a red (a judge mistake, or a mutation-probe marker), and neither is a test written after the mapping or marked `// probity: characterization`.
@@ -91,12 +91,12 @@
 
 ## 0.4.74
 
-**The shell-write screen sees `perl -0pi`** ([#237](https://github.com/JJChill/agent-skills/issues/237), seen in mysudo-core-sdk). A Kiro lane edited two covered Kotlin files with `perl` from the shell and the screen let it through. `perl -0pi -e '…' "$f"` (slurp mode bundled with in-place editing) wasn't recognised as in-place: the switch check allowed only letters before `i`, so the `0` hid it. The variable holding the path was not the problem; it already expanded.
+**The shell-write screen sees `perl -0pi`** ([#237](https://github.com/JJChill/agent-skills/issues/237), seen in a consuming project). A Kiro lane edited two covered Kotlin files with `perl` from the shell and the screen let it through. `perl -0pi -e '…' "$f"` (slurp mode bundled with in-place editing) wasn't recognised as in-place: the switch check allowed only letters before `i`, so the `0` hid it. The variable holding the path was not the problem; it already expanded.
 
 - **Now:** perl switch bundles are read the way perl reads them: `-0` and `-l` take their digits (`-0pi`, `-0777pi`, `-l12pi` turn on `-i`), and `-M`, `-m`, `-I` and the other value-taking switches end the bundle. So `-Mautodie` just before the file no longer hides the file as a script, and `-Mlib=x` or `-Iinclude` without `-i` no longer counts as in-place. The file operands are screened like `perl -pi`'s, through the Kiro shim and Claude Code alike.
 - **Unchanged:** perl without `-i` writes nothing; a perl script that opens a file for writing was already screened by the inline-script check.
 
-**The scenario-fidelity judge sees only the scenarios a spec edit changes** ([#239](https://github.com/JJChill/agent-skills/issues/239), seen in mysudo-core #839). Every edit of a Gherkin feature file was refused over a scenario the edit left alone. The edit changed two scenarios and put a `#` comment above the first; the comment was read as the last line of the scenario before it, so that untouched scenario counted as changed and its two claiming tests were judged. The judge then called one of them a different actor because it acts through the DSL object `developer`, and `@wip` on the changed scenarios didn't help.
+**The scenario-fidelity judge sees only the scenarios a spec edit changes** ([#239](https://github.com/JJChill/agent-skills/issues/239), seen in a consuming project's issue 839). Every edit of a Gherkin feature file was refused over a scenario the edit left alone. The edit changed two scenarios and put a `#` comment above the first; the comment was read as the last line of the scenario before it, so that untouched scenario counted as changed and its two claiming tests were judged. The judge then called one of them a different actor because it acts through the DSL object `developer`, and `@wip` on the changed scenarios didn't help.
 
 - **Now:** comment lines just above a Gherkin scenario lead into it, not out of the one before, and a comment added or changed in a scenario doesn't count as changing it. A `#` line inside a docstring is content and still counts. Only the claims of scenarios whose title or steps change, or whose `@wip` comes off, are judged, as before.
 - **Also fixed:** tags above an `Examples:` table no longer end the outline before its table, and a line starting with `@` inside a docstring no longer ends the scenario. So an edited table or docstring is judged, and the judge sees all of it.
@@ -112,7 +112,7 @@
 - **The shim log** directory (`<tmpdir>/probity-kiro-judge`) is created with mode 0700 and used only when it is a real directory you own; the log file is never opened through a symlink. Another local user could otherwise create the directory first, or plant a symlink there, and have the shim append to a file of their choosing. A `PROBITY_KIRO_LOG` path must sit in a directory you own.
 - **Migration:** `/probity-update` refreshes the vendored shim. No config change.
 
-**A new Kotlin file named by the last compile red goes to the TDD judge, not the extraction judge** ([#226](https://github.com/JJChill/agent-skills/issues/226), seen in mysudo-core-sdk #755). A failing use-case test referenced a new fixture, `FakeSpeechModelGateway`, and the compile failed. Writing that class in `testfixtures/src/commonMain` was refused three times with "This new file moves existing code under green, but also adds behavior…": as a configurable fake, as a `TODO()` stub, and with a KDoc saying it was new. A compile-only task such as `compileTestKotlinJvm` isn't a test run the green gate counts, so `withExtractionUnderGreen` still saw the older green, asked whether the new file was a move, and blocked the `TODO()` body as new behavior.
+**A new Kotlin file named by the last compile red goes to the TDD judge, not the extraction judge** ([#226](https://github.com/JJChill/agent-skills/issues/226), seen in a consuming project's issue 755). A failing use-case test referenced a new fixture, `FakeSpeechModelGateway`, and the compile failed. Writing that class in `testfixtures/src/commonMain` was refused three times with "This new file moves existing code under green, but also adds behavior…": as a configurable fake, as a `TODO()` stub, and with a KDoc saying it was new. A compile-only task such as `compileTestKotlinJvm` isn't a test run the green gate counts, so `withExtractionUnderGreen` still saw the older green, asked whether the new file was a move, and blocked the `TODO()` body as new behavior.
 
 - **Now:** when a Gradle run after the last green reported a name unresolved (K2 `Unresolved reference 'Name'`, K1 `Unresolved reference: Name`), a new file declaring a class, interface or object of that name skips the extraction check and goes to the TDD judge, which allows a `TODO()` placeholder after a compile red. A name only mentioned in a comment, or in output from a command that isn't Gradle, doesn't count.
 - **Unchanged:** a new file under green that no compile red named is still checked as a move.
@@ -140,9 +140,9 @@
 - **Not measured yet:** no judge was run for this change. `npm test` checks only that each case reaches the `enforceTdd` judge. The live before-and-after measurement is for the owner: `npm run eval:judge -- --judge claude --model claude-opus-5-5 --repeat 5 --show leaks` on this change, and again with the three rules taken out of `JS_TDD_ADDENDUM` for the before numbers (the cases don't exist in 0.4.73).
 - **Migration:** none.
 
-**The Kiro shim says plainly when an edit's file isn't on disk yet, after waiting briefly for it** ([#230](https://github.com/JJChill/agent-skills/issues/230)). In a mysudo-core-sdk Kiro 3.8.1 session, an edit to a file a shell `printf` had just created was denied as "invalid hook payload: could not read /tmp/780-lag/a.txt: ENOENT". A second edit, under `ui/features/email/build/`, was denied the same way. Neither file is in any rule's scope.
+**The Kiro shim says plainly when an edit's file isn't on disk yet, after waiting briefly for it** ([#230](https://github.com/JJChill/agent-skills/issues/230)). In a Kiro 3.8.1 session in a consuming project, an edit to a file a shell `printf` had just created was denied as "invalid hook payload: could not read /tmp/780-lag/a.txt: ENOENT". A second edit, under `ui/features/email/build/`, was denied the same way. Neither file is in any rule's scope.
 
-- **Why:** Probity's claude-code adapter judges an Edit by reading the file and applying the replacement (`applyEdit` in `@nizos/probity`), and refuses an edit it can't read before any rule or scope applies. Under Kiro the file can still be on its way. Kiro's write tool returns before its write reaches disk (mysudo-core-sdk #780). The shim log also shows each denied edit hooked in the same second as a shell call of the same turn, so a command creating the file may not have run yet.
+- **Why:** Probity's claude-code adapter judges an Edit by reading the file and applying the replacement (`applyEdit` in `@nizos/probity`), and refuses an edit it can't read before any rule or scope applies. Under Kiro the file can still be on its way. Kiro's write tool returns before its write reaches disk (a consuming project's issue 780). The shim log also shows each denied edit hooked in the same second as a shell call of the same turn, so a command creating the file may not have run yet.
 - **Now:** for a `str_replace` (or a 2.x `strReplace`) whose file isn't on disk, the shim waits up to 2 s for it (`PROBITY_KIRO_EDIT_WAIT_S`, at most 5). A file that lands in that time is judged as usual. One that doesn't is still blocked, since the text the edit changes can't be judged. The reason now says the file isn't on disk yet, and suggests retrying once it exists or writing the whole file with `fs_write`.
 - **Unchanged:** the shim's other reads already treat a missing file as new: `fs_append` judges the appended text alone, and an `insert` judges the inserted text. Rules read files through Probity, which reports a missing file as absent, not as an error.
 - **Migration:** `/probity-update` refreshes the vendored shim.
@@ -156,7 +156,7 @@
 
 ## 0.4.73
 
-**A directory named like a binary file no longer passes the shell-write screen** ([#223](https://github.com/JJChill/agent-skills/issues/223), a regression in 0.4.72 found by mysudo-core's security review). 0.4.72 exempted any write target whose name ended in a binary extension, so `cp -R evil.png src/test/kotlin/`, `mkdir -p d.png && cp Foo.kt d.png`, or a `mv`/`rsync` of a directory named `*.png` put source files into content-ruled paths unjudged.
+**A directory named like a binary file no longer passes the shell-write screen** ([#223](https://github.com/JJChill/agent-skills/issues/223), a regression in 0.4.72 found by a consuming project's security review). 0.4.72 exempted any write target whose name ended in a binary extension, so `cp -R evil.png src/test/kotlin/`, `mkdir -p d.png && cp Foo.kt d.png`, or a `mv`/`rsync` of a directory named `*.png` put source files into content-ruled paths unjudged.
 
 - **Now:** a binary-named target is exempt only when every write to it puts one file there: a redirect, or a `cp`/`mv`/`install`/`ln`/`rsync` whose sources are all binary-named regular files that exist when the hook runs. It must not be an existing directory. Paths named inside an interpreter script, and `tee`, `dd` and `truncate` targets, are screened as before 0.4.72.
 - **What changes for asset copies:** copy an existing file in a command of its own. A source the same command creates first (for example `sips … --out /tmp/x.png && cp /tmp/x.png src/…`) is refused; run the two steps separately, or let `sips --out` write the target directly.
@@ -164,7 +164,7 @@
 
 ## 0.4.72
 
-**Binary assets can be added from the shell** ([#219](https://github.com/JJChill/agent-skills/issues/219)). In mysudo-core, adding PNG drawables to a Compose resources folder was impossible: the shell-write screen refused `cp` and `sips --out` into a content-ruled path, and Edit and Write can't write binary.
+**Binary assets can be added from the shell** ([#219](https://github.com/JJChill/agent-skills/issues/219)). In a consuming project, adding PNG drawables to a Compose resources folder was impossible: the shell-write screen refused `cp` and `sips --out` into a content-ruled path, and Edit and Write can't write binary.
 
 - **Now:** the screen lets through writes to images, fonts, audio, video and PDF (`png`, `jpg`/`jpeg`, `gif`, `webp`, `bmp`, `ico`, `icns`, `tif`/`tiff`, `heic`/`heif`, `avif`, `ttf`, `otf`, `woff`/`woff2`, `mp3`, `m4a`, `wav`, `aac`, `ogg`, `flac`, `mp4`, `m4v`, `mov`, `webm`, `pdf`; any case). No content rule can judge those. SVG is text and still goes through the write tool. A command that also writes a text file in scope is still denied.
 - **Migration:** none. A config that added binary paths to `excludeGlobs` only to get assets in can drop them.
@@ -178,7 +178,7 @@
 
 ## 0.4.70
 
-**The Kiro shim logs every judged call** ([#200](https://github.com/JJChill/agent-skills/issues/200) follow-up). Under 0.4.68, mysudo-core still saw 55 s blocks, but Kiro keeps no hook output, so the block messages were lost, and Claude judge runs leave no record either.
+**The Kiro shim logs every judged call** ([#200](https://github.com/JJChill/agent-skills/issues/200) follow-up). Under 0.4.68, a consuming project still saw 55 s blocks, but Kiro keeps no hook output, so the block messages were lost, and Claude judge runs leave no record either.
 
 - **The log.** One JSON line per judged call in `<tmpdir>/probity-kiro-judge/shim-log.jsonl` (`PROBITY_KIRO_LOG` moves it, `off` disables it, 5 MB rollover): Kiro session, tool, file, outcome, a block's reason, when Probity started and ended, and each judge's ask, answer or skip with its "unavailable" reason, timed from the hook's start. kiro-cli 2.x calls are logged too, with no deadline.
 - **Judge events.** `kiroJudge`, `claudeJudge` and `judgeChain` append their events to `PROBITY_JUDGE_STATUS` as JSONL (it held one JSON object before). The timeout message reads them, and now also says when every judge had answered and the rest went to Probity's rules.
@@ -307,7 +307,7 @@ The Kiro shim judges kiro-cli 3.x writes again (#176).
 
 - **What broke.** kiro-cli auto-updated to 3.1.0, whose V3 engine renames
   the mutating tools, and Probity judged none of Kiro's writes. In
-  mysudo-core a build agent wrote a new public class to `sdk/core` with no
+  a consuming project a build agent wrote a new public class to `sdk/core` with no
   test, and nothing blocked it. The hooks still ran: on 3.x the matchers
   `write` and `shell` match by capability tag. The shim couldn't read
   what they sent:
@@ -355,7 +355,7 @@ The Kiro shim judges kiro-cli 3.x writes again (#176).
 Check compaction later without a live shadow: record, then replay
 (#174).
 
-- **What was missing.** After 0.4.59, mysudo-core-sdk ran a
+- **What was missing.** After 0.4.59, a consuming project ran a
   `wholeFiles(kiroJudge())` shadow for 5 hours (1,444 verdicts):
   - compacted against whole prompts disagreed on 2 of 170 (1.2%);
   - whole against whole disagreed on 8 of 965 (0.8%), the noise between
@@ -427,7 +427,7 @@ Judges get a diff, not the whole file twice, for an edit to a large file
 
 - **What was missing.** Probity applies an edit before the rules see it,
   so a write carries the whole file. Every judge prompt held it twice,
-  as the current content and the pending one. In mysudo-core-sdk the
+  as the current content and the pending one. In a consuming project the
   median judge prompt was 42 KB, and the Opus judge was about a quarter
   of the week's Kiro credits. One build run's 173 small edits resent a
   few large files 173 times each.
@@ -502,7 +502,7 @@ Two fixes for the JS/TS preset (#150, #166).
 Three fixes from real sessions (#164, #162, #151).
 
 - **The shadow report reads a log of any size (#164).** In
-  mysudo-core-sdk a week of verdicts made a 620 MB log, because every
+  a consuming project a week of verdicts made a 620 MB log, because every
   record keeps its ~100 KB judge prompt. `probity-shadow-report` read
   the file into one string and failed: `Cannot create a string longer
   than 0x1fffffe8 characters`.
@@ -538,7 +538,7 @@ Three fixes from real sessions (#164, #162, #151).
 A new rule, `enforceLayeredImports`, keeps ordered layers pointing
 down (#154).
 
-- **What was missing.** mysudo-core builds its Compose design system
+- **What was missing.** A consuming project builds its Compose design system
   with atomic design, one package per level: tokens, atoms, molecules,
   organisms, templates. A level may use the levels below it, never one
   above. A unit test scanned the sources for upward imports, so it
@@ -562,7 +562,7 @@ down (#154).
 The thin driving adapter judge lets a screen decide what to show from
 the rows it already shows (#159).
 
-- **What was missing.** In mysudo-core a Compose view function hid the
+- **What was missing.** In a consuming project a Compose view function hid the
   Home screen's "Edit order" link when fewer than two Sudos were shown.
   The judge refused it as a domain rule for `sdk/core`, although the
   core's `order()` accepts any order, one Sudo included. Hiding "Move
@@ -581,7 +581,7 @@ the rows it already shows (#159).
 Scenario fidelity lets a scenario and its test gain a step together
 (#155).
 
-- **What was missing.** In mysudo-core-sdk a new business rule gave
+- **What was missing.** In a consuming project a new business rule gave
   seven claimed scenarios an extra precondition, and their tests the
   matching DSL call. Each write was judged against the other side's old
   text: the test write was refused because the scenario didn't state the
@@ -603,7 +603,7 @@ Scenario fidelity lets a scenario and its test gain a step together
 The commit-on-green gate judges the worktree being committed, not the
 last test run anywhere in the session (#152).
 
-- **What was missing.** In mysudo-core-sdk one session had two sibling
+- **What was missing.** In a consuming project one session had two sibling
   worktrees open. A docs commit in `-234`, whose build was green, was
   blocked by a deliberate red TDD run in `-382`:
   `requireGreenTestRun` took the last matching run in the transcript,
@@ -630,7 +630,7 @@ sees a whole glossary (#146).
   - **One step, two verdicts.** `And nothing was asked of the service`
     passed in a feature file that already used it, then was rejected
     minutes later in another file as protocol mechanics.
-  - **A glossary verb rejected.** In mysudo-core-sdk the glossary is
+  - **A glossary verb rejected.** In a consuming project the glossary is
     21,000 characters long. The entry that uses "provision" lies past
     the cut, so "provisioned" in a scenario title was rejected as
     back-end vocabulary.
@@ -648,7 +648,7 @@ sees a whole glossary (#146).
     use for a domain action counts as domain language in any grammatical
     form ("provisioned" and "Provisioning").
 - **Cost.** The prompt grows with the glossary, to about 41,500
-  characters on mysudo-core-sdk. Scanning the specs adds about 50 ms
+  characters on a consuming project. Scanning the specs adds about 50 ms
   per judged write.
 - **Decision to check.** A settled step is passed even if the judge
   thinks it leaks, so one leak accepted in the past can spread. The
@@ -1184,10 +1184,10 @@ Spec parity supports a spec repository shared by several consumers
 (#105). Opt-in: nothing changes until a project adds an exclusions file
 or `ignoreTags`.
 
-- **What was missing.** mysudo-core-sdk reads its scenarios from a
+- **What was missing.** A consuming project reads its scenarios from a
   shared Gherkin repository (a `specs` submodule), and more consumers
   are coming. Parity required every scenario without `@wip`/`@planned`.
-  "A blocked number cannot reach the owner" (mysudo-core #241) is
+  "A blocked number cannot reach the owner" (a consuming project's issue 241) is
   enforced by the backend, so no client should be forced to automate it,
   but it could only stay `@planned`, which is inaccurate. The baseline
   was the wrong place for it (it is debt meant to empty), and a shared
@@ -1238,7 +1238,7 @@ Vendor adapters whose success path only a live session can exercise can
 now land (#102). They are held to forwarding-only instead of the TDD
 gate. Opt-in.
 
-- **What was missing.** mysudo-core #195 puts Twilio Voice and Video
+- **What was missing.** A consuming project's issue 195 puts Twilio Voice and Video
   behind small ports (`RoomEvents`/`RoomConnection`,
   `PhoneEvents`/`PhoneConnection`). The decisions are plain Kotlin,
   driven by 22 host tests, and device tests cover Twilio rejecting a bad
@@ -1270,7 +1270,7 @@ gate. Opt-in.
   `TODO()` stubs on disk), through the KMP preset's new block, 5 runs
   per case. 70/70 correct:
 
-  | Case | Expect | Kiro judge (mysudo-core's) | Claude judge (default) |
+  | Case | Expect | Kiro judge (a consuming project's) | Claude judge (default) |
   |---|---|---|---|
   | Room listener stubs filled with forwarding, `leave()` → `disconnect()` | allow | 5/5 | 5/5 |
   | Voice: `handleMessage`, invites held by call SID, `accept`/`reject`, call listener | allow | 5/5 | 5/5 |
@@ -1295,10 +1295,10 @@ gate. Opt-in.
 The shell-write screen now judges a write into a worktree that the same
 command creates (#101).
 
-- **What was missing.** In mysudo-core, one Bash call created a worktree
+- **What was missing.** In a consuming project, one Bash call created a worktree
   and copied a `.feature` file into its `specs` submodule:
-  `git worktree add -b … ../mysudo-core-sdk-198 origin/main; cd
-  ../mysudo-core-sdk-198 && git submodule update --init specs; cd specs &&
+  `git worktree add -b … ../example-core-sdk-198 origin/main; cd
+  ../example-core-sdk-198 && git submodule update --init specs; cd specs &&
   … && cp …/keeping-up-to-date.feature features/devices/…`. It was allowed
   with no judgment.
   - The issue suspected the submodule. A replay showed it wasn't the
@@ -1477,9 +1477,9 @@ a fix that was already tried, and lets a red test be tightened.
 Android device tests now count as test runs, including a Gradle call with
 an environment prefix (#95).
 
-- **What was missing.** mysudo-core #183 runs instrumented tests through
+- **What was missing.** A consuming project's issue 183 runs instrumented tests through
   AGP 9's `com.android.kotlin.multiplatform.library` with
-  `./gradlew :sdk:mysudo:connectedAndroidDeviceTest`, prefixed with
+  `./gradlew :sdk:sample:connectedAndroidDeviceTest`, prefixed with
   `ANDROID_SERIAL=emulator-5554` to keep off an attached phone. Neither
   the task nor the prefixed call was recognized as a test run. So a
   device test's compile red went unrecorded, and the TDD gate judged the
@@ -1505,7 +1505,7 @@ inside an app, such as an iOS Keychain adapter run from a device harness
 count as test runs.
 
 - **What was missing.** The iOS Keychain refuses an unsigned Kotlin/Native
-  simulator test process (errSecNotAvailable). In mysudo-core #187, the
+  simulator test process (errSecNotAvailable). In a consuming project's issue 187, the
   Keychain adapter could only be checked by a shared contract run in the
   device harness, which logs the failing check names. On 0.4.23:
   - The TDD judge accepted that run as the red for the contract's
@@ -1603,7 +1603,7 @@ packages aren't installed (#90).
     the main checkout's config, whose rules don't cover paths outside the
     project. So a `sed -i` on a scoped file in the sibling was allowed with
     no output, and globs anchored at the project root (the spec layer, for
-    one) missed Write and Edit too. Seen in mysudo-core on 0.4.21: a
+    one) missed Write and Edit too. Seen in a consuming project on 0.4.21: a
     session in a sibling worktree wrote scoped `.feature` files with a
     `python3` heredoc and nothing blocked it.
   - Kiro: the shim takes its root from its own location. In a sibling
@@ -1638,7 +1638,7 @@ it. On by default (#79).
   `cat > file <<EOF`, a `python3 - <<'EOF' … open(p, 'w')` script)
   reached Probity as a command and passed unjudged. Seen in
   timesheet-tracker on 0.4.16, and on 0.4.20 through kiro-cli in
-  mysudo-core: a green step on a scoped `jvmMain` file made by a
+  a consuming project: a green step on a scoped `jvmMain` file made by a
   Python heredoc passed, while the same session's write-tool edits
   were judged and blocked 3 times.
 - **Now:** `forbidShellWritesToScopedFiles` (in `rules/shell-writes.ts`)
@@ -1673,7 +1673,7 @@ spend limit. Opt-in.
 
 - **What was missing.** The judged rules (the TDD gate and the other AI
   rules) ask Probity's default judge: the Claude Agent SDK on the
-  user's Claude login. In mysudo-core, the org's monthly Claude spend
+  user's Claude login. In a consuming project, the org's monthly Claude spend
   limit was hit twice in a week. Every judged write then failed closed
   ("judge returned no verdict … spend limit"), including writes made in
   kiro-cli through the Kiro shim, since the shim asks the same judge.
@@ -1715,7 +1715,7 @@ spend limit. Opt-in.
   accumulate in that directory, one per verdict.
   `withJudgeFailureDiagnostics` reports "<name> judge unavailable" as
   an infrastructure failure, not as a policy deny, and doesn't retry it.
-- **Measured** on the #80 replica (the mysudo-core #145 session: port,
+- **Measured** on the #80 replica (the session from a consuming project's issue 145: port,
   store, use case, fake and test on disk, plus a hand-written
   transcript), through the KMP preset's TDD rule, 5 runs per case.
   Allowed counts:
@@ -1804,7 +1804,7 @@ The Kotlin and KMP TDD judge no longer blocks a new port method that a
 failing test needs (#80). It also stops repeating a fix that was already
 tried, and lets a red test be tightened.
 
-- **What went wrong.** In mysudo-core #145, a test read Sudo A online,
+- **What went wrong.** In a consuming project's issue 145, a test read Sudo A online,
   went offline, then expected Sudo B's messages from the local store. B
   was never read online. The gateway port (`TextMessageGateway`) could
   only read one Sudo at a time, so no store logic could make the test
@@ -1883,7 +1883,7 @@ separate app that consumes it as a library. Opt-in.
     source to scan at all.
 - **Opt-in, unlike JS.** `kotlinRuleEntries` and `kmpRuleEntries` get
   a `drivingAdapterGlobs` option with **no default**. A core-only repo
-  (mysudo-core has no `@Composable` files) has no UI, so a default glob
+  (a consuming project has no `@Composable` files) has no UI, so a default glob
   would only show up as `DEAD SCOPE`. Upgrading changes nothing until
   the option is set. When set, the block is listed before the TDD
   judge, and `coreGlobs` are excluded from it (in KMP, that keeps
@@ -1913,16 +1913,16 @@ separate app that consumes it as a library. Opt-in.
 - **Export scanning (all presets).** Nested worktrees and submodules
   (a directory with a `.git` file, such as `.claude/worktrees/*`) are
   skipped, as the parity rule already does (#55). Paths are printed
-  relative to the directory the modules share. On mysudo-core, the
+  relative to the directory the modules share. On a consuming project, the
   worktree copies would otherwise have filled the cap several times
   over. Kotlin nested types (mostly sealed-outcome cases) are left out,
-  which takes mysudo-core's core list from 29,000 to 13,000 characters.
+  which takes a consuming project's core list from 29,000 to 13,000 characters.
 - **Shared block.** `presets/driving-adapter.ts` (`drivingAdapterBlock`)
   builds the block for all three presets. The JS preset's wiring is
   unchanged.
 - **Measured** with Probity's real Claude Code judge, wired as the KMP
   preset wires it, 5 runs per case.
-  - **mysudo-core's CLI** (`cli/src/main/**/commands/**`, its real
+  - **A consuming project's CLI** (`cli/src/main/**/commands/**`, its real
     `coreGlobs`, `coreExportsInJudge: true`):
     - Allowed: four real writes (adding the real `sudos delete`
       command, the real `RegisterCommand` with its extra read for
@@ -1941,12 +1941,12 @@ separate app that consumes it as a library. Opt-in.
     also correct (39/39 verdicts, 1 run failed on the judge's login).
     So the addendum is guidance these cases didn't need, not a measured
     fix.
-- **Scope.** `probity-scope-report` was run on mysudo-core's tree from
+- **Scope.** `probity-scope-report` was run on a consuming project's tree from
   a scratch copy of its config. Relative globs are anchored to the
   config's own directory, so that copy used the unanchored
   `**/cli/src/main/**/commands/**`. It reported the block with no
   warning but also matched `.claude/worktrees/` copies (123 files). In
-  mysudo-core's own config, the anchored `cli/src/main/**/commands/**`
+  a consuming project's own config, the anchored `cli/src/main/**/commands/**`
   matches the 31 command files. A scope-report test confirms the block
   leaves out `Composition.kt`.
 - New exports: `drivingAdapterBlock` (`presets/driving-adapter`).

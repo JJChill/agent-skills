@@ -13,7 +13,7 @@ import { kmpRuleEntries } from '../presets/kmp.ts'
 import { kotlinRuleEntries } from '../presets/kotlin.ts'
 
 const presets = [
-  ['KMP', kmpRuleEntries, '/repo/sdk/mysudo/src/iosTest/kotlin/AnswerCallTest.kt'],
+  ['KMP', kmpRuleEntries, '/repo/sdk/sample/src/iosTest/kotlin/AnswerCallTest.kt'],
   ['classic Kotlin', kotlinRuleEntries, '/repo/app/src/test/kotlin/AnswerCallTest.kt'],
 ] as const
 

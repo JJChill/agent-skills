@@ -5,4 +5,4 @@ max_turns: 12
 allowed_tools: [Read, Glob, Grep, Skill]
 ---
 
-Review the changes on this branch to sdk/anonyome before I merge.
+Review the changes on this branch to sdk/platform before I merge.
