@@ -100,20 +100,28 @@ Run from the project root.
 
 ### 1. Make the skills discoverable
 
-Kiro loads skills from `.kiro/skills/`. Symlink this framework's `skills/`
-directory in (a symlink keeps one source of truth; adjust the path to your
-checkout):
+Kiro loads skills from `.kiro/skills/`. Copy this framework's `skills/`
+directory in, and keep the copy out of git (adjust the path to your
+checkout of this repository or of the plugin):
 
 ```bash
 mkdir -p .kiro
-ln -sfn /path/to/agent-skills/skills .kiro/skills
+rm -rf .kiro/skills && cp -R /path/to/agent-skills/skills .kiro/skills
+printf 'skills/\n' > .kiro/.gitignore
 ```
 
-If the symlink points outside the repo, ignore it so it isn't committed:
+Run the same `rm -rf … && cp -R …` line again to refresh the copy after
+updating this framework. Each worktree needs its own copy, since an ignored
+directory is not checked out into a new one.
 
-```bash
-printf 'skills\n' > .kiro/.gitignore
-```
+Don't use a symlink to a directory outside the project. kiro-cli 3.x lists
+the linked skills and can load a `SKILL.md`, but refuses to read any other
+file through the link (`Blocked by a permission rule (deny filesystem
+matching "**") … Source: kiro-scope:workspace-escape`), so a skill's
+`references/` can't be opened. A copy of `skills/` carries each skill's
+`references/shared/` with it. A few skills also link to `../../agents/` or
+`../../hooks/`, which a copy doesn't include; those links point at this
+repository's personas and Probity docs.
 
 ### 2. Install the hooks
 
@@ -155,6 +163,14 @@ Then edit `.kiro/agents/<agent-name>.json`:
   has none. Keep `file://AGENTS.md` and `skill://.kiro/skills/**/SKILL.md`.
 - **`prompt`** — optionally name the specific skills that govern the project's
   workflow, so the per-turn evaluation has a strong prior.
+- **`permissions`** — keep all three rules. On kiro-cli 3.x, loading a skill
+  is a `load_resource` call, and a non-interactive run (`kiro-cli chat
+  --no-interactive`) refuses it unless a `skill` rule allows it. The rule
+  allows only ids in Kiro's resource catalogue (`skill::<name>`); a file
+  path given as an id is refused. Keep the `fs_read` and `fs_write` rules
+  too: kiro-cli 3.x converts `toolsSettings` into such rules only for an
+  agent file with no `permissions`, so without them a headless run refuses
+  reads in the workspace.
 
 Nothing else needs changing: the `userPromptSubmit` and `preToolUse` hook
 commands already point at the scripts you copied in step 2.
@@ -188,7 +204,16 @@ commands already point at the scripts you copied in step 2.
 
    Expect `exit=2` and the fixed-waits reason on stderr. A read event, or a
    write no rule matches, should print nothing and `exit=0`.
-3. Confirm the transducer emits valid JSONL against a real session:
+3. Confirm every Kiro agent in `.kiro/agents/` can load this framework's
+   skills. For each agent file, check that:
+   - one of its `skill://` resources reaches a copy of this framework's
+     skills, such as `.kiro/skills/test-driven-development/SKILL.md`. A glob
+     that reaches only the project's own skills loads none of these.
+   - its `permissions.rules` include `{"capability": "skill", "match":
+     ["*"], "effect": "allow"}`. Without it, headless runs load no skill.
+
+   `/probity-update` makes the same check.
+4. Confirm the transducer emits valid JSONL against a real session:
 
    ```bash
    python3 .kiro/hooks/kiro-transcript-to-claude.py \
