@@ -58,6 +58,9 @@ jobs:
       - name: Test Probity notice hook
         run: bash hooks/probity-notice-test.sh
 
+      - name: Test skill-load record hook
+        run: bash hooks/skill-load-record-test.sh
+
   validate-commands:
     name: Validate command parity and description sync
     runs-on: ubuntu-latest
