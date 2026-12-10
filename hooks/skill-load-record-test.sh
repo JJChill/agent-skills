@@ -22,6 +22,8 @@ run() {
   [ -z "$out" ] || fail "hook printed output: $out"
 }
 
+mode() { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1"; }
+
 lines() { if [ -f "$record" ]; then wc -l < "$record" | tr -d ' '; else echo 0; fi; }
 
 skill_payload="{\"hook_event_name\":\"PostToolUse\",\"session_id\":\"s1\",\"cwd\":\"$repo/sub\",\"tool_name\":\"Skill\",\"tool_input\":{\"skill\":\"agent-skills:test-driven-development\",\"args\":\"\"}}"
@@ -111,5 +113,33 @@ if kill -0 "$pid" 2>/dev/null; then
   fail "hook blocked on a FIFO at the record path"
 fi
 wait "$pid" || fail "hook exited non-zero on a FIFO"
+
+# A wider mode on an existing directory or file is corrected.
+wide="$tmp_dir/wide-state"
+mkdir -p "$wide/agent-skills"
+chmod 755 "$wide/agent-skills"
+: > "$wide/agent-skills/skill-loads.jsonl"
+chmod 644 "$wide/agent-skills/skill-loads.jsonl"
+printf '%s' "$skill_payload" | XDG_STATE_HOME="$wide" bash "$script"
+[ "$(mode "$wide/agent-skills")" = 700 ] || fail "existing directory mode not corrected"
+[ "$(mode "$wide/agent-skills/skill-loads.jsonl")" = 600 ] || fail "existing file mode not corrected"
+[ "$(wc -l < "$wide/agent-skills/skill-loads.jsonl" | tr -d ' ')" = 1 ] || fail "no line after correcting modes"
+
+# A Skill-tool name is stored only when it looks like a skill name.
+names="$tmp_dir/names-state"
+skill_named() { printf '{"hook_event_name":"PostToolUse","session_id":"s","cwd":"/","tool_name":"Skill","tool_input":{"skill":%s}}' "$1"; }
+for bad in '"has space"' '"line\nbreak"' '"esc\u001b[31m"' '"-leading-dash"' "\"$(printf 'a%.0s' $(seq 1 129))\"" '42'; do
+  printf '%s' "$(skill_named "$bad")" | XDG_STATE_HOME="$names" bash "$script" || fail "hook failed on $bad"
+done
+[ ! -s "$names/agent-skills/skill-loads.jsonl" ] || fail "a malformed skill name was stored: $(cat "$names/agent-skills/skill-loads.jsonl")"
+printf '%s' "$(skill_named "\"other-plugin:$(printf 'b%.0s' $(seq 1 114))\"")" | XDG_STATE_HOME="$names" bash "$script"
+[ "$(wc -l < "$names/agent-skills/skill-loads.jsonl" | tr -d ' ')" = 1 ] || fail "a 128-character prefixed name was not stored"
+
+# A relative XDG_STATE_HOME is ignored: the record goes under HOME.
+home="$tmp_dir/home"
+mkdir -p "$home" "$tmp_dir/project"
+(cd "$tmp_dir/project" && printf '%s' "$skill_payload" | HOME="$home" XDG_STATE_HOME="relative-state" bash "$script")
+[ ! -e "$tmp_dir/project/relative-state" ] || fail "relative XDG_STATE_HOME was used"
+[ -s "$home/.local/state/agent-skills/skill-loads.jsonl" ] || fail "record not written under HOME"
 
 echo "skill-load record OK"
