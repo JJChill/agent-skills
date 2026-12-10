@@ -84,6 +84,9 @@ After completing the skill's process, confirm:
 ### Overview
 The "elevator pitch" for the skill. Should answer: What does this skill do, and why should an agent follow it?
 
+### Always-On Rules (some skills)
+Only in the skills listed in `scripts/lib/skill-lint.js` (`ALWAYS_ON_SKILLS`): those a Probity rule enforces by name. The section in any other skill is ignored, and `validate-skills` warns about it. It sits right after Overview and holds at most 8 bullets, each one repeating a rule the skill's body already states. `node scripts/generate-agents-template.js` collects these sections into `hooks/probity/AGENTS.template.md`, which Probity projects copy into their `AGENTS.md`, so the rules reach every session before any skill is loaded. Run it after editing a section; CI runs it with `--check`, which also fails when the generated block is over 60 lines or 900 words, so check the headroom `--check` reports before adding words. A bullet may not hold an HTML comment or an `@path` (an import in Claude Code). Don't edit the template by hand.
+
 ### When to Use
 Helps agents and humans decide if this skill applies to the current task. Include both positive triggers ("Use when X") and negative exclusions ("NOT for Y").
 
