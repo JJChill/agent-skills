@@ -11,6 +11,14 @@ The ubiquitous language is the single, shared vocabulary of the problem domain â
 
 Its source of truth is a **maintained glossary in the repository**. Every domain concept in the system traces to a glossary entry; every glossary change lands in the same commit as the code or spec that needed it. This eliminates whole classes of misunderstanding: a small change in the domain expert's words becomes a small, findable change in the code.
 
+## Always-On Rules
+
+- Name domain concepts in core code, ports, events, fields, specs and story titles with the glossary's terms exactly: one term per concept, one concept per term.
+- A domain term with no glossary entry gets one in the same change, with a definition in domain language and its rejected synonyms (`NOT: ...`).
+- Use the glossary term in your own output, and correct a synonym when you see one; never let a new synonym coexist with an established term.
+- Keep vendor and technical vocabulary in adapters and translate to glossary terms at the boundary; it never leaks into the core.
+- When a term changes, update the glossary, the code and the specs together in one change.
+
 ## When to Use
 
 - Naming anything that represents a domain concept: modules, classes, functions, ports, events, fields, test steps, story titles
