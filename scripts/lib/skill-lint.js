@@ -88,6 +88,15 @@ const SECTION_EXEMPT_SKILLS = {
   'using-agent-skills': 'Meta-skill — orchestrates other skills; When-to-Use and Verification are not applicable to a routing document.',
 };
 
+// Skills whose `## Always-On Rules` section scripts/generate-agents-template.js
+// collects, in this order, into hooks/probity/AGENTS.template.md. Each is a skill
+// that a Probity rule enforces by name, so its rules belong in every session.
+const ALWAYS_ON_SKILLS = [
+  'ubiquitous-language',
+];
+const ALWAYS_ON_HEADING = '## Always-On Rules';
+const MAX_ALWAYS_ON_BULLETS = 8;
+
 // Regex patterns that indicate an explicit cross-skill reference.
 // Only these patterns trigger the dead-reference warning — generic
 // backtick strings in code blocks are intentionally excluded.
@@ -462,6 +471,15 @@ function lintSkillContent(dirName, content, knownSkills) {
     }
   }
 
+  // ── Always-On Rules ──────────────────────────────────────────────────────
+  // hooks/probity/AGENTS.template.md is generated from this section, so a
+  // listed skill must have it, and any skill that has it must keep its shape.
+  const alwaysOn = parseAlwaysOnRules(content);
+  if (ALWAYS_ON_SKILLS.includes(dirName) && !alwaysOn.found) {
+    errors.push(`Missing ${ALWAYS_ON_HEADING} section (hooks/probity/AGENTS.template.md is generated from it)`);
+  }
+  errors.push(...alwaysOn.errors);
+
   // ── Context budget ───────────────────────────────────────────────────────
   // Counted as newlines so the number matches what `wc -l` reports, which is
   // how a contributor would check this by hand.
@@ -597,6 +615,40 @@ function lintPersona(fileName, agentsDir) {
 }
 
 /**
+ * Read a skill's `## Always-On Rules` section: a plain bullet list, 1 to 8
+ * bullets, that ends at the next level-two heading. A bullet may wrap onto
+ * indented lines. Headings inside fenced code blocks don't count.
+ * Returns { found, bullets, errors }.
+ */
+function parseAlwaysOnRules(content) {
+  const lines = stripFencedCodeBlocks(content.replace(/\r\n/g, '\n')).split('\n');
+  const starts = lines.reduce((at, line, i) => (line.trimEnd() === ALWAYS_ON_HEADING ? [...at, i] : at), []);
+  if (starts.length === 0) return { found: false, bullets: [], errors: [] };
+
+  const errors = [];
+  if (starts.length > 1) errors.push(`${ALWAYS_ON_HEADING} appears ${starts.length} times; keep one section`);
+  const bullets = [];
+  for (let i = starts[0] + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^## /.test(line)) break;
+    if (!line.trim()) continue;
+    if (/^- \S/.test(line)) bullets.push(line.slice(2).trim());
+    else if (/^\s+\S/.test(line) && bullets.length) bullets[bullets.length - 1] += ` ${line.trim()}`;
+    else errors.push(`${ALWAYS_ON_HEADING} may hold only "- " bullets; line ${i + 1} is not one: "${line.trim().slice(0, 60)}"`);
+  }
+  if (bullets.length === 0) errors.push(`${ALWAYS_ON_HEADING} has no bullets`);
+  if (bullets.length > MAX_ALWAYS_ON_BULLETS) {
+    errors.push(`${ALWAYS_ON_HEADING} has ${bullets.length} bullets; the limit is ${MAX_ALWAYS_ON_BULLETS}`);
+  }
+  return { found: true, bullets, errors };
+}
+
+/** The skills the AGENTS.md template is generated from, in order (a copy). */
+function alwaysOnSkills() {
+  return [...ALWAYS_ON_SKILLS];
+}
+
+/**
  * Lint a skill by directory name: reads its SKILL.md, then delegates to
  * lintSkillContent. This is the thin filesystem wrapper the CLI uses.
  * Returns { errors, warnings, exempt }.
@@ -621,7 +673,7 @@ function lintSkill(dirName, skillsDir, knownSkills) {
   return result;
 }
 
-// Export only functions. The policy collections (REQUIRED_SECTIONS,
+// Export only functions. The policy collections (REQUIRED_SECTIONS, ALWAYS_ON_SKILLS,
 // SECTION_EXEMPT_SKILLS, SKILL_REF_PATTERNS, and the regexes) stay private so a
 // test or future consumer cannot mutate shared state and change lint results for
 // the rest of the process. Exercise the rules through these functions.
@@ -636,4 +688,6 @@ module.exports = {
   lintSkill,
   lintPersonaContent,
   lintPersona,
+  parseAlwaysOnRules,
+  alwaysOnSkills,
 };
