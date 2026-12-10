@@ -15,8 +15,9 @@ trap 'exit 0' EXIT
 # The lines hold project paths and session ids: directory 0700, file 0600.
 umask 077
 
-# On unless AGENT_SKILLS_SKILL_LOADS=off. To make recording opt-in,
-# change "on" to "off" here; AGENT_SKILLS_SKILL_LOADS=on then enables it.
+# On unless AGENT_SKILLS_SKILL_LOADS=off; unset or empty means the
+# default. To make recording opt-in, change "on" to "off" here;
+# AGENT_SKILLS_SKILL_LOADS=on then enables it.
 default_state=on
 [ "${AGENT_SKILLS_SKILL_LOADS:-$default_state}" = "on" ] || exit 0
 
@@ -26,7 +27,8 @@ input=$(cat) || exit 0
 
 load=$(printf '%s' "$input" | jq -c '
   if .hook_event_name == "PostToolUse" and .tool_name == "Skill"
-     and ((.tool_input.skill // "") | type == "string" and length > 0) then
+     and ((.tool_input.skill // "") | type == "string"
+          and test("^[A-Za-z0-9][A-Za-z0-9:._-]{0,127}$")) then
     {skill: .tool_input.skill, via: "skill-tool"}
   elif .hook_event_name == "UserPromptSubmit"
      and ((.prompt // "") | type == "string" and test("^/[A-Za-z0-9][A-Za-z0-9:._-]*(\\s|$)")) then
@@ -56,14 +58,23 @@ cwd=$(printf '%s' "$input" | jq -r '.cwd // ""' 2>/dev/null)
 [ -n "$cwd" ] || cwd="${CLAUDE_PROJECT_DIR:-$PWD}"
 worktree=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || worktree="$cwd"
 
-dir="${XDG_STATE_HOME:-$HOME/.local/state}/agent-skills"
+# The XDG spec says to ignore a relative XDG_STATE_HOME; honouring it
+# would put the record inside the project, where it could be committed.
+state="${XDG_STATE_HOME:-}"
+case "$state" in
+  /*) ;;
+  *) [ -n "${HOME:-}" ] || exit 0; state="$HOME/.local/state" ;;
+esac
+dir="$state/agent-skills"
 file="$dir/skill-loads.jsonl"
 [ -L "$dir" ] && exit 0
 mkdir -p "$dir" 2>/dev/null || exit 0
-# Append only to a regular file that is not a symlink: opening a FIFO
-# for writing would block until a reader appeared.
+[ -O "$dir" ] || exit 0
+chmod 700 "$dir" 2>/dev/null || exit 0
+# Append only to a regular file that is not a symlink and is ours:
+# opening a FIFO for writing would block until a reader appeared.
 if [ -e "$file" ] || [ -L "$file" ]; then
-  [ -f "$file" ] && [ ! -L "$file" ] || exit 0
+  [ -f "$file" ] && [ ! -L "$file" ] && [ -O "$file" ] || exit 0
 fi
 
 line=$(printf '%s' "$load" | jq -c \
@@ -73,4 +84,5 @@ line=$(printf '%s' "$load" | jq -c \
   '{time: $time, harness: "claude-code", session: $session, worktree: $worktree} + .' 2>/dev/null) || exit 0
 
 printf '%s\n' "$line" >> "$file" 2>/dev/null
+chmod 600 "$file" 2>/dev/null
 exit 0

@@ -21,7 +21,12 @@ Each line:
 
 ## Where it goes
 
-`${XDG_STATE_HOME:-~/.local/state}/agent-skills/skill-loads.jsonl`. The file stays on your machine; nothing is sent anywhere. It is outside any worktree, so removing a worktree keeps its history. The directory is created as 0700 and the file as 0600, since the lines hold project paths and session ids. Nothing trims the file; a line is about 150–250 bytes, depending mostly on the length of the worktree path.
+`$XDG_STATE_HOME/agent-skills/skill-loads.jsonl`, or `~/.local/state/agent-skills/skill-loads.jsonl` when `XDG_STATE_HOME` is unset, empty or relative (the XDG spec says to ignore a relative value, which would otherwise put the record inside the project). The file stays on your machine; nothing is sent anywhere. It is outside any worktree, so removing a worktree keeps its history.
+
+- **Modes.** The lines hold project paths and session ids. Each write sets the directory to 0700 and the file to 0600, correcting a wider mode left by anything else. When they are missing, `mkdir -p` may also create `~/.local` and `~/.local/state`, as 0700.
+- **Ownership.** Nothing is written when the `agent-skills` directory or the file belongs to another user.
+- **Size.** Nothing trims the file; a line is about 150–250 bytes, depending mostly on the length of the worktree path.
+- **Uninstalling.** The file stays when the plugin is uninstalled. Delete it with `rm -r ~/.local/state/agent-skills` (or under your `XDG_STATE_HOME`).
 
 ```bash
 jq -r '.skill' ~/.local/state/agent-skills/skill-loads.jsonl | sort | uniq -c | sort -rn
@@ -29,15 +34,22 @@ jq -r '.skill' ~/.local/state/agent-skills/skill-loads.jsonl | sort | uniq -c | 
 
 ## Turning it off
 
-Recording is on by default. Set `AGENT_SKILLS_SKILL_LOADS=off` in the environment Claude Code starts from to turn it off. The default is the `default_state=on` line in the script.
+Recording is on by default. Set `AGENT_SKILLS_SKILL_LOADS=off` in the environment Claude Code starts from to turn it off; unset or empty counts as on. The default is the `default_state=on` line in the script.
 
 ## Guarantees
 
 - It prints nothing, so it adds nothing to the session's context or screen.
 - It always exits 0, so it cannot block a prompt or a tool call.
+- It runs only from the installed plugin (`${CLAUDE_PLUGIN_ROOT}`), never from a script in the project.
+- Claude Code gives each run 5 s. A run that takes longer is stopped and the session carries on, so that load goes unrecorded (Claude Code's hook behaviour, not tested here).
 - It appends only to a regular file. A symlink or a FIFO at the record path, or a symlinked `agent-skills` directory, means nothing is written.
+- A Skill-tool name is stored only when it is 1–128 letters, digits, `:`, `.`, `_` or `-`, starting with a letter or digit.
 - It needs `jq`; without it, nothing is recorded.
 - One run takes about 15–35 ms on a prompt that is not a skill load and about 60–85 ms on a load.
+
+## Notes
+
+- `worktree` comes from `git rev-parse --show-toplevel` in the session's directory, which a repository's own git config (such as `core.worktree`) can change. Treat it as a label, not proof of where the session ran.
 
 ## Unverified
 
@@ -53,5 +65,7 @@ Kiro loads are not recorded. On kiro-cli 3.x a skill load is a `load_resource` t
 ```bash
 bash hooks/skill-load-record-test.sh
 ```
+
+When developing the plugin from a checkout, start Claude Code with `claude --plugin-dir /path/to/agent-skills` so the hooks run from the checkout.
 
 Expected output: `skill-load record OK`.
