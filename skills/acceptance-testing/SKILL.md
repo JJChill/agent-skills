@@ -13,6 +13,17 @@ Acceptance tests specify **what** the system does from the perspective of an ext
 
 This is the outer loop of development. The inner loop is `test-driven-development`; the seams that make the infrastructure possible come from `ports-and-adapters`.
 
+## Always-On Rules
+
+- Write the scenario in a feature file before any test code; the test then transcribes it and names it in a `Covers:` tag.
+- Write specifications in the domain's language, glossary terms verbatim, with no pages, buttons, URLs, endpoints, JSON or tables. Each asserts a single outcome.
+- Test cases talk only to the DSL; only protocol drivers reach the system under test, and Gherkin step definitions only parse.
+- Every test creates its own synthetic data through the system's own functions, with names aliased by the DSL: no shared writable data and no cleanup step.
+- Establish every Given in the test, with a fixture, a programmed stub or a substituted port; never inherit it from the environment.
+- No sleeps and no automatic retries: drivers poll for the concluding event with a timeout, and an intermittent failure is investigated as a bug.
+- Fake everything beyond the deployable unit at its ports, pinned by contract tests; never drive a real third-party system.
+- A spec retrofitted onto existing behaviour is mutation-checked: break the behaviour, see the spec go red, restore it.
+
 ## When to Use
 
 - Starting work on a user story or feature — write the executable specifications first

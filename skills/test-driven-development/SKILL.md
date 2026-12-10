@@ -9,6 +9,16 @@ description: Drives development with tests using the red-green-refactor loop. Us
 
 Write a failing test before writing the code that makes it pass. For bug fixes, reproduce the bug with a test before attempting a fix. Tests are proof — "seems right" is not done. A codebase with good tests is an AI agent's superpower; a codebase without tests is a liability.
 
+## Always-On Rules
+
+- Use this repository's own test commands (its checked-in wrapper, focused and full-suite); never assume a default like `npm test`.
+- Write a failing test before the code that makes it pass, and see it fail; a test that passes on its first run proves nothing.
+- Write the minimum code that makes the test pass, then refactor with the tests green, running them after each step.
+- For a bug, write a test that reproduces it, failing for the reported reason, before you try a fix.
+- If the green run shows the test's expectation was wrong, don't edit the assertion to what the code produces: revert both, rewrite the test, see it fail against the unchanged code, then reapply the change.
+- Assert on outcomes, not on which methods were called, and substitute test doubles only at ports.
+- Before finishing, run the full suite; never skip or disable a test to make it pass.
+
 ## When to Use
 
 - Implementing any new logic or behavior
