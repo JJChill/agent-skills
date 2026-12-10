@@ -44,7 +44,7 @@ export const MOCKING_LIBRARY_IMPORTS =
 /**
  * Matches a Gradle invocation of a verification task — `test`,
  * flavored/module-qualified `test...Test` tasks (`./gradlew
- * :example:testDevDebugUnitTest`), `allTests`, `jvmTest`, `build`, or
+ * :app:testDevDebugUnitTest`), `allTests`, `jvmTest`, `build`, or
  * `check` (Gradle's `build` and `check` both run the test tasks they
  * depend on, without the literal word "test") — for the commit-on-green
  * `requireGreenTestRun` gate. Matches `gradlew`/`gradle` anywhere in a
@@ -135,7 +135,7 @@ export function forbidStaticMocks(): Rule {
  *
  * @param options.seamHint — appended to the block message to point
  *   the agent at the project's canonical seam(s), e.g.
- *   "inject com.example.sudocommons.core.common.TimeProvider".
+ *   "inject com.example.commons.core.common.TimeProvider".
  * @param options.patterns — replaces the default pattern list; each
  *   RegExp needs the `g` flag.
  *
