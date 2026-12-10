@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+**Kiro agents built from the template can load skills in headless runs** ([#261](https://github.com/JJChill/agent-skills/issues/261), seen in a consuming project). On kiro-cli 3.x, loading a skill is a `load_resource` call, and a non-interactive run refused it because `kiro/kiro-agent.template.json` had no permission rules: no skill from `.kiro/skills` reached a headless session. The setup guide also had `.kiro/skills` symlinked to a directory outside the project, which kiro-cli 3.x refuses to read through (`kiro-scope:workspace-escape`), so a skill's `references/` couldn't be opened.
+
+- **Now:** the template carries `permissions.rules` allowing the `skill` capability, plus `fs_read` and `fs_write` rules for `./**`. kiro-cli 3.x converts `toolsSettings` into such rules only for an agent file with no `permissions`, so without them reads in the workspace are refused. `docs/kiro-setup.md` step 1 copies `skills/` into `.kiro/skills` (ignored by git) instead of linking it, and `/probity-update` warns when an agent's `skill://` resources reach none of this framework's skills or it has no `skill` allow rule.
+- **Migration:** add the three rules to each `.kiro/agents/*.json` built from an older template (an agent file Kiro has already upgraded keeps its `fs_read`/`fs_write` rules; add the `skill` rule), and replace a `.kiro/skills` symlink to a directory outside the project with a copy.
+
 ## 0.4.76
 
 **A stale `--allow-empty` flag fails `probity-scope-report --strict`** ([#252](https://github.com/JJChill/agent-skills/issues/252), seen in JJChill/homelab). Once a block marked `--allow-empty` gained files, the report only printed "still marked --allow-empty …; drop the flag" next to it and raised no warning, so `--strict` stayed green with a flag that did nothing, and the flag would silently allow the scope again if it ever emptied. The hint also printed on every other block that listed the same glob but had files of its own, even while an empty block still needed the flag.
