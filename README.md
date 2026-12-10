@@ -350,6 +350,12 @@ An install of this pack is complete when all of the following are true in the ta
 
 ---
 
+## Skill-load record
+
+The Claude Code plugin records each skill load on your machine: one JSON line per Skill-tool call or typed `/agent-skills:` command, with the time, session id, worktree path and skill name, in `~/.local/state/agent-skills/skill-loads.jsonl` (or under `XDG_STATE_HOME`). Nothing is sent anywhere. It is on by default; set `AGENT_SKILLS_SKILL_LOADS=off` to turn it off, and delete the record with `rm -r ~/.local/state/agent-skills`. Details: [hooks/SKILL-LOAD-RECORD.md](hooks/SKILL-LOAD-RECORD.md).
+
+---
+
 ## Adoption
 
 Skills and Probity both installed? How you roll the pack out depends on your codebase. The **[Adoption Guide](docs/adoption-guide.md)** covers two paths: the full lifecycle from day one for a greenfield project, or an incremental, verification-first rollout for an established codebase.
