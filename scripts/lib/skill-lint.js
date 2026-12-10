@@ -92,7 +92,11 @@ const SECTION_EXEMPT_SKILLS = {
 // collects, in this order, into hooks/probity/AGENTS.template.md. Each is a skill
 // that a Probity rule enforces by name, so its rules belong in every session.
 const ALWAYS_ON_SKILLS = [
+  'test-driven-development',
+  'ports-and-adapters',
+  'acceptance-testing',
   'ubiquitous-language',
+  'code-review-and-quality',
 ];
 const ALWAYS_ON_HEADING = '## Always-On Rules';
 const MAX_ALWAYS_ON_BULLETS = 8;
