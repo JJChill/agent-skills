@@ -92,7 +92,7 @@ We don't accept translations of the documentation (README, `docs/`) or of skills
 
 The session-start script (`hooks/session-start.sh`) injects the `using-agent-skills` meta-skill when wired into a host's `SessionStart` hook. The Claude Code plugin does not register it — Claude Code routes skills natively, and always-on injection would create two routers for the same task (see [docs/getting-started.md](docs/getting-started.md)); the script remains for hosts without native skill routing. A regression test at `hooks/session-start-test.sh` validates the script's JSON payload — both when `jq` is available and when it isn't.
 
-The one hook this fork's plugin does register is `hooks/probity-notice.sh` (via `hooks/hooks.json`): on `SessionStart` it warns when a repository below the project has a `probity.config.*` but the project root has none (Probity then enforces nothing), and prints nothing otherwise. Its regression test is `bash hooks/probity-notice-test.sh`.
+This fork's plugin registers two hooks (via `hooks/hooks.json`). `hooks/probity-notice.sh`, on `SessionStart`, warns when a repository below the project has a `probity.config.*` but the project root has none (Probity then enforces nothing), and prints nothing otherwise. Its regression test is `bash hooks/probity-notice-test.sh`. `hooks/skill-load-record.sh`, on `PostToolUse` for the Skill tool and on `UserPromptSubmit`, appends each skill load to a local file and prints nothing ([SKILL-LOAD-RECORD.md](hooks/SKILL-LOAD-RECORD.md)). Its regression test is `bash hooks/skill-load-record-test.sh`.
 
 Run it before opening any PR that touches:
 
