@@ -23,7 +23,7 @@ Wire the hook manually in `.claude/settings.json`:
 }
 ```
 
-**`"onFailure": "block"`** makes Claude Code block the call when the hook itself fails, which covers what `probity-claude` can't: the command failing to start (a missing `node_modules`, for example) and the wrapper being killed. It needs Claude Code 2.1.295 or later; see the [hooks reference](https://code.claude.com/docs/en/hooks).
+**`"onFailure": "block"`** makes Claude Code block the call when the hook itself fails, which covers what `probity-claude` can't: the command failing to start (a missing `node_modules`, for example), the wrapper being killed, and a synchronous loop in a config while the wrapper checks an edit to it. It needs Claude Code 2.1.295 or later; see the [hooks reference](https://code.claude.com/docs/en/hooks).
 
 **The plugin alternative.** Probity's plugin (`/plugin marketplace add nizos/probity`, then `/plugin install probity@probity`) is simpler to install. It runs the bare `probity` bin, though, which can't see work done inside sub-agents (below). If agents in the project use sub-agents, use the manual hook.
 
@@ -79,9 +79,9 @@ Probity loads `probity.config.*` on every call, and blocks every call when the l
 
 Claude Code lets a call through when its hook exits with a status other than 0 or 2, or runs past its hook timeout ([hooks reference](https://code.claude.com/docs/en/hooks)). Without the wrapper, a Probity crash or a judge that hangs skips every rule; with the bare `probity` bin, `"onFailure": "block"` is the only protection.
 
-- **No verdict.** When Probity in any tree is killed by a signal, or exits with another status without printing a deny, `probity-claude` denies the call. The reason names the tree, the signal or status, and the end of Probity's stderr, and gives the command that shows the failure. An error in the wrapper itself is denied the same way.
-- **Stdout noise.** When a rule writes to stdout around Probity's response (a stray `console.log`), the host can't parse the output, so `probity-claude` finds the response in it, prints it alone, and moves the rest to stderr.
-- **A deadline.** The runs get 540 seconds from when the wrapper started, below Claude Code's 600-second default. Set `PROBITY_CLAUDE_TIMEOUT_S` to change it. Past the deadline the wrapper stops Probity and everything it started, and denies the call with a reason that says to retry it. A deny that one tree gave in time still stands.
+- **No verdict.** When Probity in any tree is killed by a signal, or exits with another status without printing a deny, `probity-claude` denies the call. The reason names the tree, the signal or status, and the end of Probity's stderr, and gives the command that shows the failure. An error in the wrapper itself is denied the same way, and so is the wrapper ending before it gave a verdict, such as a config edit whose new content never finishes loading. A child that answered and exited keeps its verdict even when a process it started still holds its output pipe; the wrapper waits a second for the pipe, then stops that process.
+- **Stdout noise.** When a rule writes to stdout around Probity's deny (a stray `console.log`), the host can't parse the output, so `probity-claude` finds the deny in it, prints it alone, and moves the rest to stderr. Any other response found in noise is left where it is.
+- **A deadline.** The runs get 540 seconds from when the wrapper started, below Claude Code's 600-second default. Set `PROBITY_CLAUDE_TIMEOUT_S` to change it. Past the deadline the wrapper stops Probity and everything it started, and denies the call with a reason that says to retry it. A deny that one tree gave in time still stands. If anything else in the wrapper, such as the check of a config edit, is still waiting 3 seconds after the deadline, the call is denied too; a synchronous loop can't be stopped that way, and only `"onFailure": "block"` covers it.
 - **A hook `timeout`.** A project that sets a `timeout` on the hook must set `PROBITY_CLAUDE_TIMEOUT_S` below it, or Claude Code gives up on the hook first and lets the call through.
 - **Judges see the deadline.** Probity's children get it as `PROBITY_HOOK_DEADLINE_MS` (epoch milliseconds), so a judge chain can leave time for a fallback. When the host has already set an earlier one, as the Kiro shim does, that one is used and left as it is.
 
