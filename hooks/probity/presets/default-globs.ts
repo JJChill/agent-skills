@@ -7,16 +7,6 @@ import type { Globs } from '../rules/scoping.js'
 
 const frozen = (globs: Globs): Globs => Object.freeze([...globs]) as unknown as Globs
 
-/** JS/TS `drivingAdapterGlobs` default: UI components, minus tests and stories. */
-export const JS_DRIVING_ADAPTER_GLOBS = frozen([
-  'src/ui/**',
-  'src/components/**',
-  'src/**/*.tsx',
-  '!**/*.test.*',
-  '!**/*.spec.*',
-  '!**/*.stories.*',
-])
-
 /** Kotlin `adapterGlobs` default, held to boundary observability. */
 export const KOTLIN_ADAPTER_GLOBS = frozen([
   '**/src/main/**/adapter/**',
