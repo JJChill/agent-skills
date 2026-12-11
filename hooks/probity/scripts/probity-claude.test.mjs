@@ -943,6 +943,8 @@ test('hookVerdict never lets noise turn a deny into an allow (#289)', async () =
   assert.equal(hookVerdict(`${deny}\n${fakeAllow}`).stdout, deny)
   assert.equal(hookVerdict(`${fakeAllow}\n${deny}`).stdout, deny)
   assert.equal(hookVerdict(`log {"hookSpecificOutput": not json\n${deny}`).stdout, deny)
+  // Only a deny is read out of noise: any other response stays in it, unread.
+  for (const noisy of [`log\n${fakeAllow}`, `${fakeAllow} trailing`]) assert.deepEqual(hookVerdict(noisy), { stdout: noisy, noise: '' })
   // A response that parses as a whole is never re-read.
   const parsed = JSON.stringify({ hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: `quoted ${fakeAllow}` } })
   assert.equal(hookVerdict(parsed).stdout, parsed)

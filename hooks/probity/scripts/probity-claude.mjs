@@ -440,12 +440,13 @@ const RESPONSE_START = '{"hookSpecificOutput"'
  * A run's stdout read as its verdict. Empty output, and output that
  * parses as JSON as a whole, stay exactly as they are. Otherwise
  * something else wrote to stdout (a rule's `console.log`, say) around
- * Probity's response, which the host could not parse: the response is
- * found inside it (Probity writes it as one `JSON.stringify` line, so it
- * starts with `{"hookSpecificOutput"`), a deny winning over any other,
- * and the rest becomes `noise`. Output with no response in it stays as
- * it is. Text in the noise can only add a deny or another response; a
- * response that parsed is never re-read.
+ * Probity's response, which the host could not parse: a deny is found
+ * inside it (Probity writes it as one `JSON.stringify` line, so it
+ * starts with `{"hookSpecificOutput"`), the last one winning, and the
+ * rest becomes `noise`. Output with no deny in it stays as it is, even
+ * when it holds another response: read out of noise, an allow would
+ * skip the host's permission prompt. A response that parsed as a whole
+ * is never re-read.
  */
 export function hookVerdict(stdout) {
   const unchanged = { stdout, noise: '' }
@@ -457,18 +458,13 @@ export function hookVerdict(stdout) {
     // Not one response: look inside it.
   }
   const found = []
-  for (let at = stdout.indexOf(RESPONSE_START); at !== -1; ) {
+  for (let at = stdout.indexOf(RESPONSE_START); at !== -1; at = stdout.indexOf(RESPONSE_START, at + 1)) {
     const end = objectEnd(stdout, at)
-    try {
-      const parsed = end === -1 ? null : JSON.parse(stdout.slice(at, end))
-      if (parsed && typeof parsed === 'object' && 'hookSpecificOutput' in parsed) found.push({ at, end })
-    } catch {
-      // Looked like a response, wasn't one.
-    }
-    at = stdout.indexOf(RESPONSE_START, at + 1)
+    if (end !== -1 && isDeny(stdout.slice(at, end))) found.push({ at, end })
   }
-  if (found.length === 0) return unchanged
-  const chosen = found.findLast(({ at, end }) => isDeny(stdout.slice(at, end))) ?? found.at(-1)
+  // Only a deny is read out of noise; any other response stays in it.
+  const chosen = found.at(-1)
+  if (!chosen) return unchanged
   return { stdout: stdout.slice(chosen.at, chosen.end), noise: stdout.slice(0, chosen.at) + stdout.slice(chosen.end) }
 }
 
