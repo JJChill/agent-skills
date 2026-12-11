@@ -1,0 +1,78 @@
+// Issue #264: a project's preset options already say where its UI and its
+// integration points are, so they can route design-conformance-reviewer and
+// observability-coverage-auditor without the project writing those routes.
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import { presetReviewRoutes, type ReviewRoutesPreset } from './review-defaults.ts'
+import { validateReviewConfig, type ReviewConfig, type ReviewRoute } from './review-config.ts'
+import { routeReview } from './review-router.ts'
+
+const DESIGN = 'agent-skills:design-conformance-reviewer'
+const OBSERVABILITY = 'agent-skills:observability-coverage-auditor'
+const DESIGN_KEYS = ['no-visual-change', 'no-design-source']
+
+/** The agents `routes` select for a diff of `files`, with each one's skip policy. */
+function routed(routes: ReviewRoute[], files: string[]): Record<string, unknown> {
+  const { agents } = routeReview({ routes }, { files, added: {}, binary: [] }, '/repo')
+  return Object.fromEntries(agents.map(({ agent, skip }) => [agent, skip ?? 'reason']))
+}
+
+const cases: [string, ReviewRoutesPreset, Record<string, unknown>, string, Record<string, unknown>][] = [
+  // [label, preset, options, changed file, expected agents]
+  ['a JS component', 'js', {}, 'src/components/Button.tsx', { [DESIGN]: DESIGN_KEYS }],
+  ['a JS stylesheet', 'js', {}, 'src/styles/app.scss', { [DESIGN]: DESIGN_KEYS }],
+  ['a JS component test', 'js', {}, 'src/components/Button.test.tsx', {}],
+  ['JS core code', 'js', {}, 'src/core/order.ts', {}],
+  ['JS styles with the thinness rules off', 'js', { drivingAdapterGlobs: [] }, 'src/app.css', { [DESIGN]: DESIGN_KEYS }],
+  ['JS components with the thinness rules off', 'js', { drivingAdapterGlobs: [] }, 'src/components/Button.tsx', {}],
+  ['an Android layout', 'kotlin', {}, 'app/src/main/res/layout/activity_main.xml', { [DESIGN]: DESIGN_KEYS }],
+  ['Android colours', 'kotlin', {}, 'app/src/main/res/values-night/colors.xml', { [DESIGN]: DESIGN_KEYS }],
+  ['Android strings', 'kotlin', {}, 'app/src/main/res/values/strings.xml', {}],
+  ['a Compose screen named by drivingAdapterGlobs', 'kotlin', { drivingAdapterGlobs: ['**/src/main/**/ui/**'] }, 'app/src/main/java/a/ui/Screen.kt', { [DESIGN]: DESIGN_KEYS }],
+  ['a Compose screen with no drivingAdapterGlobs', 'kotlin', {}, 'app/src/main/java/a/ui/Screen.kt', {}],
+  ['a Kotlin data package', 'kotlin', {}, 'app/src/main/java/a/data/Repo.kt', { [OBSERVABILITY]: 'reason' }],
+  ['a Kotlin vendor adapter', 'kotlin', { vendorAdapterGlobs: ['**/vendor/Twilio*.kt'] }, 'app/src/main/java/a/vendor/TwilioCall.kt', { [OBSERVABILITY]: 'reason' }],
+  ['custom Kotlin adapterGlobs', 'kotlin', { adapterGlobs: ['**/gateway/**'] }, 'app/src/main/java/a/data/Repo.kt', {}],
+  ['Kotlin core code', 'kotlin', {}, 'app-core/src/main/java/a/domain/Order.kt', {}],
+  ['a KMP adapter', 'kmp', {}, 'shared/src/commonMain/kotlin/a/adapter/Http.kt', { [OBSERVABILITY]: 'reason' }],
+  ['a KMP drawable', 'kmp', {}, 'shared/src/commonMain/composeResources/drawable/icon.xml', { [DESIGN]: DESIGN_KEYS }],
+  ['an Android drawable in a KMP app', 'kmp', {}, 'androidApp/src/main/res/drawable/logo.xml', { [DESIGN]: DESIGN_KEYS }],
+  ['KMP domain code', 'kmp', {}, 'shared/src/commonMain/kotlin/a/domain/Order.kt', {}],
+  ['a Swift service', 'swift', {}, 'App/Sources/Feature/Services/Api.swift', { [OBSERVABILITY]: 'reason' }],
+  ['a Swift asset catalogue', 'swift', {}, 'App/Assets.xcassets/Brand.colorset/Contents.json', { [DESIGN]: DESIGN_KEYS }],
+  ['a storyboard', 'swift', {}, 'App/Base.lproj/Main.storyboard', { [DESIGN]: DESIGN_KEYS }],
+  ['a SwiftUI view named by drivingAdapterGlobs', 'swift', { drivingAdapterGlobs: ['App/Sources/**/*View.swift'] }, 'App/Sources/Modules/Order/OrderView.swift', { [DESIGN]: DESIGN_KEYS }],
+  ['Swift core code', 'swift', {}, 'App/Sources/Modules/Order/Order.swift', {}],
+]
+
+for (const [label, preset, options, file, expected] of cases) {
+  test(`should route ${label} (${file}) to ${Object.keys(expected).join(' and ') || 'no reviewer'}`, () => {
+    assert.deepEqual(routed(presetReviewRoutes(preset as 'js', options), [file]), expected)
+  })
+}
+
+test('should give every preset routes that pass validation, with plain reasons and no code-reviewer', () => {
+  for (const preset of ['js', 'kotlin', 'kmp', 'swift'] as const) {
+    const routes = presetReviewRoutes(preset)
+    validateReviewConfig({ routes })
+    assert.ok(routes.length > 0, preset)
+    for (const route of routes) {
+      assert.ok([DESIGN, OBSERVABILITY].includes(route.agent), `${preset}: ${route.agent}`)
+      assert.ok(route.why.length > 20, `${preset}: ${route.why}`)
+      assert.ok(route.paths?.some((glob) => !glob.startsWith('!')), `${preset}: ${route.agent} has an include glob`)
+    }
+  }
+})
+
+test('should give JS no observability route, since its options name no adapters', () => {
+  assert.deepEqual(presetReviewRoutes('js').map((route) => route.agent), [DESIGN])
+})
+
+test('should compose with a project\'s own routes', () => {
+  const own: ReviewRoute = { agent: 'agent-skills:security-auditor', why: 'secrets', added: /password/ }
+  const config: ReviewConfig = { routes: [...presetReviewRoutes('kotlin'), own], fallback: ['agent-skills:code-reviewer'] }
+  const { agents } = routeReview(config, { files: ['app/src/main/java/a/data/Repo.kt'], added: { 'app/src/main/java/a/data/Repo.kt': ['val password = x'] }, binary: [] }, '/repo')
+  assert.deepEqual(agents.map((a) => a.agent), [OBSERVABILITY, 'agent-skills:security-auditor'])
+})
+
