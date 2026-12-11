@@ -48,7 +48,7 @@
  */
 import { fileURLToPath } from 'node:url'
 
-import { claudeJudge, presetReviewRoutes, probityConfig, reviewConfig } from '@jjchill/probity-rules'
+import { claudeJudge, presetReviewRoutes, probityConfig, requireReviewRecord, reviewConfig } from '@jjchill/probity-rules'
 import { jsRuleEntries, type JsPresetOptions } from '@jjchill/probity-rules/presets/js'
 
 // The preset's options, shared by its rules and the review routes below.
@@ -75,26 +75,40 @@ const OPTIONS: JsPresetOptions = {
   // coreExportsInJudge: true,
 }
 
-// Review routing (hooks/probity/docs/options.md, "Review routing"):
-// `npx probity-review-route` lists the reviewers a diff needs. The
-// preset's routes send UI changes to design-conformance-reviewer.
-// code-reviewer runs on every change: it is in `always`, not `fallback`,
-// because `fallback` runs only when no route fired anywhere in the merge,
-// so a merge that also touched one UI file would lose it. Add your own
-// routes after the preset's. The merge gate (add
-// requireReviewRecord(review) to the rules) and the CI job's
-// `probity-review-record --routed-range` (ci/ templates) each require the
-// routed reviewers in every merge's record. To keep routing advisory, add
-// `record: { requireRoutedAgents: false }`.
+// Files whose change needs a review record: all but Markdown, plain text
+// and docs/, so a documentation-only merge needs none.
+const NOT_DOCS = /^(?!docs\/)(?!.*\.(md|mdx|txt|rst|adoc)$)/
+
+// Review routing and the review record (hooks/probity/docs/options.md,
+// "Review routing" and "Review record"). `npx probity-review-route` lists
+// the reviewers a diff needs. The preset's routes send UI changes to
+// design-conformance-reviewer. code-reviewer runs on every change: it is
+// in `always`, not `fallback`, because `fallback` runs only when no route
+// fired anywhere in the merge, so a merge that also touched one UI file
+// would lose it. Add your own routes after the preset's.
+//
+// A merge into main or master now needs a review record
+// (`Reviewed-by-agent:` lines, code-review-and-quality Step 6) that names
+// every routed reviewer, ran or skipped with a reason its route accepts.
+// requireReviewRecord(review) in the rules checks this at merge time, and
+// the CI job's `probity-review-record --routed-range` (ci/ templates)
+// checks pushed merges. A merge that changes only Markdown or plain text,
+// or only files under docs/, needs no record.
+//
+// To keep the record but stop requiring the routed reviewers, add
+// `requireRoutedAgents: false` to `record`. To turn the gate off, drop
+// requireReviewRecord(review) from the rules. Another protected branch:
+// set `protectedBranches`.
 export const review = reviewConfig({
   routes: [...presetReviewRoutes('js', OPTIONS)],
   always: ['agent-skills:code-reviewer'],
+  record: { enforceForPaths: NOT_DOCS },
 })
 
 // probityConfig is defineConfig plus a judging-task label on every rule,
 // rules you add here included (hooks/PROBITY.md, "Choosing the AI judge").
 export default probityConfig({
-  rules: jsRuleEntries(OPTIONS),
+  rules: [...jsRuleEntries(OPTIONS), requireReviewRecord(review)],
   // The installed Claude Code judges, not the copy bundled with Probity's
   // Agent SDK, on the model the judge's rules were measured on: unpinned,
   // it runs on whatever the CLI defaults to, and Sonnet let about a
