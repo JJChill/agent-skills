@@ -238,6 +238,86 @@ test('only Kotlin files are considered', async () => {
   assert.equal(await judged('/repo/app/src/main/java/Store.java', STORE, STORE), true)
 })
 
+// Imports: an explicit import outranks same-package, star and default
+// imports, so only a change no code can refer to is skipped.
+
+const UNUSED_IMPORT = 'import com.example.other.Unused\n'
+
+test('reordering imports passes without the judge', async () => {
+  const before = STORE.replace('import kotlin.math.max\n', 'import kotlin.math.max\nimport kotlin.math.min\n')
+  const after = STORE.replace('import kotlin.math.max\n', 'import kotlin.math.min\nimport kotlin.math.max\n')
+  assertMechanicalPass(await skipped(PRODUCTION, before, after))
+})
+
+test('adding or removing an import the code never names passes, also beside other mechanical changes', async () => {
+  const withUnused = STORE.replace('import kotlin.math.max\n', `import kotlin.math.max\n${UNUSED_IMPORT}`)
+  assertMechanicalPass(await skipped(PRODUCTION, STORE, withUnused))
+  assertMechanicalPass(await skipped(PRODUCTION, withUnused, STORE))
+  assertMechanicalPass(await skipped(TEST, STORE_TEST, STORE_TEST.replace('import kotlin.test.Test\n', `import kotlin.test.Test\n${UNUSED_IMPORT}`)))
+  // A name in a comment or KDoc is no use of it.
+  const named = withUnused.replace('Keeps items in memory.', 'Keeps items in memory, unlike [Unused].')
+  assertMechanicalPass(await skipped(PRODUCTION, STORE, named))
+  const deleted = withUnused.replace('        println("added $item")\n', '')
+  assertMechanicalPass(await skipped(PRODUCTION, STORE, deleted))
+})
+
+test('an import of a name the code uses is judged, added or removed', async () => {
+  // `max` here could be unresolved before, or resolve to another `max`
+  // through a star, same-package or default import: the judge decides.
+  const withoutImport = STORE.replace('import kotlin.math.max\n', '')
+  assert.equal(await judged(PRODUCTION, withoutImport, STORE), true)
+  assert.equal(await judged(PRODUCTION, STORE, withoutImport), true)
+  const shadowing = STORE.replace('import kotlin.math.max\n', 'import kotlin.math.max\nimport com.example.fakes.println\n')
+  assert.equal(await judged(PRODUCTION, STORE, shadowing), true)
+})
+
+test('an alias import is judged by the name it binds', async () => {
+  const unusedAlias = STORE.replace('import kotlin.math.max\n', 'import kotlin.math.max\nimport kotlin.math.min as smallest\n')
+  assertMechanicalPass(await skipped(PRODUCTION, STORE, unusedAlias))
+  const usedAlias = STORE.replace('import kotlin.math.max\n', 'import kotlin.math.max\nimport com.example.fakes.Store as items\n')
+  assert.equal(await judged(PRODUCTION, STORE, usedAlias), true)
+})
+
+test('a star import is judged, added or removed', async () => {
+  const star = STORE.replace('import kotlin.math.max\n', 'import kotlin.math.max\nimport com.example.other.*\n')
+  assert.equal(await judged(PRODUCTION, STORE, star), true)
+  assert.equal(await judged(PRODUCTION, star, STORE), true)
+})
+
+test('an import of a convention name is judged even when the code never names it', async () => {
+  for (const name of ['plus', 'getValue', 'component1', 'iterator', 'invoke']) {
+    const after = STORE.replace('import kotlin.math.max\n', `import kotlin.math.max\nimport com.example.other.${name}\n`)
+    assert.equal(await judged(PRODUCTION, STORE, after), true, name)
+  }
+})
+
+test('a name used only in a string template counts as used', async () => {
+  const before = STORE.replace('"added $item"', '"added $item to $Unused"')
+  const after = before.replace('import kotlin.math.max\n', `import kotlin.math.max\n${UNUSED_IMPORT}`)
+  assert.equal(await judged(PRODUCTION, before, after), true)
+})
+
+test('an import change beside a code change is judged', async () => {
+  const after = STORE.replace('import kotlin.math.max\n', `import kotlin.math.max\n${UNUSED_IMPORT}`).replace(
+    'items.size',
+    'items.size + 1',
+  )
+  assert.equal(await judged(PRODUCTION, STORE, after), true)
+})
+
+test('kotlinEditFacts reports the import directives a write adds and removes', () => {
+  const before = 'package a\n\nimport b.C\nimport b.D as E\n\nval x = C()\n'
+  const after = 'package a\n\nimport b.D as E\nimport b.*\n\nval x = C()\n'
+  const facts = kotlinEditFacts(before, after)
+  assert.ok(facts)
+  assert.equal(facts.codeOutsideImportsUnchanged, true)
+  assert.equal(facts.importsUnchanged, false)
+  assert.deepEqual(facts.importsAdded, [{ text: 'b.*' }])
+  assert.deepEqual(facts.importsRemoved, [{ text: 'b.C', boundName: 'C' }])
+  assert.equal(facts.usesName('C'), true)
+  assert.equal(facts.usesName('E'), false)
+})
+
 // The presets: the wrapper sits inside the marker wrappers.
 
 const presets = [

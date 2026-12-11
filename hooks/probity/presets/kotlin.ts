@@ -317,8 +317,9 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
       // Telemetry-only additions pass deterministically — see the
       // KMP preset's note on the TDD/observability tension. So does a
       // write that cannot add behaviour (comments or whitespace only,
-      // or whole lines removed from production code), inside the
-      // marker wrappers, which must see a marker change first.
+      // imports no code refers to, or whole lines removed from
+      // production code), inside the marker wrappers, which must see a
+      // marker change first.
       rules: [
         withCharacterizationTest(
           withMutationProbe(
