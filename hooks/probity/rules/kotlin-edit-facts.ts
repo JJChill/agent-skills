@@ -93,16 +93,23 @@ export function kotlinEditFacts(
 }
 
 /**
- * The file's code as lines of tokens. A line here is a run of tokens
- * with no line break between them, so a multi-line string stays one
- * token and Kotlin's newline-sensitive statement ends are kept. Tokens
- * on a line are joined with a marker for "touching" or "spaced", so a
- * re-indent or trailing whitespace changes nothing but `a+b` becoming
- * `a + b` does (it is rare and the judge can have it).
+ * The file's code as lines of tokens. A line here is a run of code with
+ * no line break between its tokens, so a multi-line string stays one
+ * token and Kotlin's newline-sensitive statement ends are kept. Comments
+ * and imports are cut out first, so a line break inside a block comment
+ * is no line break, as in Kotlin. Whatever else lies between two tokens
+ * is compared too, with whitespace runs folded to one space: the grammar
+ * keeps some code in no node (a nullable type's `?`, a semicolon, an
+ * unsigned literal's suffix), and anything a later grammar hides must
+ * show up as a change. So a re-indent or trailing whitespace changes
+ * nothing, but `a+b` becoming `a + b` does (it is rare and the judge can
+ * have it).
  */
 function scan(parser: AstGrepModule, src: string): Scan | null {
   const root = parser.parse('kotlin', src).root()
   const atoms: { text: string; start: number; end: number }[] = []
+  // Comments and imports: not compared, or compared on their own.
+  const cuts: { start: number; end: number }[] = []
   const imports: KotlinImport[] = []
   const names = new Set<string>()
   const literals: string[] = []
@@ -119,25 +126,27 @@ function scan(parser: AstGrepModule, src: string): Scan | null {
       // that isn't a well-formed comment means the parse can't be trusted.
       const text = node.text()
       if (!text.startsWith('//') && !(text.startsWith('/*') && text.endsWith('*/'))) clean = false
+      cuts.push(rangeOf(node))
       return
     }
     if (kind === 'import_header') {
       const directive = importOf(node)
       if (directive) imports.push(directive)
       else clean = false
+      cuts.push(rangeOf(node))
       return
     }
     const children = node.children()
     if (LITERALS.has(kind) || children.length === 0) {
-      const { start, end } = node.range()
+      const { start, end } = rangeOf(node)
       // A zero-width token is one the parser invented to recover from
       // broken source.
-      if (end.index <= start.index) {
+      if (end <= start) {
         clean = false
         return
       }
       const text = node.text()
-      atoms.push({ text, start: start.index, end: end.index })
+      atoms.push({ text, start, end })
       if (LITERALS.has(kind)) literals.push(text)
       else if (IDENTIFIERS.has(kind)) names.add(unquote(text))
       return
@@ -147,22 +156,53 @@ function scan(parser: AstGrepModule, src: string): Scan | null {
   visit(root)
   if (!clean) return null
   atoms.sort((x, y) => x.start - y.start)
+  cuts.sort((x, y) => x.start - y.start)
+
+  let next = 0
+  // The source between two offsets with every cut taken out.
+  const between = (from: number, to: number): string => {
+    while (next < cuts.length && cuts[next]!.end <= from) next++
+    let out = ''
+    let at = from
+    for (let k = next; k < cuts.length && cuts[k]!.start < to; k++) {
+      if (cuts[k]!.start > at) out += src.slice(at, cuts[k]!.start)
+      at = Math.max(at, cuts[k]!.end)
+    }
+    return at < to ? out + src.slice(at, to) : out
+  }
+  const fold = (text: string) => text.replace(/\s+/g, ' ')
   const lines: string[] = []
   let line = ''
-  atoms.forEach((atom, i) => {
-    if (i > 0) {
-      const gap = src.slice(atoms[i - 1]!.end, atom.start)
-      if (gap.includes('\n')) {
-        lines.push(line)
-        line = ''
-      } else {
-        line += gap.length > 0 ? '\u0002' : '\u0001'
-      }
+  const addGap = (gap: string): void => {
+    const parts = gap.split('\n')
+    if (parts.length === 1) {
+      line += `\u0001${fold(gap)}\u0001`
+      return
     }
+    const head = fold(parts[0]!.trimEnd())
+    if (head) line += `\u0001${head}`
+    if (line) lines.push(line)
+    for (const part of parts.slice(1, -1)) {
+      const text = fold(part.trim())
+      if (text) lines.push(text)
+    }
+    line = fold(parts[parts.length - 1]!.trimStart())
+    if (line) line += '\u0001'
+  }
+  // Text before the first token starts a line; text after the last ends one.
+  addGap(`\n${between(0, atoms[0]?.start ?? src.length)}`)
+  atoms.forEach((atom, i) => {
+    if (i > 0) addGap(between(atoms[i - 1]!.end, atom.start))
     line += atom.text
   })
-  if (atoms.length > 0) lines.push(line)
+  if (atoms.length > 0) addGap(`${between(atoms[atoms.length - 1]!.end, src.length)}\n`)
+  if (line) lines.push(line)
   return { lines, imports, names, literals }
+}
+
+function rangeOf(node: AstGrepNode): { start: number; end: number } {
+  const { start, end } = node.range()
+  return { start: start.index, end: end.index }
 }
 
 function importOf(node: AstGrepNode): KotlinImport | null {
