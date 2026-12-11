@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 
-import { reviewConfig, type ReviewConfig } from './review-config.ts'
+import { reviewConfig, validateReviewConfig, type ReviewConfig, type ReviewRoute } from './review-config.ts'
 import { collectDiff, formatRouting, routeReview, type DiffInput } from './review-router.ts'
 
 const HOMELAB: ReviewConfig = reviewConfig({
@@ -159,6 +159,117 @@ test('should format text output as agent|why lines', () => {
       'silent-failure-hunter|error-handling constructs added/changed\n',
   )
 })
+
+// --- #264: per-route skip policy ---------------------------------------------
+
+const UI_ROUTE = { agent: 'design-conformance-reviewer', why: 'UI sources changed', paths: ['ui/**'] }
+const skipConfig = (...routes: ReviewRoute[]) => reviewConfig({ routes })
+
+test('should carry no skip policy or triggers for a route without one, or with skip: reason', () => {
+  for (const route of [UI_ROUTE, { ...UI_ROUTE, skip: 'reason' as const }]) {
+    const routing = routeReview(skipConfig(route), diff({}, ['ui/Screen.kt']), ROOT)
+    assert.deepEqual(routing.agents, [{ agent: 'design-conformance-reviewer', why: ['UI sources changed'] }])
+  }
+})
+
+test('should carry a route\'s skip policy and the files that fired it', () => {
+  const never = routeReview(skipConfig({ ...UI_ROUTE, skip: 'never' }), diff({}, ['ui/Screen.kt', 'src/A.kt']), ROOT)
+  assert.deepEqual(never.agents, [
+    { agent: 'design-conformance-reviewer', why: ['UI sources changed'], skip: 'never', skipWhy: ['UI sources changed'], triggers: ['ui/Screen.kt'] },
+  ])
+  const keys = routeReview(skipConfig({ ...UI_ROUTE, skip: ['no-visual-change'] }), diff({}, ['ui/Screen.kt']), ROOT)
+  assert.deepEqual(keys.agents[0]?.skip, ['no-visual-change'])
+})
+
+test('should name the file, never the line text, that an added line fired a policy route in', () => {
+  const route = { agent: 'security-auditor', why: 'secrets', added: /apiKey/, skip: 'never' as const }
+  const input = diff({ 'a/src/main/A.kt': ['val x = 1', '  val apiKey = "sk-live-123"'], 'a/src/main/B.kt': ['apiKey()'] })
+  const routing = routeReview(skipConfig(route), input, ROOT)
+  assert.deepEqual(routing.agents[0]?.triggers, ['a/src/main/A.kt (an added line)', 'a/src/main/B.kt (an added line)'])
+  assert.doesNotMatch(JSON.stringify(routing), /sk-live/)
+})
+
+test('should keep the reasons of policy routes apart from the reviewer\'s other reasons', () => {
+  const config = reviewConfig({
+    routes: [
+      { agent: 'agent-skills:design-conformance-reviewer', why: 'UI sources changed', paths: ['ui/**'], skip: ['no-visual-change'] },
+      { agent: 'design-conformance-reviewer', why: 'theme touched', paths: ['theme/**'] },
+    ],
+    always: ['design-conformance-reviewer'],
+  })
+  const obligation = { glob: '!ui/**', id: 'thin-ui', reviewWith: 'design-conformance-reviewer', check: 'renders only', reason: 'r' }
+  const routing = routeReview(config, diff({}, ['ui/Screen.kt', 'theme/Colors.kt']), ROOT, [obligation])
+  assert.deepEqual(routing.agents, [
+    {
+      agent: 'agent-skills:design-conformance-reviewer',
+      why: ['UI sources changed', 'theme touched', 'obligation thin-ui: renders only', 'runs on every change'],
+      skip: ['no-visual-change'],
+      skipWhy: ['UI sources changed'],
+      triggers: ['ui/Screen.kt'],
+    },
+  ])
+})
+
+test('should combine the policies of every route that selects one reviewer, strictest first', () => {
+  const ui = diff({}, ['ui/Screen.kt'])
+  const both = (a: ReviewRoute[], b: ReviewRoute[]) =>
+    routeReview(skipConfig(...a, ...b), ui, ROOT).agents[0]?.skip
+  const list = (skip: string[]) => [{ ...UI_ROUTE, skip }]
+  const plain = [{ ...UI_ROUTE, why: 'other' }]
+  // never wins over a list and over reason
+  assert.equal(both([{ ...UI_ROUTE, skip: 'never' }], list(['no-visual-change'])), 'never')
+  assert.equal(both(list(['no-visual-change']), [{ ...UI_ROUTE, skip: 'never' }]), 'never')
+  // reason adds no constraint
+  assert.deepEqual(both(plain, list(['no-visual-change'])), ['no-visual-change'])
+  // two lists: a reason must satisfy both, so only shared keys remain
+  assert.deepEqual(both(list(['no-visual-change', 'no-design-source']), list(['no-design-source', 'copy-only'])), ['no-design-source'])
+  // two lists sharing no key: nothing is accepted, only a run
+  assert.deepEqual(both(list(['no-visual-change']), list(['copy-only'])), [])
+})
+
+test('should leave always and fallback agents at the default policy', () => {
+  const config = reviewConfig({ routes: [{ ...UI_ROUTE, skip: 'never' }], always: ['code-reviewer'] })
+  const routing = routeReview(config, diff({}, ['ui/Screen.kt']), ROOT)
+  assert.deepEqual(routing.agents.find((a) => a.agent === 'code-reviewer'), { agent: 'code-reviewer', why: ['runs on every change'] })
+})
+
+test('should show a skip policy as a third text field, and only when there is one', () => {
+  const routes = [
+    { ...UI_ROUTE, skip: ['no-visual-change', 'no-design-source'] },
+    { agent: 'code-reviewer', why: 'source', paths: ['ui/**'] },
+    { agent: 'security-auditor', why: 'auth', paths: ['ui/**'], skip: 'never' as const },
+  ]
+  assert.equal(
+    formatRouting(routeReview(skipConfig(...routes), diff({}, ['ui/Screen.kt']), ROOT), 'text'),
+    'code-reviewer|source\n' +
+      'design-conformance-reviewer|UI sources changed|skip: no-visual-change, no-design-source\n' +
+      'security-auditor|auth|skip: never\n',
+  )
+  const clash = skipConfig({ ...UI_ROUTE, skip: ['a-key'] }, { ...UI_ROUTE, why: 'other', skip: ['b-key'] })
+  assert.equal(
+    formatRouting(routeReview(clash, diff({}, ['ui/Screen.kt']), ROOT), 'text'),
+    'design-conformance-reviewer|UI sources changed; other|skip: never (its routes share no skip key)\n',
+  )
+})
+
+const badSkips: [string, unknown, RegExp][] = [
+  ['an unknown word', 'sometimes', /skip must be 'reason', 'never' or a list of kebab-case keys/],
+  ['an empty list', [], /an empty list would refuse every skip; write skip: 'never'/],
+  ['a key that is not kebab-case', ['No_Visual'], /skip key "No_Visual" is not kebab-case/],
+  ['a key that is not a string', [7], /skip key 7 is not kebab-case/],
+  ['a list with a key twice', ['no-visual-change', 'copy-only', 'no-visual-change'], /skip key "no-visual-change" is listed twice/],
+]
+for (const [label, skip, expected] of badSkips) {
+  test(`should refuse a route whose skip is ${label}, naming the agent`, () => {
+    const config = skipConfig({ ...UI_ROUTE, skip: skip as never })
+    assert.throws(() => routeReview(config, diff({}, ['ui/Screen.kt']), ROOT), (error: Error) => {
+      assert.match(error.message, /^Invalid review route for design-conformance-reviewer: /)
+      assert.match(error.message, expected)
+      return true
+    })
+    assert.throws(() => validateReviewConfig(config), expected)
+  })
+}
 
 // --- collecting the diff from git -------------------------------------------
 

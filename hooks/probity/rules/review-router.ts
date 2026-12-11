@@ -6,6 +6,8 @@ import {
   DEFAULT_NON_CODE,
   DEFAULT_TEST_PATHS,
   type ReviewConfig,
+  type SkipPolicy,
+  validateReviewConfig,
 } from './review-config.js'
 import type { ReviewedExemption } from './review-obligations.js'
 import { isWithin } from './commit-target.js'
@@ -28,7 +30,16 @@ export type DiffInput = {
   binary: string[]
 }
 
-export type RoutedAgent = { agent: string; why: string[] }
+/**
+ * `skip`, `skipWhy` and `triggers` are present only when a route that
+ * selected the agent has a skip policy other than 'reason' (#264).
+ * `skip` is the strictest of those policies: 'never', or the keys every
+ * list accepts (empty when the lists share none, so only a run is
+ * accepted). `skipWhy` holds those routes' reasons, and `triggers` the
+ * files that fired them, a file fired by an added line marked
+ * `(an added line)`; the line itself is never copied.
+ */
+export type RoutedAgent = { agent: string; why: string[]; skip?: 'never' | string[]; skipWhy?: string[]; triggers?: string[] }
 /** An obligation (#181) the diff incurs: a changed file sits in its exemption. */
 export type IncurredObligation = Omit<ReviewedExemption, 'glob'> & { files: string[] }
 export type Routing = { agents: RoutedAgent[]; obligations?: IncurredObligation[] }
@@ -55,6 +66,7 @@ export function routeReview(
   top: string,
   obligations: readonly ReviewedExemption[] = [],
 ): Routing {
+  validateReviewConfig(config)
   const root = config.root === undefined ? top : isAbsolute(config.root) ? config.root : resolve(top, config.root)
   const absolute = (file: string) => `${top.replace(/\/$/, '')}/${file}`
   const matcher = (globs: string[]) => buildMatcher(globs.map((glob) => anchorGlob(glob, root)))
@@ -73,23 +85,25 @@ export function routeReview(
     const entry = found.get(key) ?? { agent, why: [] }
     if (why && !entry.why.includes(why)) entry.why.push(why)
     found.set(key, entry)
+    return entry
   }
 
   for (const route of config.routes ?? []) {
-    const byPath = route.paths?.length
-      ? files.some((file) => matcher(route.paths!)(absolute(file)))
-      : false
+    const inPaths = route.paths?.length ? matcher(route.paths) : undefined
+    const byPath = (file: string) => inPaths !== undefined && inPaths(absolute(file))
     const inScope = route.lines === 'code' ? isCode : isProd
-    const byLine =
+    const byLine = (file: string) =>
       route.added !== undefined &&
-      files.some(
-        (file) =>
-          inScope(file) &&
-          (input.added[file] ?? []).some(
-            (line) => test(route.added!, line) && !(route.notAdded && test(route.notAdded, line)),
-          ),
-      )
-    if (byPath || byLine) add(route.agent, route.why)
+      inScope(file) &&
+      (input.added[file] ?? []).some((line) => test(route.added!, line) && !(route.notAdded && test(route.notAdded, line)))
+    const skip = route.skip === 'reason' ? undefined : route.skip
+    if (skip === undefined) {
+      // No policy: stop at the first file that fires, as before #264.
+      if (files.some(byPath) || files.some(byLine)) add(route.agent, route.why)
+      continue
+    }
+    const triggers = files.flatMap((file) => (byPath(file) ? [file] : byLine(file) ? [`${file} (an added line)`] : []))
+    if (triggers.length > 0) applySkip(add(route.agent, route.why), skip, route.why, triggers)
   }
 
   if (found.size === 0 && files.some(isProd)) {
@@ -109,6 +123,20 @@ export function routeReview(
   return { agents, obligations: incurred }
 }
 
+/** Narrows `entry`'s skip policy by one more route's: never wins, lists intersect. */
+function applySkip(entry: RoutedAgent, skip: Exclude<SkipPolicy, 'reason'>, why: string, triggers: string[]): void {
+  if (entry.skip === 'never' || skip === 'never') entry.skip = 'never'
+  else entry.skip = entry.skip === undefined ? [...skip] : entry.skip.filter((key) => skip.includes(key))
+  entry.skipWhy = [...new Set([...(entry.skipWhy ?? []), why])]
+  entry.triggers = [...new Set([...(entry.triggers ?? []), ...triggers])]
+}
+
+/** A routed agent's skip policy as text: `never`, or the accepted keys. */
+export function describeSkip(skip: 'never' | string[]): string {
+  if (skip === 'never') return 'never'
+  return skip.length === 0 ? 'never (its routes share no skip key)' : skip.join(', ')
+}
+
 /**
  * A warning when `config.root` lies outside the repository at `top`, as
  * when an absolute root names the main checkout but the router runs in
@@ -126,10 +154,13 @@ export function rootWarning(config: ReviewConfig, top: string): string | undefin
   )
 }
 
-/** `text`: one `agent|why; why` line per agent. `json`: the routing object. */
+/** `text`: one `agent|why; why` line per agent, plus `|skip: <policy>` when
+ *  the agent has one (#264). `json`: the routing object. */
 export function formatRouting(routing: Routing & { base?: string }, format: 'text' | 'json'): string {
   if (format === 'json') return `${JSON.stringify(routing, null, 2)}\n`
-  return routing.agents.map(({ agent, why }) => `${agent}|${why.join('; ')}\n`).join('')
+  return routing.agents
+    .map(({ agent, why, skip }) => `${agent}|${why.join('; ')}${skip === undefined ? '' : `|skip: ${describeSkip(skip)}`}\n`)
+    .join('')
 }
 
 // --- collecting the diff ----------------------------------------------------
