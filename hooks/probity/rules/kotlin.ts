@@ -1065,8 +1065,9 @@ function tddNeedsNoJudge(facts: KotlinEditFacts): boolean {
   // A marker turns a deliberate break or a born-green test on or off;
   // its round-trip wrappers and the judge must see that.
   if (facts.probityMarkersChanged) return false
-  if (!facts.importsUnchanged && !facts.importChangeIsInert) return false
-  return facts.unchanged || facts.codeOutsideImportsUnchanged
+  if (facts.unchanged) return true
+  if (facts.importsUnchanged) return facts.codeUnchanged
+  return facts.importChangeIsInert && facts.codeOutsideImportsUnchanged
 }
 
 /**

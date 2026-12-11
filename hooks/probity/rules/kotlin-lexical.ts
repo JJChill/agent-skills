@@ -193,6 +193,18 @@ export function splitImportLines(text: string): { imports: string[]; rest: strin
   return { imports, rest }
 }
 
+/**
+ * The names an import line binds or hides: its alias and the last
+ * segment it renames, or only the last segment, each without backticks.
+ * Null for a star import, whose names can't be known.
+ */
+export function importLineNames(line: string): string[] | null {
+  const match = new RegExp(`^import (?:${SEGMENT}\\.)*(${SEGMENT}|\\*)(?: as (${SEGMENT}))?;?$`, 'u').exec(line)
+  if (!match || match[1] === '*') return null
+  const unquote = (name: string) => name.replace(/^`|`$/g, '')
+  return [match[1]!, ...(match[2] ? [match[2]] : [])].map(unquote)
+}
+
 /** Whether `name` occurs in `text` as a whole identifier, wherever it is. */
 export function mentionsIdentifier(text: string, name: string): boolean {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')

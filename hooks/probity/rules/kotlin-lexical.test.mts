@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { kotlinCommentFreeText, mentionsIdentifier, splitImportLines } from './kotlin-lexical.ts'
+import { importLineNames, kotlinCommentFreeText, mentionsIdentifier, splitImportLines } from './kotlin-lexical.ts'
 
 const text = kotlinCommentFreeText
 
@@ -63,6 +63,14 @@ test('import lines are told apart from code', () => {
     imports: ['import b.C', 'import b.`d e` as F', 'import b.*'],
     rest: ['package a', 'import c.D; val x = 1', 'val y = 2'],
   })
+})
+
+test('an import line names what it binds and what it hides', () => {
+  assert.deepEqual(importLineNames('import b.C'), ['C'])
+  assert.deepEqual(importLineNames('import b.println as logLine'), ['println', 'logLine'])
+  assert.deepEqual(importLineNames('import b.`total of`'), ['total of'])
+  assert.equal(importLineNames('import b.*'), null)
+  assert.equal(importLineNames('val x = 1'), null)
 })
 
 test('a whole identifier is found anywhere, strings included', () => {
