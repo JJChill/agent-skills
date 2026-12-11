@@ -148,11 +148,12 @@ How often each reviewer runs, how many findings it raises and fixes, and what ha
 npx probity-review-report [--range <base>..<head>] [--format text|json] [--min-class-count <n>] [--all-first-parent] [--root <dir>]
 ```
 
-- **Which commits.** The merge commits on the first-parent line of `--range`, the same walk as `probity-review-record`, or every first-parent commit with `--all-first-parent`. With no range, the whole first-parent history of `HEAD`. A commit with no record, or with a malformed one, is counted and skipped; the report never fails on what it finds. It exits 2 on a usage or git error.
-- **Per reviewer and in total:** runs, skips, findings, fixed, the fix rate, and the runs with zero findings and their share of all runs.
+- **Which commits.** The merge commits on the first-parent line of `--range`, the same walk as `probity-review-record`, or every first-parent commit with `--all-first-parent`. With no range, the whole first-parent history of `HEAD`. A commit with no record, or with a malformed one, is counted and skipped; the text lists the malformed ones, up to ten, under the summary line. The report never fails on what it finds. It exits 2 on a usage or git error, with git's own message.
+- **Shallow clones.** In a shallow clone the history may be cut short, so the report warns on stderr and in the text, and the JSON has `shallow: true`. Fetch full history (`fetch-depth: 0` in GitHub Actions) before reading the numbers.
+- **Per reviewer and in total:** runs, skips, findings, fixed, the fix rate, and the runs with zero findings and their share of all runs. The fix rate is fixed out of findings other than tallied FYI notes, which are never fixed, and is blank when there are none.
 - **Findings by severity**, from the tallies. Findings on reviewer lines without tallies go in a *no severity recorded* column, so older history is counted, not dropped.
-- **Findings not fixed:** deferred, rejected, FYI (which need no line), and *no disposition recorded*, the remainder that no line accounts for. A sentence under the table gives that remainder as a share of all findings not fixed. Malformed `Review-finding:` lines in an otherwise valid record are counted there too.
-- **Finding classes:** each class's findings, fixed and not fixed, per reviewer, most frequent first, with the issues deferred ones went to. Classes seen at least `--min-class-count` times (default 3) are listed under a heading that says they recur and may each deserve a rule.
+- **Findings not fixed:** deferred, rejected, FYI (which need no line), and *no disposition recorded*, the remainder that no line accounts for. A sentence under the table gives that remainder as a share of all findings not fixed. Malformed `Review-finding:` lines in an otherwise valid record are counted there too. Without `requireFindingDispositions` a record can list more deferred or rejected lines than findings left unfixed; in each run they are counted up to the findings left after FYI notes, deferred first, so the columns always sum to *not fixed*, and a sentence gives the lines beyond that.
+- **Finding classes:** each class's findings, fixed and not fixed, per reviewer, most frequent first, with the issues deferred ones went to. A classed line counts only when its reviewer ran in that record and its severity is not `fyi`, the same lines the tables count. Classes seen at least `--min-class-count` times (default 3) are listed under a heading that says they recur and may each deserve a rule.
 - **No clean run.** A reviewer with at least 20 runs (`PADDING_MIN_RUNS` in `rules/review-report.ts`) and none with zero findings is named in one sentence with its run count. A clean change is a valid review result, so a reviewer that never reports one is worth a look.
 
 `--format json` prints the same numbers as one object, `version: 1`:
@@ -160,10 +161,11 @@ npx probity-review-report [--range <base>..<head>] [--format text|json] [--min-c
 | Field | Holds |
 |---|---|
 | `range` | the `--range` given, or `null` for the whole history of `HEAD` |
+| `shallow` | `true` when read from a shallow clone |
 | `commits` | `{ read, withRecord, withoutRecord, malformed }` |
 | `malformedCommits` | `[{ commit, subject }]` for each malformed record |
 | `malformedFindingLines` | malformed `Review-finding:` lines in valid records |
-| `reviewers`, `total` | per reviewer, and summed: `{ agent, runs, skips, findings, fixed, fixRate, cleanRuns, cleanRunShare, bySeverity, notFixed }`. `fixRate` and `cleanRunShare` are fractions, or `null` with nothing to divide by. `bySeverity` has `critical`, `required`, `optional`, `nit`, `fyi` and `unrecorded`; `notFixed` has `total`, `deferred`, `rejected`, `fyi` and `noDisposition` |
+| `reviewers`, `total` | per reviewer, and summed: `{ agent, runs, skips, findings, fixed, fixRate, cleanRuns, cleanRunShare, bySeverity, notFixed }`. `fixRate` (fixed out of findings minus tallied FYI notes) and `cleanRunShare` are fractions, or `null` with nothing to divide by. `bySeverity` has `critical`, `required`, `optional`, `nit`, `fyi` and `unrecorded`; `notFixed` has `total`, `deferred`, `rejected`, `fyi` and `noDisposition`, which sum to `total`, and `extraLines`, the deferred or rejected lines beyond the findings left unfixed |
 | `minClassCount`, `recurringClasses` | the threshold, and the classes at or above it |
 | `classes` | `[{ class, findings, fixed, notFixed, byReviewer: { <agent>: { fixed, notFixed } }, deferredTo }]`, most frequent first |
 | `padding` | `[{ agent, runs }]` for each reviewer with no clean run in at least 20 |
