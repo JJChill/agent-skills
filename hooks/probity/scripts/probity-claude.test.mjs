@@ -1070,3 +1070,37 @@ test('the wrapper reads hundreds of KiB of unclosed response starts well within 
   assert.equal(res.stdout, UNCLOSED)
   assert.ok(res.ms < 4000, `took ${res.ms} ms`)
 })
+
+// Issue #289, review: a signal to the wrapper while a tree is already
+// being stopped (at the deadline or after a drain) re-raised at once and
+// left the processes running; so did a second signal.
+const STUBBORN = "process.on('SIGTERM', () => {}); record(process.pid); await sleep()"
+
+/** Starts the wrapper, sends it `signals` at the given times after the rule ran, and waits for it to end. */
+async function signalWrapper(dir, env, signals) {
+  const wrapper = spawn(process.execPath, [WRAPPER], { cwd: dir, env, stdio: ['pipe', 'ignore', 'ignore'] })
+  wrapper.stdin.end(JSON.stringify({ session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: dir, tool_name: 'Bash', tool_input: { command: 'ls' } }))
+  const exited = once(wrapper, 'exit')
+  const started = Date.now()
+  assert.ok(await waitFor(() => recorded(dir).length > 0, 15_000), 'the rule never ran')
+  for (const [at, signal] of signals) {
+    await new Promise((done) => setTimeout(done, Math.max(0, started + at - Date.now())))
+    wrapper.kill(signal)
+  }
+  return exited
+}
+
+test('a SIGTERM just after the deadline still stops a child that ignores SIGTERM (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(t, STUBBORN)
+  // The deadline counts from the wrapper's start, about when the rule records.
+  await signalWrapper(dir, hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }), [[2300, 'SIGTERM']])
+  assert.equal(recorded(dir).length, 1)
+  await assertGone(recorded(dir))
+})
+
+test('two SIGTERMs 50 ms apart still stop a child that ignores SIGTERM (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(t, STUBBORN)
+  await signalWrapper(dir, hookEnv(), [[300, 'SIGTERM'], [350, 'SIGTERM']])
+  assert.equal(recorded(dir).length, 1)
+  await assertGone(recorded(dir))
+})

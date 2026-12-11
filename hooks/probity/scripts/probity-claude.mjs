@@ -573,6 +573,7 @@ const DRAIN_MS = 1000
 
 /** Whether the child has exited and nothing is left in its process group. */
 function treeGone(child) {
+  if (child.pid === undefined) return true
   if (child.exitCode === null && child.signalCode === null) return false
   if (!POSIX) return true
   try {
@@ -651,13 +652,20 @@ async function stopTrees(handles, graceMs, first = 'SIGTERM') {
  * are stopped and settle as timed out, except that a child which has
  * exited keeps its verdict. While they run, a SIGTERM, SIGINT or SIGHUP
  * to the wrapper (the Kiro shim signals the wrapper's group, which no
- * longer holds the children) stops their trees first, then ends the
- * wrapper with that signal.
+ * longer holds the children) stops every tree not yet gone, settled or
+ * already being stopped, waits for the stops already under way, and
+ * then ends the wrapper with that signal. A further signal meanwhile
+ * changes nothing.
  */
 async function runUntil(handles, deadline) {
+  let lateStop = Promise.resolve()
+  let signalled = false
   const onSignal = async (signal) => {
+    if (signalled) return
+    signalled = true
+    await stopTrees(handles.filter((handle) => !treeGone(handle.child)), 500, signal)
+    await Promise.all([lateStop, ...handles.map((handle) => handle.stopping)])
     for (const name of FORWARDED_SIGNALS) process.off(name, onSignal)
-    await stopTrees(handles.filter((handle) => !handle.isSettled()), 500, signal)
     process.kill(process.pid, signal)
   }
   if (POSIX) for (const name of FORWARDED_SIGNALS) process.on(name, onSignal)
@@ -672,10 +680,12 @@ async function runUntil(handles, deadline) {
   if (late) {
     const running = handles.filter((handle) => !handle.isSettled())
     for (const handle of running) handle.settle(handle.exit ?? { status: 1, signal: null, timedOut: true })
-    await stopTrees(running, 1000)
+    lateStop = stopTrees(running, 1000)
+    await lateStop
   }
   await Promise.all(handles.map((handle) => handle.stopping))
-  for (const name of FORWARDED_SIGNALS) process.off(name, onSignal)
+  // A signal being handled keeps its listener until the wrapper ends.
+  if (!signalled) for (const name of FORWARDED_SIGNALS) process.off(name, onSignal)
   return Promise.all(handles.map((handle) => handle.done))
 }
 
