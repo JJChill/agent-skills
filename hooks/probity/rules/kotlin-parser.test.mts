@@ -30,6 +30,29 @@ test('strings nested more than 1,000 deep are not safe to parse', () => {
   }
 })
 
+test('strings hidden behind a lenient character literal are counted', () => {
+  // Inside a template, the grammar reads a too-long character literal as
+  // code and opens every string in it; the scanner must not call that
+  // one literal. Only the guard is asked: the parser would abort.
+  const hidden = `val s = "\${ '${'"${'.repeat(1030)}1${'}"'.repeat(1030)}' }"\n`
+  assert.equal(isSafeToParseKotlin(hidden), false)
+  assert.equal(isSafeToParseKotlin(`val s = "\${ '${'"${'.repeat(10)}1${'}"'.repeat(10)}' }"\n`), true)
+})
+
+test('the fallback bounds comment openers times length at 25 million', () => {
+  // Text the scanner can't follow (a multi-dollar string) falls back to
+  // the counts; closed comments are cheap, so this only tests the bound.
+  const base = 'val m = $$"a"\n'
+  const fill = (length: number, openers: number) => {
+    const comments = '/* x */\n'.repeat(openers)
+    return base + comments + 'x'.repeat(length - base.length - comments.length)
+  }
+  assert.equal(isSafeToParseKotlin(fill(100_000, 250)), true)
+  assert.equal(isSafeToParseKotlin(fill(100_000, 251)), false)
+  assert.equal(isSafeToParseKotlin(fill(1_000_000, 25)), true)
+  assert.equal(isSafeToParseKotlin(fill(1_000_000, 26)), false)
+})
+
 test('thousands of templates side by side are safe to parse', () => {
   // They never nest, so the grammar's string stack stays shallow.
   const builders = Array.from({ length: 3000 }, (_, i) => `fun m${i}(a: String) = "row $i: \${a} and \${a.length}"`).join('\n')

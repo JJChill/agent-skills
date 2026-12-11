@@ -127,19 +127,20 @@ function blockCommentEnd(src: string, from: number, state: State): number {
 function literalEnd(src: string, from: number, state: State, open: number): number {
   const c = src[from]
   if (c === '`') {
+    // A backticked name holds one or more characters, none a line break.
     for (let i = from + 1; i < src.length; i++) {
-      if (src[i] === '`') return i + 1
+      if (src[i] === '`') return i > from + 1 ? i + 1 : -1
       if (isLineBreak(src[i]!)) return -1
     }
     return -1
   }
   if (c === "'") {
-    for (let i = from + 1; i < src.length; i++) {
-      if (src[i] === '\\') i++
-      else if (src[i] === "'") return i + 1
-      else if (isLineBreak(src[i]!)) return -1
-    }
-    return -1
+    // Exactly one character other than `'`, `\` or a line break, or one
+    // escape, then the closing quote.
+    const next = src[from + 1]
+    if (next === undefined || next === "'" || isLineBreak(next)) return -1
+    const end = next === '\\' ? escapeEnd(src, from + 1) : from + 2
+    return end > 0 && src[end] === "'" ? end + 1 : -1
   }
   // A multi-dollar string (`$$"..."`) changes what a template is; give up.
   if (from > 0 && src[from - 1] === '$') return -1
@@ -150,13 +151,28 @@ function literalEnd(src: string, from: number, state: State, open: number): numb
     : stringEnd(src, from + 1, state, depth)
 }
 
-/** A regular string: `\` escapes, `${ }` templates, no line breaks. */
+const SIMPLE_ESCAPES = new Set(['t', 'b', 'n', 'r', "'", '"', '\\', '$'])
+const isHexDigit = (c: string | undefined) => c !== undefined && /^[0-9a-fA-F]$/.test(c)
+
+/** The end of the escape whose backslash is at `from`, or -1 when it is
+ *  not one Kotlin accepts: `\t \b \n \r \' \" \\ \$` or `\u` and four
+ *  hex digits. */
+function escapeEnd(src: string, from: number): number {
+  const c = src[from + 1]
+  if (c !== undefined && SIMPLE_ESCAPES.has(c)) return from + 2
+  if (c !== 'u') return -1
+  for (let k = from + 2; k < from + 6; k++) if (!isHexDigit(src[k])) return -1
+  return from + 6
+}
+
+/** A regular string: Kotlin's escapes, `${ }` templates, no line breaks. */
 function stringEnd(src: string, from: number, state: State, depth: number): number {
   let i = from
   while (i < src.length) {
     const c = src[i]!
     if (c === '\\') {
-      i += 2
+      i = escapeEnd(src, i)
+      if (i < 0) return -1
     } else if (c === '"') {
       return i + 1
     } else if (isLineBreak(c)) {

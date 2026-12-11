@@ -215,6 +215,11 @@ test('a raw string with a backslash before a quote or dollar sign is judged', as
   assert.equal(kotlinEditFacts(dollar, dollar), null)
 })
 
+test('a comment edit in a file with ordinary character literals skips the judge', async () => {
+  const chars = STORE.replace('println("added $item")', "println(\"added $item\" + '.' + '\\n' + '\\u00e9' + '\\'')")
+  assertMechanicalPass(await skipped(PRODUCTION, chars, chars.replace('Keeps items', 'Holds items')))
+})
+
 test('a changed character literal or string delimiter is judged', async () => {
   // The parser keeps neither a character's value nor a string's quotes
   // as separate tokens, so literals must be compared whole.
