@@ -1,5 +1,7 @@
 import { createRequire } from 'node:module'
 
+import { kotlinLexicalReport } from './kotlin-lexical.js'
+
 /** The parts of an ast-grep node the Kotlin rules use. */
 export type AstGrepNode = {
   ancestors(): AstGrepNode[]
@@ -17,17 +19,17 @@ export type AstGrepModule = {
 /**
  * The grammar's scanner keeps one stack entry per open string and calls
  * `abort()` past 1,024 of them, which kills the hook process where no
- * `catch` can see it. A string can only be that deep if the text holds
- * more than 1,023 `${`.
+ * `catch` can see it. Strings nest only inside another string's `${ }`.
  */
-const MAX_TEMPLATE_OPENERS = 1000
+const MAX_STRING_DEPTH = 1000
 
 /**
- * Unclosed `/*` openers cost the parser about their number times the
- * length of the text: 2,000 of them before 1 MiB of code took over 30
- * seconds. This bound keeps the worst case to a few seconds, while a
- * large file of closed KDoc comments stays well under it.
+ * The fallback limits, for text the lexical scanner can't follow: a
+ * string can only be 1,024 deep if the text holds more than 1,023 `${`,
+ * and unclosed `/*` openers cost the parser about their number times the
+ * text's length (2,000 before 1 MiB of code took over 30 seconds).
  */
+const MAX_TEMPLATE_OPENERS = 1000
 const MAX_COMMENT_OPENER_COST = 200_000_000
 
 function count(text: string, token: string, limit: number): number {
@@ -36,16 +38,33 @@ function count(text: string, token: string, limit: number): number {
   return found
 }
 
+function withinCountLimits(text: string): boolean {
+  if (count(text, '${', MAX_TEMPLATE_OPENERS) > MAX_TEMPLATE_OPENERS) return false
+  const openerLimit = Math.floor(MAX_COMMENT_OPENER_COST / Math.max(1, text.length))
+  return count(text, '/*', openerLimit) <= openerLimit
+}
+
 /**
  * Whether `text` can be handed to the Kotlin parser without risking the
  * process or the hook's time limit. Every parse through
  * {@link loadKotlinAstGrep} checks it; a caller that gets "not safe"
  * must ask the judge instead.
+ *
+ * It decides from what actually aborts or stalls the grammar, read by
+ * the lexical scanner in `kotlin-lexical.ts`: strings nested more than
+ * 1,000 deep, and a block comment left open. The dependency runs one
+ * way: this guard uses the scanner, and the scanner never touches the
+ * parser, so the two stay independent readings of a file. Where the
+ * scanner can't follow the text (a multi-dollar string, say), or a raw
+ * string holds a backslash before a quote or dollar sign, which is where
+ * the grammar's string boundaries differ from the scanner's, the raw
+ * count limits decide instead.
  */
 export function isSafeToParseKotlin(text: string): boolean {
-  if (count(text, '${', MAX_TEMPLATE_OPENERS) > MAX_TEMPLATE_OPENERS) return false
-  const openerLimit = Math.floor(MAX_COMMENT_OPENER_COST / Math.max(1, text.length))
-  return count(text, '/*', openerLimit) <= openerLimit
+  const report = kotlinLexicalReport(text)
+  if (report.unclosedComment) return false
+  if (report.text !== null && !report.rawStringBackslash) return report.maxStringDepth <= MAX_STRING_DEPTH
+  return withinCountLimits(text)
 }
 
 let astGrep: AstGrepModule | null | undefined

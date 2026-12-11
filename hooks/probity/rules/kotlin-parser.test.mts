@@ -8,34 +8,68 @@ import { kotlinEditFacts } from './kotlin-edit-facts.ts'
 import { isSafeToParseKotlin, loadKotlinAstGrep } from './kotlin-parser.ts'
 
 // No test here hands an unsafe text to the real parser: past 1,024 open
-// strings the grammar's scanner aborts the whole process.
+// strings the grammar's scanner aborts the whole process. A refusal by
+// the guard is an error the loader throws before the grammar sees the
+// text, so the tests that expect one never reach it.
 
-test('more than 1,000 string templates is not safe to parse', () => {
-  assert.equal(isSafeToParseKotlin(`val s = "${'${a}'.repeat(1000)}"`), true)
-  assert.equal(isSafeToParseKotlin(`val s = "${'${a}'.repeat(1001)}"`), false)
-  // The nested form that aborts the scanner, counted without parsing it.
-  assert.equal(isSafeToParseKotlin(`val s = ${'"${'.repeat(1025)}1${'}"'.repeat(1025)}`), false)
+const nested = (depth: number) => `val s = ${'"${'.repeat(depth)}1${'}"'.repeat(depth)}\n`
+const code = (bytes: number) => {
+  let text = ''
+  for (let i = 0; text.length < bytes; i++) text += `fun g${i}(a: Int) = a + ${i}\n`
+  return text
+}
+
+test('strings nested more than 1,000 deep are not safe to parse', () => {
+  assert.equal(isSafeToParseKotlin(nested(1000)), true)
+  for (const depth of [1025, 5000]) {
+    assert.equal(isSafeToParseKotlin(nested(depth)), false, String(depth))
+    assert.throws(() => loadKotlinAstGrep()!.parse('kotlin', nested(depth)), /not safe to parse/)
+  }
 })
 
-test('comment openers times text length past the cost limit is not safe to parse', () => {
-  // Unclosed openers cost about their number times the length of the text.
-  const code = 'val x = listOf(1, 2, 3)\n'
-  assert.equal(isSafeToParseKotlin(`${'/* '.repeat(2000)}\n${code.repeat(4500)}`), false)
-  assert.equal(isSafeToParseKotlin(`${'/* '.repeat(200)}\n${code.repeat(4500)}`), true)
-  // A large file full of closed KDoc comments is still parsed.
-  const documented = Array.from({ length: 2000 }, (_, i) => `/** Returns ${i}. */\nfun value${i}(): Int = ${i}\n`).join('\n')
-  assert.ok(documented.length > 80_000)
+test('thousands of templates side by side are safe to parse', () => {
+  // They never nest, so the grammar's string stack stays shallow.
+  const builders = Array.from({ length: 3000 }, (_, i) => `fun m${i}(a: String) = "row $i: \${a} and \${a.length}"`).join('\n')
+  assert.ok(builders.split('${').length > 5000)
+  assert.equal(isSafeToParseKotlin(builders), true)
+  assert.equal(loadKotlinAstGrep()!.parse('kotlin', builders).root().kind(), 'source_file')
+})
+
+test('an unclosed block comment is not safe to parse, however short the file', () => {
+  // Unclosed openers make parsing slow in proportion to the text after them.
+  const unclosed = `package a\n\nval x = 1\n/* open\n${code(1000)}`
+  assert.equal(isSafeToParseKotlin(unclosed), false)
+  const started = performance.now()
+  assert.throws(() => loadKotlinAstGrep()!.parse('kotlin', unclosed), /not safe to parse/)
+  assert.ok(performance.now() - started < 100)
+  assert.equal(isSafeToParseKotlin('val x = 1 /* shut */\nval s = "/* in a string"'), true)
+})
+
+test('a large file with a KDoc on every function is parsed, and a comment edit in it skips the judge', () => {
+  const documented = Array.from({ length: 7000 }, (_, i) => `/** Returns ${i}. */\nfun value${i}(): Int = ${i}\n`).join('\n')
+  assert.ok(documented.length > 300 * 1024)
   assert.equal(isSafeToParseKotlin(documented), true)
   const facts = kotlinEditFacts(documented, documented.replace('Returns 7.', 'Returns seven.'))
   assert.equal(facts?.codeUnchanged, true)
 })
 
-test('the loaded parser refuses text that is not safe to parse', () => {
-  const parser = loadKotlinAstGrep()
-  assert.ok(parser)
-  // Sequential templates: the guard refuses them before the real parser runs.
-  assert.throws(() => parser.parse('kotlin', `val s = "${'${a}'.repeat(1001)}"`), /not safe to parse/)
-  assert.equal(parser.parse('kotlin', 'val s = "${a}"').root().kind(), 'source_file')
+test('text the scanner cannot follow falls back to the count limits', () => {
+  // A multi-dollar string: the scanner gives up, so the counts decide.
+  const multiDollar = 'val s = $$"""a $$b"""\n'
+  assert.equal(isSafeToParseKotlin(`${multiDollar}val t = "${'${a}'.repeat(10)}"\n`), true)
+  assert.equal(isSafeToParseKotlin(`${multiDollar}val t = "${'${a}'.repeat(1001)}"\n`), false)
+  assert.equal(isSafeToParseKotlin(`${multiDollar}${'/* x */\n'.repeat(3000)}${code(70_000)}`), false)
+})
+
+test('a raw string with a backslash before a quote falls back to the count limits', () => {
+  // There the grammar's string boundaries differ from the scanner's, so
+  // the scanner's nesting depth can't be trusted.
+  const desync = 'val a = """x\\"""\n'
+  const sideBySide = `val t = "${'${a}'.repeat(1001)}"\n`
+  assert.equal(isSafeToParseKotlin(sideBySide), true)
+  assert.equal(isSafeToParseKotlin(`${desync}${sideBySide}`), false)
+  assert.equal(isSafeToParseKotlin(`${desync}${nested(1025)}`), false)
+  assert.equal(isSafeToParseKotlin(`${desync}val t = "\${a}"\n`), true)
 })
 
 const BEFORE = `import kotlin.test.Test
@@ -48,24 +82,37 @@ class ExampleTest {
 }
 `
 
-function oneMoreTest(body: string): string {
-  return BEFORE.replace('\n}\n', `\n  @Test\n  fun added() {\n    ${body}\n  }\n}\n`)
+function oneMoreTest(before: string, body: string): string {
+  return before.replace('\n}\n', `\n  @Test\n  fun added() {\n    ${body}\n  }\n}\n`)
 }
 
-async function fastPathJudged(after: string): Promise<boolean> {
+async function fastPath(before: string, after: string): Promise<{ judged: boolean; notes?: unknown }> {
   let calls = 0
   const judge: Rule = async () => {
     calls++
     return { kind: 'violation', reason: 'judged' }
   }
-  await withKotlinFastPath(judge)(
+  const result = await withKotlinFastPath(judge)(
     { kind: 'write', path: '/project/src/commonTest/kotlin/ExampleTest.kt', content: after },
-    { readFile: async () => ({ kind: 'present', content: BEFORE }) },
+    { readFile: async () => ({ kind: 'present', content: before }) },
   )
-  return calls === 1
+  return { judged: calls === 1, notes: result.kind === 'pass' ? result.notes : undefined }
 }
 
-test('the single-test fast path sends text that is not safe to parse to the judge', async () => {
-  assert.equal(await fastPathJudged(oneMoreTest('check("x".isNotEmpty())')), false)
-  assert.equal(await fastPathJudged(oneMoreTest(`check("${'${1}'.repeat(1001)}".isNotEmpty())`)), true)
+test('the single-test fast path still passes a test file full of side-by-side templates', async () => {
+  const expected = Array.from({ length: 2000 }, (_, i) => `  private val row${i} = "row $i: \${1} \${2}"`).join('\n')
+  const before = BEFORE.replace('class ExampleTest {\n', `class ExampleTest {\n${expected}\n`)
+  const result = await fastPath(before, oneMoreTest(before, 'check(row1.isNotEmpty())'))
+  assert.equal(result.judged, false)
+  assert.deepEqual(result.notes, [{ kind: 'fast-path' }])
+})
+
+test('the single-test fast path sends text that is not safe to parse to the judge, quickly', async () => {
+  assert.equal((await fastPath(BEFORE, oneMoreTest(BEFORE, 'check(true)'))).judged, false)
+  assert.equal((await fastPath(BEFORE, oneMoreTest(BEFORE, `check(${nested(1025).slice(8, -1)} == "1")`))).judged, true)
+  // Unclosed comment openers before a long file: this took over ten seconds.
+  const slow = `${BEFORE}${'/* '.repeat(2000)}\n${code(90_000)}`
+  const started = performance.now()
+  assert.equal((await fastPath(slow, oneMoreTest(slow, 'check(true)'))).judged, true)
+  assert.ok(performance.now() - started < 1000, `took ${Math.round(performance.now() - started)} ms`)
 })
