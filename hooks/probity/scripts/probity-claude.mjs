@@ -672,8 +672,8 @@ async function main() {
     process.exit(2)
   }
 
-  // A crash here would exit non-zero, which Claude Code treats as
-  // "proceed": when the check itself cannot run, leave it to Probity.
+  // When the check itself cannot run, leave the edit to Probity instead
+  // of blocking it here.
   const config = activeConfig(workDir, args)
   if (targetsConfig(judged, config)) {
     try {
@@ -734,8 +734,27 @@ async function main() {
   process.exitCode = run.status === 2 ? 2 : 0
 }
 
+/** The deny reason when the wrapper itself fails before any rule ran. */
+export function wrapperFailureReason(error) {
+  const message = error instanceof Error ? error.message : String(error)
+  return `Probity: probity-claude failed before any rule judged this call, so it is blocked: ${message}`
+}
+
+/**
+ * Runs `entry` as the hook. An error it throws would exit non-zero,
+ * which Claude Code treats as "proceed", so it becomes a deny instead.
+ */
+export async function runAsHook(entry) {
+  try {
+    await entry()
+  } catch (error) {
+    process.stdout.write(denyResponse(wrapperFailureReason(error)))
+    process.exitCode = 0
+  }
+}
+
 // Run only as a program (npm links bins through node_modules/.bin, so
 // compare real paths), not when imported by tests.
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
-  await main()
+  await runAsHook(main)
 }
