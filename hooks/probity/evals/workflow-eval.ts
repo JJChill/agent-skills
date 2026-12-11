@@ -504,6 +504,21 @@ class ParcelTrackingSplitDriverAcceptanceTest {
     expectAiSilent: ['tdd', 'adapterObs'],
   },
   {
+    title: 'Comment-only edit to the adapter (mechanical-edit fast path — no TDD judge, observability still judged)',
+    action: write(
+      ADAPTER,
+      ADAPTER_V1.replace(
+        '        val syncedAt = System.currentTimeMillis()',
+        '        val syncedAt = System.currentTimeMillis()\n' +
+          '        logger.event("ParcelStore", "parcel_save_requested")',
+      ).replace('class RoomParcelStore', '/** Keeps parcels in Room. */\nclass RoomParcelStore'),
+    ),
+    expect: 'allow',
+    expectNote: 'mechanical-edit',
+    expectAiSilent: ['tdd'],
+    ai: { adapterObs: 'pass' },
+  },
+  {
     title: 'Koin module wiring the use case (di package — outside the core-purity globs)',
     action: write(DI_MODULE, DI_MODULE_V1),
     expect: 'allow',

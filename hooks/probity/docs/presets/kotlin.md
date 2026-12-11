@@ -50,6 +50,16 @@ The preset ships `withKotlinFastPath(enforceKotlinTdd())`, because Probity's bui
   - all production-source paths.
 - **Trade-off.** Like Probity's built-in fast paths, a deterministic pass skips the AI judge's green→red refactor-readiness check for that write.
 
+**Writes that can't add behaviour.** `withMechanicalEditFastPath` passes, with a `mechanical-edit` trace note and no AI call, a `.kt` or `.kts` write that changes nothing the TDD rules judge. It reads the whole file before and after with the same parser as the fast path above.
+
+- **Comments and whitespace.** Every token, string literal and import stays the same and in order. A line break may not appear or go away between two tokens, because Kotlin ends a statement at a line break. Text inside a string, raw string, template or character literal counts as code, and block comments nest.
+- **Deleted lines in production code.** Whole code lines removed from a production source set (`src/main`, `src/<target>Main`), every other line unchanged and in order. The same deletion in a test source set goes to the judge, since removing an assertion can weaken a red test. A path it can't place counts as a test path.
+- **Always judged instead:**
+  - a new file, a file it can't read or over 1 MiB, and source the parser can't read cleanly;
+  - any write that adds, removes or edits a `probity:` marker line, which the round-trip wrappers outside it check first;
+  - import changes;
+  - any added or changed code line, however small.
+
 **The judge's window.** The delegated judge keeps 20 recent events, each clipped at 6,000 characters, so nearby Gradle reds survive normal source inspection while prompt growth stays bounded.
 
 **Extraction under green.** Because of that clip, the judge can't see most of a large file the session read, so the preset also wraps it in `withExtractionUnderGreen`. When a write creates a new production file and the latest Gradle build or test run was green, a separate judge gets the full on-disk content of the production files the session read or edited.
