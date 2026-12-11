@@ -48,34 +48,49 @@
  */
 import { fileURLToPath } from 'node:url'
 
-import { claudeJudge, probityConfig } from '@jjchill/probity-rules'
-import { jsRuleEntries } from '@jjchill/probity-rules/presets/js'
+import { claudeJudge, presetReviewRoutes, probityConfig, reviewConfig } from '@jjchill/probity-rules'
+import { jsRuleEntries, type JsPresetOptions } from '@jjchill/probity-rules/presets/js'
+
+// The preset's options, shared by its rules and the review routes below.
+const OPTIONS: JsPresetOptions = {
+  // ── Spec-first: OFF until specsDir is set ─────────────────────────
+  // Uncomment this one line to turn it on. Specs are Markdown files in
+  // specs/ (`<name>.feature.md`, `## Scenario: <title>` headings);
+  // acceptance tests are acceptance/**/*.test.* (acceptanceTestGlobs).
+  // Then:
+  //   - a new test case in an acceptance test needs a
+  //     `// Covers: <name>.feature.md :: Scenario: <title>` tag naming a
+  //     scenario that already exists (the spec is written first);
+  //   - renaming or removing a scenario a test covers is blocked until
+  //     the test's tag is updated in the same change;
+  //   - a commit is blocked while a non-wip scenario has no covering
+  //     test (mark unfinished ones `## Scenario (wip):`).
+  // Existing specs with gaps? Baseline them once and point
+  // parityBaselinePath at the file:
+  //   npx probity-spec-parity --specs specs --baseline specs/.parity-baseline --write-baseline
+  // specsDir: fileURLToPath(new URL('./specs', import.meta.url)),
+  // parityBaselinePath: fileURLToPath(new URL('./specs/.parity-baseline', import.meta.url)),
+  // glossaryPath: fileURLToPath(new URL('./docs/GLOSSARY.md', import.meta.url)),
+  // domainDiscriminants: ['role'],
+  // coreExportsInJudge: true,
+}
+
+// Review routing (hooks/probity/docs/options.md, "Review routing"):
+// `npx probity-review-route` lists the reviewers a diff needs. The
+// preset's routes send UI changes to design-conformance-reviewer; a source
+// change no route picks up gets code-reviewer. Add your own routes after
+// the preset's. This export only routes: to require the routed reviewers
+// in each merge's record, also add requireReviewRecord(review) to the
+// rules (options.md, "Review record").
+export const review = reviewConfig({
+  routes: [...presetReviewRoutes('js', OPTIONS)],
+  fallback: ['agent-skills:code-reviewer'],
+})
 
 // probityConfig is defineConfig plus a judging-task label on every rule,
 // rules you add here included (hooks/PROBITY.md, "Choosing the AI judge").
 export default probityConfig({
-  rules: jsRuleEntries({
-    // ── Spec-first: OFF until specsDir is set ─────────────────────────
-    // Uncomment this one line to turn it on. Specs are Markdown files in
-    // specs/ (`<name>.feature.md`, `## Scenario: <title>` headings);
-    // acceptance tests are acceptance/**/*.test.* (acceptanceTestGlobs).
-    // Then:
-    //   - a new test case in an acceptance test needs a
-    //     `// Covers: <name>.feature.md :: Scenario: <title>` tag naming a
-    //     scenario that already exists (the spec is written first);
-    //   - renaming or removing a scenario a test covers is blocked until
-    //     the test's tag is updated in the same change;
-    //   - a commit is blocked while a non-wip scenario has no covering
-    //     test (mark unfinished ones `## Scenario (wip):`).
-    // Existing specs with gaps? Baseline them once and point
-    // parityBaselinePath at the file:
-    //   npx probity-spec-parity --specs specs --baseline specs/.parity-baseline --write-baseline
-    // specsDir: fileURLToPath(new URL('./specs', import.meta.url)),
-    // parityBaselinePath: fileURLToPath(new URL('./specs/.parity-baseline', import.meta.url)),
-    // glossaryPath: fileURLToPath(new URL('./docs/GLOSSARY.md', import.meta.url)),
-    // domainDiscriminants: ['role'],
-    // coreExportsInJudge: true,
-  }),
+  rules: jsRuleEntries(OPTIONS),
   // The installed Claude Code judges, not the copy bundled with Probity's
   // Agent SDK, on the model the judge's rules were measured on: unpinned,
   // it runs on whatever the CLI defaults to, and Sonnet let about a

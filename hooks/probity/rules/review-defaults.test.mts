@@ -2,7 +2,11 @@
 // integration points are, so they can route design-conformance-reviewer and
 // observability-coverage-auditor without the project writing those routes.
 import assert from 'node:assert/strict'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+import { createJiti } from 'jiti'
 
 import { presetReviewRoutes, type ReviewRoutesPreset } from './review-defaults.ts'
 import { validateReviewConfig, type ReviewConfig, type ReviewRoute } from './review-config.ts'
@@ -76,3 +80,29 @@ test('should compose with a project\'s own routes', () => {
   assert.deepEqual(agents.map((a) => a.agent), [OBSERVABILITY, 'agent-skills:security-auditor'])
 })
 
+// --- the shipped templates ------------------------------------------------------
+
+const PACKAGE = join(dirname(fileURLToPath(import.meta.url)), '..')
+const jiti = createJiti(import.meta.url, {
+  alias: {
+    '@jjchill/probity-rules/presets': join(PACKAGE, 'presets'),
+    '@jjchill/probity-rules': join(PACKAGE, 'index.ts'),
+  },
+})
+
+const templates: [string, ReviewRoutesPreset][] = [
+  ['probity.config.ts', 'js'],
+  ['probity.config.kotlin.ts', 'kotlin'],
+  ['probity.config.kmp.ts', 'kmp'],
+  ['probity.config.swift.ts', 'swift'],
+]
+
+for (const [file, preset] of templates) {
+  test(`should ship ${file} with a review export built from the ${preset} preset's routes and a code-reviewer fallback`, async () => {
+    const module = await jiti.import<{ review?: ReviewConfig }>(join(PACKAGE, file))
+    assert.ok(module.review, `${file} exports review`)
+    validateReviewConfig(module.review)
+    assert.deepEqual(module.review.routes, presetReviewRoutes(preset as 'js'))
+    assert.deepEqual(module.review.fallback, ['agent-skills:code-reviewer'])
+  })
+}
