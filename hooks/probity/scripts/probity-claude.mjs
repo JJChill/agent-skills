@@ -500,6 +500,24 @@ function hasNoAnswer(run) {
   return run.status !== 0 && run.status !== 2 && !isDeny(run.stdout)
 }
 
+/**
+ * Which of the runs answers the call. The first deny that arrived in
+ * time stands (`run`), then a bad-command-line exit 2, which Claude
+ * Code blocks on. Otherwise the call is blocked when any tree timed out
+ * (`late`, every such run) or ended without an answer (`failed`, the
+ * first), since Claude Code would let it through. Else the first run's
+ * answer stands.
+ */
+export function pickAnswer(runs) {
+  const answer = runs.find((run) => isDeny(run.stdout) && !run.timedOut) ?? runs.find((run) => run.status === 2)
+  if (answer) return { run: answer }
+  const late = runs.filter((run) => run.timedOut)
+  if (late.length > 0) return { late }
+  const failed = runs.find(hasNoAnswer)
+  if (failed) return { failed }
+  return { run: runs[0] }
+}
+
 /** The deny reason for a run that ended without an answer (see {@link hasNoAnswer}). */
 export function noAnswerReason(run, command) {
   const how = run.error
@@ -1016,22 +1034,15 @@ async function main(timing) {
   const handles = dirs.map((dir) => startProbity(probity.bin, args, dir, childEnv, judgedInput))
   const runs = (await runUntil(handles, deadline)).map((run) => ({ ...run, ...hookVerdict(run.stdout) }))
   cleanup()
-  // The first deny that arrived in time stands, then a bad-command-line
-  // exit 2 (Claude Code blocks on it). Otherwise a run in any tree that
-  // timed out or ended without an answer blocks the call: Claude Code
-  // would let it through.
-  const answer = runs.find((candidate) => isDeny(candidate.stdout) && !candidate.timedOut) ?? runs.find((candidate) => candidate.status === 2)
-  const late = answer ? [] : runs.filter((candidate) => candidate.timedOut)
-  if (late.length > 0) {
+  const { run, late, failed } = pickAnswer(runs)
+  if (late) {
     process.stdout.write(denyResponse(timeoutReason(late.map((candidate) => candidate.dir), (deadline - started) / 1000, fromHost)))
     return
   }
-  const failed = answer ? undefined : runs.find(hasNoAnswer)
   if (failed) {
     process.stdout.write(denyResponse(noAnswerReason(failed, `node ${probity.bin} ${args.join(' ')}`)))
     return
   }
-  const run = answer ?? runs[0]
   let stdout = run.stdout
   const runConfig = run.dir === workDir ? config : activeConfig(run.dir, args)
   // Probity writes `Probity: <reason>` to stderr only when it fails
