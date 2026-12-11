@@ -19,6 +19,7 @@ import { join } from 'node:path'
 
 import { forbidContentPattern, type RuleEntry } from '@nizos/probity'
 
+import { SWIFT_ADAPTER_GLOBS } from './default-globs.js'
 import { drivingAdapterBlock } from './driving-adapter.js'
 import { testIsolationBlock } from './test-isolation.js'
 import { scenarioFidelityBlock } from './scenario-fidelity.js'
@@ -199,11 +200,7 @@ function swiftEntries(root: string, options: SwiftPresetOptions): RuleEntry[] {
   const tddGlobs = tddSplit.globs as unknown as Globs
   const tddFiles = [tddGlobs[0], ...tddGlobs.slice(1), ...vendorAdapterExclusions(options.vendorAdapterGlobs)] as Globs
   const coreGlobs: Globs = options.coreGlobs ?? ['App/Sources/Modules/**', 'App/Sources/Utilities/Providers/**']
-  const adapterGlobs: Globs = options.adapterGlobs ?? [
-    'App/Sources/**/Adapters/**',
-    'App/Sources/**/Services/**',
-    'App/Sources/**/Analytics/**',
-  ]
+  const adapterGlobs: Globs = options.adapterGlobs ?? SWIFT_ADAPTER_GLOBS
   const vendorAdapter = vendorAdapterBlock(options.vendorAdapterGlobs)
   const viewExclusions = (options.drivingAdapterGlobs ?? [])
     .filter((glob) => !glob.startsWith('!'))

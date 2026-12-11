@@ -64,7 +64,7 @@
     "build": "tsc -p tsconfig.json",
     "clean": "rm -rf dist",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test rules/*.test.mts scripts/*.test.mjs evals/*.test.mts",
+    "test": "tsx --test rules/*.test.mts presets/*.test.mts scripts/*.test.mjs evals/*.test.mts",
     "test:kiro": "for f in kiro/*.test.py; do python3 \"$f\" || exit 1; done",
     "eval": "tsx evals/workflow-eval.ts",
     "eval:judge-set": "tsx evals/judge-set.ts",

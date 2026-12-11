@@ -48,34 +48,53 @@
  */
 import { fileURLToPath } from 'node:url'
 
-import { claudeJudge, probityConfig } from '@jjchill/probity-rules'
-import { jsRuleEntries } from '@jjchill/probity-rules/presets/js'
+import { claudeJudge, presetReviewRoutes, probityConfig, reviewConfig } from '@jjchill/probity-rules'
+import { jsRuleEntries, type JsPresetOptions } from '@jjchill/probity-rules/presets/js'
+
+// The preset's options, shared by its rules and the review routes below.
+const OPTIONS: JsPresetOptions = {
+  // ── Spec-first: OFF until specsDir is set ─────────────────────────
+  // Uncomment this one line to turn it on. Specs are Markdown files in
+  // specs/ (`<name>.feature.md`, `## Scenario: <title>` headings);
+  // acceptance tests are acceptance/**/*.test.* (acceptanceTestGlobs).
+  // Then:
+  //   - a new test case in an acceptance test needs a
+  //     `// Covers: <name>.feature.md :: Scenario: <title>` tag naming a
+  //     scenario that already exists (the spec is written first);
+  //   - renaming or removing a scenario a test covers is blocked until
+  //     the test's tag is updated in the same change;
+  //   - a commit is blocked while a non-wip scenario has no covering
+  //     test (mark unfinished ones `## Scenario (wip):`).
+  // Existing specs with gaps? Baseline them once and point
+  // parityBaselinePath at the file:
+  //   npx probity-spec-parity --specs specs --baseline specs/.parity-baseline --write-baseline
+  // specsDir: fileURLToPath(new URL('./specs', import.meta.url)),
+  // parityBaselinePath: fileURLToPath(new URL('./specs/.parity-baseline', import.meta.url)),
+  // glossaryPath: fileURLToPath(new URL('./docs/GLOSSARY.md', import.meta.url)),
+  // domainDiscriminants: ['role'],
+  // coreExportsInJudge: true,
+}
+
+// Review routing (hooks/probity/docs/options.md, "Review routing"):
+// `npx probity-review-route` lists the reviewers a diff needs. The
+// preset's routes send UI changes to design-conformance-reviewer.
+// code-reviewer runs on every change: it is in `always`, not `fallback`,
+// because `fallback` runs only when no route fired anywhere in the merge,
+// so a merge that also touched one UI file would lose it. Add your own
+// routes after the preset's. The merge gate (add
+// requireReviewRecord(review) to the rules) and the CI job's
+// `probity-review-record --routed-range` (ci/ templates) each require the
+// routed reviewers in every merge's record. To keep routing advisory, add
+// `record: { requireRoutedAgents: false }`.
+export const review = reviewConfig({
+  routes: [...presetReviewRoutes('js', OPTIONS)],
+  always: ['agent-skills:code-reviewer'],
+})
 
 // probityConfig is defineConfig plus a judging-task label on every rule,
 // rules you add here included (hooks/PROBITY.md, "Choosing the AI judge").
 export default probityConfig({
-  rules: jsRuleEntries({
-    // ── Spec-first: OFF until specsDir is set ─────────────────────────
-    // Uncomment this one line to turn it on. Specs are Markdown files in
-    // specs/ (`<name>.feature.md`, `## Scenario: <title>` headings);
-    // acceptance tests are acceptance/**/*.test.* (acceptanceTestGlobs).
-    // Then:
-    //   - a new test case in an acceptance test needs a
-    //     `// Covers: <name>.feature.md :: Scenario: <title>` tag naming a
-    //     scenario that already exists (the spec is written first);
-    //   - renaming or removing a scenario a test covers is blocked until
-    //     the test's tag is updated in the same change;
-    //   - a commit is blocked while a non-wip scenario has no covering
-    //     test (mark unfinished ones `## Scenario (wip):`).
-    // Existing specs with gaps? Baseline them once and point
-    // parityBaselinePath at the file:
-    //   npx probity-spec-parity --specs specs --baseline specs/.parity-baseline --write-baseline
-    // specsDir: fileURLToPath(new URL('./specs', import.meta.url)),
-    // parityBaselinePath: fileURLToPath(new URL('./specs/.parity-baseline', import.meta.url)),
-    // glossaryPath: fileURLToPath(new URL('./docs/GLOSSARY.md', import.meta.url)),
-    // domainDiscriminants: ['role'],
-    // coreExportsInJudge: true,
-  }),
+  rules: jsRuleEntries(OPTIONS),
   // The installed Claude Code judges, not the copy bundled with Probity's
   // Agent SDK, on the model the judge's rules were measured on: unpinned,
   // it runs on whatever the CLI defaults to, and Sonnet let about a
