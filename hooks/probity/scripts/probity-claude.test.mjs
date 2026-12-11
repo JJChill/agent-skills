@@ -1181,3 +1181,70 @@ test('two SIGTERMs 50 ms apart still stop a child that ignores SIGTERM (#289)', 
   assert.equal(recorded(dir).length, 1)
   await assertGone(recorded(dir))
 })
+
+// Issue #289, review: conditions of the stop and the deadline that no
+// test pinned (the reviewer's surviving mutations M8, M9, M15, M16, M17,
+// M26 and M27).
+test('a deadline that falls inside the drain keeps the exited child\'s verdict (#289)', { skip: !POSIX }, async (t) => {
+  // The child answers 400 ms before the deadline, while a grandchild holds its pipe.
+  const dir = ruleProject(
+    t,
+    `${HOLDER}; await new Promise((done) => setTimeout(done, Number(process.env.PROBITY_HOOK_DEADLINE_MS) - Date.now() - 400)); return { kind: 'violation', reason: 'answered just before the deadline' }`,
+  )
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.reason, 'Probity: answered just before the deadline')
+  await assertGone(recorded(dir))
+})
+
+test('a child that outlives SIGTERM at the deadline is killed after the grace period (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(t, STUBBORN)
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
+  assert.match(res.reason ?? '', /took longer than 2 seconds/)
+  assert.equal(recorded(dir).length, 1)
+  await assertGone(recorded(dir))
+})
+
+test('a pipe holder outside the child\'s process group does not keep the wrapper waiting past the deadline (#289)', { skip: !POSIX }, (t) => {
+  const dir = ruleProject(
+    t,
+    "record(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'inherit', 'inherit'], detached: true }).pid); await sleep()",
+  )
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /took longer than 2 seconds/)
+  assert.ok(res.ms < 8000, `took ${res.ms} ms`)
+})
+
+test('a deny in time from one tree beats a timeout in another (#289)', { skip: !POSIX }, (t) => {
+  const hang = "export default { rules: [async function hang() { await new Promise(() => setInterval(() => {}, 1000)) }] }\n"
+  const { project, sibling } = siblingLayout(t, { siblingConfig: hang })
+  writeFileSync(join(project, 'probity.config.ts'), "export default { rules: [function deny() { return { kind: 'violation', reason: 'denied in time' } }] }\n")
+  symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
+  const res = runHook(project, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }), payload: { tool_input: { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` } } })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.reason, 'Probity: denied in time')
+})
+
+test('a child gets the grace period after SIGTERM to stop what it started (#289)', { skip: !POSIX }, (t) => {
+  const dir = ruleProject(
+    t,
+    "process.on('SIGTERM', () => setTimeout(() => { appendFileSync(join(ROOT, 'stopped'), 'yes'); process.exit(0) }, 200)); await sleep()",
+  )
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
+  assert.match(res.reason ?? '', /took longer than 2 seconds/)
+  assert.ok(existsSync(join(dir, 'stopped')), 'the child was killed before it could clean up')
+})
+
+test('of two denies in noise, the last one wins (#289)', async () => {
+  const { hookVerdict } = await import('./probity-claude.mjs')
+  const first = NOISY_DENY('first')
+  const last = NOISY_DENY('last')
+  assert.deepEqual(hookVerdict(`log ${first} more\n${last} tail`), { stdout: last, noise: `log ${first} more\n tail` })
+})
+
+test('a deny whose reason has an escaped quote before a brace is still read out of noise (#289)', async () => {
+  const { hookVerdict } = await import('./probity-claude.mjs')
+  const deny = NOISY_DENY('it said "done" } then {')
+  assert.equal(hookVerdict(`noise\n${deny}`).stdout, deny)
+})
