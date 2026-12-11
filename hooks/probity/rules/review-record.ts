@@ -19,7 +19,7 @@ import { COMMAND_PREFIXES, parseShell, type SimpleCommand } from './shell-writes
  *   Reviewed-by-agent: <agent> (ran, <N> findings[, <M> fixed])
  *   Reviewed-by-agent: <agent> (ran, <N> findings: <tallies>[; <M> fixed])
  *   Reviewed-by-agent: <agent> (skipped: <reason>)
- *   Review-finding: <agent> <severity> deferred <#123 | owner/repo#123 | URL>
+ *   Review-finding: <agent> <severity> deferred <#12 | group/repo#12 | group/repo!12 | PROJ-12 | URL>
  *   Review-finding: <agent> <severity> rejected: <reason>
  *   Review-obligation: <id> (addressed by <agent>)
  *   Visual-check: ran (<what was captured>)
@@ -27,8 +27,10 @@ import { COMMAND_PREFIXES, parseShell, type SimpleCommand } from './shell-writes
  *
  * <tallies> is `<count> <severity>` joined by `, `, summing to N, with
  * severities from code-review-and-quality Step 4. `Review-finding:` lines
- * (#263) give what happened to each finding not fixed; they are judged
- * only with `record.requireFindingDispositions` (see findingDispositionProblems).
+ * (#263) give what happened to each finding not fixed, other than FYI
+ * notes; a critical finding can be rejected but not deferred. They are
+ * judged only with `record.requireFindingDispositions` (see
+ * findingDispositionProblems).
  *
  * The same parser backs the PreToolUse gate below and the CI checker
  * (scripts/review-record.ts), so both read a record identically.
@@ -68,11 +70,16 @@ const NAME = '[a-z0-9][a-z0-9-]*'
 // prefix (`agent-skills:code-reviewer`). Recorded by the bare name, so
 // the record and the router compare one canonical form.
 const AGENT = `(?:${NAME}:)?(${NAME})`
+const NAMED_AGENT = `(?:${NAME}:)?(?<agent>${NAME})`
+// `separator` is `, ` before the fixed count without tallies and `; ` with them.
 const AGENT_VALUE = new RegExp(
-  `^${AGENT} \\((?:ran, (\\d+) findings?(?:, (\\d+) fixed|: ([^;()]+?)(?:; (\\d+) fixed)?)?|skipped: (\\S.*))\\)$`,
+  `^${NAMED_AGENT} \\((?:ran, (?<findings>\\d+) findings?(?:: (?<tallies>[^;()]+?))?(?:(?<separator>, |; )(?<fixed>\\d+) fixed)?` +
+    `|skipped: (?<reason>\\S.*))\\)$`,
 )
-const FINDING_VALUE = new RegExp(`^${AGENT} (\\S+)(?: (.*))?$`)
-const ISSUE_REFERENCE = /^(?:#\d+|[\w.-]+\/[\w.-]+#\d+|https?:\/\/\S+)$/
+const FINDING_VALUE = new RegExp(`^${NAMED_AGENT} (?<severity>\\S+)(?: (?<rest>.*))?$`)
+// #12, group/sub/repo#12, group/repo!12 (a merge request), PROJ-123, or a URL.
+const ISSUE_REFERENCE = /^(?:#\d+|[\w.-]+(?:\/[\w.-]+)+[#!]\d+|[A-Z][A-Z0-9]+-\d+|https?:\/\/\S+)$/
+const ISSUE_FORMS = '#123, group/repo#123, group/repo!123, PROJ-123 or a URL'
 const OBLIGATION_VALUE = new RegExp(`^(${NAME}) \\(addressed by ${AGENT}\\)$`)
 const VISUAL_VALUE = /^(?:ran \(.+\)|skipped: \S.*)$/
 
@@ -84,9 +91,9 @@ export const RECORD_TEMPLATE = [
 
 export const DISPOSITION_TEMPLATE = [
   'Reviewed-by-agent: <agent> (ran, <N> findings: <count> <severity>, …; <M> fixed)',
-  'Review-finding: <agent> <severity> deferred <#issue or URL>',
+  `Review-finding: <agent> <severity> deferred <${ISSUE_FORMS}>`,
   'Review-finding: <agent> <severity> rejected: <reason>',
-  `(severity: ${SEVERITIES.join(', ')}; one Review-finding line per finding not fixed)`,
+  `(severity: ${SEVERITIES.join(', ')}; one Review-finding line per finding not fixed, except fyi; a critical one cannot be deferred)`,
 ].join('\n')
 
 const isSeverity = (word: string): word is Severity => (SEVERITIES as readonly string[]).includes(word)
@@ -96,6 +103,7 @@ function parseTallies(text: string, findings: number, agent: string): Partial<Re
   const tallies: Partial<Record<Severity, number>> = {}
   let sum = 0
   for (const part of text.split(', ')) {
+    if (/^\d+ fixed$/.test(part)) return fixedAfterComma(agent)
     const tally = part.match(/^(\d+) (\S+)$/)
     if (!tally) return `malformed severity tally \`${part}\` for \`${agent}\`; write \`<count> <severity>\``
     const [, count, severity] = tally
@@ -108,27 +116,34 @@ function parseTallies(text: string, findings: number, agent: string): Partial<Re
   return tallies
 }
 
-/** A `Review-finding:` value, or the problem with it. */
+function fixedAfterComma(agent: string, example?: string): string {
+  return (
+    `with severity tallies the fixed count follows \`; \`, not \`, \`, for \`${agent}\`` +
+    (example ? `: write \`${example}\`` : ': write `(ran, <N> findings: <tallies>; <M> fixed)`')
+  )
+}
+
+/** A `Review-finding:` value, or the problem with it. Severity rules that
+ *  apply only with `requireFindingDispositions` (FYI, critical) are left
+ *  to findingDispositionProblems. */
 function parseDisposition(value: string): FindingDisposition | { agent?: string; error: string } {
   const line = `Review-finding: ${value}`
   const match = value.match(FINDING_VALUE)
   if (!match) return { error: `malformed finding line: \`${line}\`` }
-  const [, agent, severity, rest = ''] = match as unknown as [string, string, string, string?]
+  const agent = match.groups!.agent!
+  const severity = match.groups!.severity!
+  const rest = match.groups!.rest ?? ''
   if (!isSeverity(severity)) return { agent, error: `unknown severity \`${severity}\` in \`${line}\`; use ${SEVERITIES.join(', ')}` }
   const deferred = rest.match(/^deferred(?: (.*))?$/)
   if (deferred) {
     const issue = (deferred[1] ?? '').trim()
     return ISSUE_REFERENCE.test(issue)
       ? { agent, severity, disposition: 'deferred', issue }
-      : { agent, error: `\`${line}\`: a deferred finding must name an issue (#123, owner/repo#123 or a URL)` }
+      : { agent, error: `\`${line}\`: a deferred finding must name an issue (${ISSUE_FORMS})` }
   }
-  const rejected = rest.match(/^rejected:(.*)$/)
-  if (rejected) {
-    const reason = rejected[1]!.trim()
-    return reason
-      ? { agent, severity, disposition: 'rejected', reason }
-      : { agent, error: `\`${line}\`: a rejected finding must give a reason` }
-  }
+  if (/^rejected:\s*$/.test(rest)) return { agent, error: `\`${line}\`: a rejected finding must give a reason` }
+  const rejected = rest.match(/^rejected: (?<reason>\S.*)$/)
+  if (rejected) return { agent, severity, disposition: 'rejected', reason: rejected.groups!.reason!.trim() }
   return { agent, error: `malformed finding line: \`${line}\`; after the severity write \`deferred <issue>\` or \`rejected: <reason>\`` }
 }
 
@@ -147,17 +162,26 @@ export function parseReviewRecord(message: string): ReviewRecord {
       const parsed = value.match(AGENT_VALUE)
       if (!parsed) {
         record.errors.push(`malformed reviewer line: \`${line}\``)
-      } else if (record.agents.some((entry) => entry.agent === parsed[1])) {
-        record.errors.push(`\`${parsed[1]}\` is listed more than once`)
-      } else if (parsed[6] !== undefined) {
-        record.agents.push({ agent: parsed[1]!, status: 'skipped', reason: parsed[6] })
+        continue
+      }
+      const { agent, findings, tallies, separator, fixed, reason } = parsed.groups as Record<string, string | undefined>
+      if (record.agents.some((entry) => entry.agent === agent)) {
+        record.errors.push(`\`${agent}\` is listed more than once`)
+      } else if (reason !== undefined) {
+        record.agents.push({ agent: agent!, status: 'skipped', reason })
+      } else if (separator === '; ' && tallies === undefined) {
+        record.errors.push(`malformed reviewer line: \`${line}\``)
       } else {
-        const entry: AgentEntry = { agent: parsed[1]!, status: 'ran', findings: Number(parsed[2]) }
-        const fixed = parsed[3] ?? parsed[5]
+        const entry: AgentEntry = { agent: agent!, status: 'ran', findings: Number(findings) }
         if (fixed !== undefined) entry.fixed = Number(fixed)
-        const tallies = parsed[4] === undefined ? undefined : parseTallies(parsed[4], entry.findings, entry.agent)
-        if (typeof tallies === 'string') record.errors.push(tallies)
-        else if (tallies) entry.severities = tallies
+        const counted =
+          tallies === undefined
+            ? undefined
+            : separator === ', '
+              ? fixedAfterComma(agent!, `(ran, ${findings} findings: ${tallies}; ${fixed} fixed)`)
+              : parseTallies(tallies, entry.findings, entry.agent)
+        if (typeof counted === 'string') record.errors.push(counted)
+        else if (counted) entry.severities = counted
         record.agents.push(entry)
       }
     } else if (key === FINDING_KEY) {
@@ -550,13 +574,27 @@ export function findingDispositionProblems(record: ReviewRecord): string[] {
     if (!entry) problems.push(`a Review-finding line names \`${agent}\`, but the record has no Reviewed-by-agent line for it`)
     else if (entry.status === 'skipped') problems.push(`a Review-finding line names \`${agent}\`, but \`${agent}\` is recorded as skipped`)
   }
+  // Judged here, not in the parser, so that with the option off these
+  // lines stay as ignored as any other Review-finding line.
+  for (const finding of record.findings) {
+    const line = `Review-finding: ${finding.agent} ${finding.severity} ${finding.disposition === 'deferred' ? `deferred ${finding.issue}` : `rejected: ${finding.reason}`}`
+    if (finding.severity === 'fyi') {
+      problems.push(`\`${line}\`: FYI notes need no disposition; leave the line out`)
+    } else if (finding.severity === 'critical' && finding.disposition === 'deferred') {
+      problems.push(`\`${line}\`: a critical finding blocks the merge; fix it, or reject it with a reason if the reviewer was wrong`)
+    }
+  }
   for (const entry of record.agents) {
     if (entry.status !== 'ran') continue
     const { agent, findings } = entry
     const fixed = entry.fixed ?? 0
+    const fyi = entry.severities?.fyi ?? 0
     const noun = (count: number) => (count === 1 ? 'finding' : 'findings')
-    if (fixed > findings) {
-      problems.push(`\`${agent}\` records ${fixed} fixed of ${findings} ${noun(findings)}`)
+    if (fixed > findings - fyi) {
+      problems.push(
+        `\`${agent}\` records ${fixed} fixed of ${findings} ${noun(findings)}` +
+          (fyi > 0 ? `, ${fyi} of them FYI; FYI notes are not fixed` : ''),
+      )
       continue
     }
     if (findings > 0 && !entry.severities) {
@@ -565,14 +603,14 @@ export function findingDispositionProblems(record: ReviewRecord): string[] {
           `\`(ran, ${findings} ${noun(findings)}: <count> <severity>, …[; <M> fixed])\``,
       )
     }
-    const lines = record.findings.filter((finding) => finding.agent === agent)
+    const lines = record.findings.filter((finding) => finding.agent === agent && finding.severity !== 'fyi')
     const malformed = record.findingErrors.filter((finding) => finding.agent === agent).length
-    const unfixed = findings - fixed
+    const unfixed = findings - fyi - fixed
     if (lines.length !== unfixed) {
       problems.push(
-        `\`${agent}\` has ${unfixed} unfixed ${noun(unfixed)} (${findings} found, ${fixed} fixed) but ` +
+        `\`${agent}\` has ${unfixed} unfixed ${noun(unfixed)} (${findings} found, ${fyi > 0 ? `${fyi} fyi, ` : ''}${fixed} fixed) but ` +
           `${lines.length} Review-finding ${lines.length === 1 ? 'line' : 'lines'}${malformed > 0 ? `, ${malformed} malformed` : ''}; ` +
-          'give each finding not fixed one line, deferred to an issue or rejected with a reason',
+          'give each finding not fixed, other than FYI notes, one line, deferred to an issue or rejected with a reason',
       )
     }
     for (const severity of SEVERITIES) {
@@ -676,7 +714,10 @@ export function requireReviewRecord(
     const dispositions = options.requireFindingDispositions ? findingDispositionProblems(record) : []
     if (!(options.requireRoutedAgents || options.requireObligations)) return dispositions
     if (options.requireObligations && !deps.obligationsFrom) {
-      return ['record.requireObligations is on, but the rule has no obligations to check: use requireReviewRecord(review, { obligationsFrom: <your rule entries> })']
+      return [
+        ...dispositions,
+        'record.requireObligations is on, but the rule has no obligations to check: use requireReviewRecord(review, { obligationsFrom: <your rule entries> })',
+      ]
     }
     try {
       const routing = route()
