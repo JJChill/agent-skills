@@ -19,7 +19,7 @@ export type ReviewerStats = {
   skips: number
   findings: number
   fixed: number
-  /** fixed / findings; null with no findings. */
+  /** fixed / (findings − tallied FYI notes, which are never fixed); null when that is zero. */
   fixRate: number | null
   /** Runs that reported zero findings. */
   cleanRuns: number
@@ -27,8 +27,14 @@ export type ReviewerStats = {
   cleanRunShare: number | null
   /** From the tallies; `unrecorded` counts findings on lines without tallies. */
   bySeverity: Record<Severity | 'unrecorded', number>
-  /** Findings not fixed (findings − fixed), by what the record says happened. */
-  notFixed: { total: number; deferred: number; rejected: number; fyi: number; noDisposition: number }
+  /**
+   * Findings not fixed (findings − fixed), by what the record says
+   * happened. deferred + rejected + fyi + noDisposition = total: in each
+   * run, deferred and rejected lines are counted up to the findings left
+   * after FYI notes, deferred first, and `extraLines` counts the lines
+   * beyond that (possible only without requireFindingDispositions).
+   */
+  notFixed: { total: number; deferred: number; rejected: number; fyi: number; noDisposition: number; extraLines: number }
 }
 
 export type ClassStats = {
@@ -44,6 +50,8 @@ export type ClassStats = {
 export type ReviewReport = {
   version: 1
   range: string | null
+  /** True when read from a shallow clone, whose history may be cut short. */
+  shallow: boolean
   commits: { read: number; withRecord: number; withoutRecord: number; malformed: number }
   malformedCommits: { commit: string; subject: string }[]
   /** Malformed `Review-finding:` lines in otherwise valid records; their findings count as no disposition recorded. */
@@ -66,7 +74,7 @@ const emptyStats = (agent: string): ReviewerStats => ({
   cleanRuns: 0,
   cleanRunShare: null,
   bySeverity: { critical: 0, required: 0, optional: 0, nit: 0, fyi: 0, unrecorded: 0 },
-  notFixed: { total: 0, deferred: 0, rejected: 0, fyi: 0, noDisposition: 0 },
+  notFixed: { total: 0, deferred: 0, rejected: 0, fyi: 0, noDisposition: 0, extraLines: 0 },
 })
 
 function addStats(into: ReviewerStats, from: ReviewerStats): void {
@@ -80,19 +88,21 @@ function addStats(into: ReviewerStats, from: ReviewerStats): void {
 }
 
 function withRates(stats: ReviewerStats): ReviewerStats {
-  stats.fixRate = stats.findings === 0 ? null : stats.fixed / stats.findings
+  const fixable = stats.findings - stats.bySeverity.fyi
+  stats.fixRate = fixable <= 0 ? null : stats.fixed / fixable
   stats.cleanRunShare = stats.runs === 0 ? null : stats.cleanRuns / stats.runs
   return stats
 }
 
 export function summarizeReviewRecords(
   commits: readonly ReportCommit[],
-  options: { range?: string; minClassCount?: number } = {},
+  options: { range?: string; minClassCount?: number; shallow?: boolean } = {},
 ): ReviewReport {
   const minClassCount = options.minClassCount ?? DEFAULT_MIN_CLASS_COUNT
   const report: ReviewReport = {
     version: 1,
     range: options.range ?? null,
+    shallow: options.shallow ?? false,
     commits: { read: commits.length, withRecord: 0, withoutRecord: 0, malformed: 0 },
     malformedCommits: [],
     malformedFindingLines: 0,
@@ -104,7 +114,8 @@ export function summarizeReviewRecords(
     padding: [],
   }
   const reviewers = new Map<string, ReviewerStats>()
-  const classes = new Map<string, ClassStats>()
+  // Maps, not plain objects: an agent may be named `constructor`.
+  const classes = new Map<string, Omit<ClassStats, 'byReviewer'> & { byReviewer: Map<string, { fixed: number; notFixed: number }> }>()
   for (const { commit, subject, record } of commits) {
     if (hasNoRecord(record)) {
       report.commits.withoutRecord++
@@ -134,19 +145,26 @@ export function summarizeReviewRecords(
       const lines = record.findings.filter((finding) => finding.agent === entry.agent && finding.severity !== 'fyi')
       const total = Math.max(0, entry.findings - fixed)
       const fyi = Math.min(total, entry.severities?.fyi ?? 0)
-      const deferred = lines.filter((finding) => finding.disposition === 'deferred').length
-      const rejected = lines.filter((finding) => finding.disposition === 'rejected').length
+      const deferredLines = lines.filter((finding) => finding.disposition === 'deferred').length
+      const rejectedLines = lines.filter((finding) => finding.disposition === 'rejected').length
+      const open = total - fyi
+      const deferred = Math.min(deferredLines, open)
+      const rejected = Math.min(rejectedLines, open - deferred)
       stats.notFixed.total += total
       stats.notFixed.fyi += fyi
       stats.notFixed.deferred += deferred
       stats.notFixed.rejected += rejected
-      stats.notFixed.noDisposition += Math.max(0, total - fyi - deferred - rejected)
+      stats.notFixed.noDisposition += open - deferred - rejected
+      stats.notFixed.extraLines += deferredLines + rejectedLines - deferred - rejected
     }
+    // Only lines the reviewer table counts: an agent that ran in this record, not FYI notes.
+    const ran = new Set(record.agents.filter((entry) => entry.status === 'ran').map((entry) => entry.agent))
     for (const finding of record.findings) {
-      if (finding.class === undefined) continue
-      const stats = classes.get(finding.class) ?? { class: finding.class, findings: 0, fixed: 0, notFixed: 0, byReviewer: {}, deferredTo: [] }
+      if (finding.class === undefined || finding.severity === 'fyi' || !ran.has(finding.agent)) continue
+      const stats = classes.get(finding.class) ?? { class: finding.class, findings: 0, fixed: 0, notFixed: 0, byReviewer: new Map(), deferredTo: [] as string[] }
       classes.set(finding.class, stats)
-      const byReviewer = (stats.byReviewer[finding.agent] ??= { fixed: 0, notFixed: 0 })
+      const byReviewer = stats.byReviewer.get(finding.agent) ?? { fixed: 0, notFixed: 0 }
+      stats.byReviewer.set(finding.agent, byReviewer)
       stats.findings++
       if (finding.disposition === 'fixed') {
         stats.fixed++
@@ -163,7 +181,9 @@ export function summarizeReviewRecords(
     .sort((a, b) => b.runs + b.skips - (a.runs + a.skips) || a.agent.localeCompare(b.agent))
   for (const stats of report.reviewers) addStats(report.total, stats)
   withRates(report.total)
-  report.classes = [...classes.values()].sort((a, b) => b.findings - a.findings || a.class.localeCompare(b.class))
+  report.classes = [...classes.values()]
+    .map((stats) => ({ ...stats, byReviewer: Object.fromEntries(stats.byReviewer) }))
+    .sort((a, b) => b.findings - a.findings || a.class.localeCompare(b.class))
   report.recurringClasses = report.classes.filter((stats) => stats.findings >= minClassCount).map((stats) => stats.class)
   report.padding = report.reviewers
     .filter((stats) => stats.runs >= PADDING_MIN_RUNS && stats.cleanRuns === 0)
@@ -173,6 +193,7 @@ export function summarizeReviewRecords(
 
 // --- text ----------------------------------------------------------------------
 
+const MALFORMED_LISTED = 10
 const count = (n: number) => n.toLocaleString('en-US')
 const percent = (value: number | null) => (value === null ? '-' : `${(value * 100).toFixed(1)}%`)
 const plural = (n: number, one: string, many: string) => `${count(n)} ${n === 1 ? one : many}`
@@ -199,12 +220,18 @@ export function reviewReportText(report: ReviewReport, options: { allFirstParent
     `Review records on the first-parent line, ${report.range ?? 'HEAD'} (${options.allFirstParent ? 'every commit' : 'merge commits only'})`,
     `${plural(commits.read, walked.slice(0, -1), walked)} read: ${count(commits.withRecord)} with a review record, ` +
       `${count(commits.withoutRecord)} without one, ${count(commits.malformed)} malformed and skipped` +
-      (commits.malformed > 0 ? ' (probity-review-record names the problems)' : ''),
+      (commits.malformed > 0 ? ' (probity-review-record names the problems):' : ''),
+    ...report.malformedCommits.slice(0, MALFORMED_LISTED).map(({ commit, subject }) => `  ${commit.slice(0, 10)} ${subject}`),
+    ...(commits.malformed > MALFORMED_LISTED ? [`  and ${count(commits.malformed - MALFORMED_LISTED)} more`] : []),
+    ...(report.shallow
+      ? ['Warning: this is a shallow clone, so history may be cut short; fetch full history (git fetch --unshallow) for a full report.']
+      : []),
     '',
     ...table([
       ['Reviewer', 'runs', 'skipped', 'findings', 'fixed', 'fix rate', 'runs with no findings'],
       ...statsRows(report, (s) => [count(s.runs), count(s.skips), count(s.findings), count(s.fixed), percent(s.fixRate), `${count(s.cleanRuns)} (${percent(s.cleanRunShare)})`]),
     ]),
+    'fix rate: fixed out of findings other than FYI notes, which are never fixed.',
     '',
     'Findings by severity',
     ...table([
@@ -220,6 +247,12 @@ export function reviewReportText(report: ReviewReport, options: { allFirstParent
     `${count(total.notFixed.noDisposition)} of the ${plural(total.notFixed.total, 'finding', 'findings')} not fixed ` +
       `(${percent(total.notFixed.total === 0 ? null : total.notFixed.noDisposition / total.notFixed.total)}) have no recorded disposition.`,
   ]
+  if (total.notFixed.extraLines > 0) {
+    lines.push(
+      `${plural(total.notFixed.extraLines, 'deferred or rejected Review-finding line went', 'deferred or rejected Review-finding lines went')} ` +
+        'beyond the findings left unfixed and are not counted above.',
+    )
+  }
   if (report.malformedFindingLines > 0) {
     lines.push(
       `${plural(report.malformedFindingLines, 'Review-finding line was', 'Review-finding lines were')} malformed; ` +
