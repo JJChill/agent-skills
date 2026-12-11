@@ -4,7 +4,8 @@
 // repoints transcript_path so history-based rules see the sub-agent's
 // work.
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -679,6 +680,19 @@ function alive(pid) {
   }
 }
 
+async function waitFor(condition, ms) {
+  for (const end = Date.now() + ms; Date.now() < end; await new Promise((done) => setTimeout(done, 50))) {
+    if (condition()) return true
+  }
+  return condition()
+}
+
+/** Asserts every pid is gone, allowing a moment for an orphan to be reaped. */
+async function assertGone(pids) {
+  await waitFor(() => !pids.some(alive), 3000)
+  assert.deepEqual(pids.filter(alive), [], 'still running')
+}
+
 function ruleProject(t, body) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'probity-claude-crash-')))
   t.after(() => {
@@ -774,4 +788,83 @@ test('an error inside the wrapper itself blocks the call (#289)', { skip: !POSIX
   assert.equal(res.status, 0, res.stderr)
   assert.match(res.reason ?? '', /^Probity: probity-claude failed/)
   assert.match(res.reason, /EACCES/)
+})
+
+test('a run past PROBITY_CLAUDE_TIMEOUT_S blocks within seconds, and the child is stopped (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(t, 'record(process.pid); await sleep()')
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /^Probity: Probity took longer than 2 seconds in /)
+  assert.ok(res.reason.includes(dir), res.reason)
+  assert.ok(res.ms < 8000, `took ${res.ms} ms`)
+  assert.equal(recorded(dir).length, 1)
+  await assertGone(recorded(dir))
+})
+
+test('a grandchild holding the child\'s stdout open does not keep the wrapper waiting, and is stopped too (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(
+    t,
+    "record(process.pid); record(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'inherit', 'inherit'] }).pid); await sleep()",
+  )
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /took longer than 2 seconds/)
+  assert.ok(res.ms < 8000, `took ${res.ms} ms`)
+  assert.equal(recorded(dir).length, 2)
+  await assertGone(recorded(dir))
+})
+
+test('an earlier PROBITY_HOOK_DEADLINE_MS wins over PROBITY_CLAUDE_TIMEOUT_S (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(t, 'record(process.pid); await sleep()')
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '120', PROBITY_HOOK_DEADLINE_MS: String(Date.now() + 2000) }) })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /took longer than/)
+  assert.ok(res.ms < 8000, `took ${res.ms} ms`)
+  await assertGone(recorded(dir))
+})
+
+test('the children get the wrapper\'s deadline as PROBITY_HOOK_DEADLINE_MS, or an earlier one unchanged (#289)', (t) => {
+  const dir = ruleProject(t, "return { kind: 'violation', reason: 'deadline=' + process.env.PROBITY_HOOK_DEADLINE_MS }")
+  const before = Date.now()
+  const own = runHook(dir)
+  const seen = Number(/deadline=(\d+)$/.exec(own.reason ?? '')?.[1])
+  assert.ok(seen > before + 500_000 && seen <= Date.now() + 540_000, `${own.reason}`)
+  const host = String(Date.now() + 60_000)
+  assert.match(runHook(dir, { env: hookEnv({ PROBITY_HOOK_DEADLINE_MS: host }) }).reason ?? '', new RegExp(`deadline=${host}$`))
+})
+
+test('timeoutSeconds takes a positive number of seconds, else the 540-second default (#289)', async () => {
+  const { timeoutSeconds } = await import('./probity-claude.mjs')
+  for (const raw of [undefined, '', ' ', '0', '-5', 'abc', 'Infinity', 'NaN', '1s']) assert.equal(timeoutSeconds(raw), 540, String(raw))
+  assert.equal(timeoutSeconds('1'), 1)
+  assert.equal(timeoutSeconds('2.5'), 2.5)
+  assert.equal(timeoutSeconds(' 30 '), 30)
+})
+
+test('runDeadline counts from the wrapper\'s start and keeps an earlier host deadline as it is (#289)', async () => {
+  const { runDeadline } = await import('./probity-claude.mjs')
+  const now = 1_700_000_000_000
+  const own = runDeadline({ PROBITY_CLAUDE_TIMEOUT_S: '10' }, now, 2)
+  assert.equal(own.deadline, now - 2000 + 10_000)
+  assert.equal(own.env.PROBITY_HOOK_DEADLINE_MS, String(own.deadline))
+  const env = { PROBITY_HOOK_DEADLINE_MS: String(now + 1000) }
+  const host = runDeadline(env, now, 0)
+  assert.equal(host.deadline, now + 1000)
+  assert.equal(host.env, env)
+  assert.equal(runDeadline({ PROBITY_HOOK_DEADLINE_MS: String(now + 9_999_999) }, now, 0).deadline, now + 540_000)
+  assert.equal(runDeadline({ PROBITY_HOOK_DEADLINE_MS: 'soon' }, now, 0).deadline, now + 540_000)
+})
+
+test('a SIGTERM to the wrapper stops the Probity child and what it started (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(
+    t,
+    "record(process.pid); record(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }).pid); await sleep()",
+  )
+  const wrapper = spawn(process.execPath, [WRAPPER], { cwd: dir, env: hookEnv(), stdio: ['pipe', 'ignore', 'ignore'] })
+  wrapper.stdin.end(JSON.stringify({ session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: dir, tool_name: 'Bash', tool_input: { command: 'ls' } }))
+  assert.ok(await waitFor(() => recorded(dir).length === 2, 15_000), 'the rule never ran')
+  wrapper.kill('SIGTERM')
+  const [, signal] = await once(wrapper, 'exit')
+  assert.equal(signal, 'SIGTERM')
+  await assertGone(recorded(dir))
 })

@@ -65,6 +65,15 @@
  * edits to it pass through to the normal permission flow while every
  * other call stays blocked, with a deny that says how to recover.
  *
+ * Claude Code lets a call through when its hook exits with a status
+ * other than 0 or 2, or runs past its timeout (issue #289). So a Probity
+ * run that ends without a verdict (a signal, or another exit without a
+ * deny) blocks the call, in any tree, and so does an error in the
+ * wrapper itself. The runs get a deadline, PROBITY_CLAUDE_TIMEOUT_S
+ * seconds after the wrapper started (default 540, below Claude Code's
+ * 600), or an earlier PROBITY_HOOK_DEADLINE_MS from the host; past it
+ * the wrapper stops each run's process tree and blocks the call.
+ *
  * Use it in place of the probity bin in `.claude/settings.json`:
  *
  *   "command": "cd \"$CLAUDE_PROJECT_DIR\" && ./node_modules/.bin/probity-claude"
@@ -73,7 +82,7 @@
  * one is given. Probity is resolved from the working
  * directory's node_modules, exactly as the direct bin would be.
  */
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import {
   closeSync,
   existsSync,
@@ -436,27 +445,141 @@ export function noAnswerReason(run, command) {
   )
 }
 
-/** Runs Probity in `dir` on `input`; resolves with its output and exit. */
-function runProbity(bin, args, dir, env, input) {
-  return new Promise((resolveRun) => {
-    const child = spawn(process.execPath, [bin, ...args], { cwd: dir, env, stdio: ['pipe', 'pipe', 'pipe'] })
-    const out = []
-    const err = []
-    const settle = (fields) =>
-      resolveRun({
-        dir,
-        stdout: Buffer.concat(out).toString('utf8'),
-        stderr: Buffer.concat(err).toString('utf8'),
-        ...fields,
-      })
-    child.stdout.on('data', (chunk) => out.push(chunk))
-    child.stderr.on('data', (chunk) => err.push(chunk))
-    // A child that dies before reading its input closes the pipe.
-    child.stdin.on('error', () => {})
-    child.stdin.end(input)
-    child.on('error', (error) => settle({ status: 1, signal: null, error: error.message }))
-    child.on('close', (code, signal) => settle({ status: signal ? 1 : (code ?? 1), signal }))
+/** The runs' default deadline: below Claude Code's 600-second hook timeout. */
+export const DEFAULT_TIMEOUT_S = 540
+
+/** `PROBITY_CLAUDE_TIMEOUT_S` as seconds: a positive number, else {@link DEFAULT_TIMEOUT_S}. */
+export function timeoutSeconds(raw) {
+  const seconds = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : Number.NaN
+  return Number.isFinite(seconds) && seconds > 0 ? seconds : DEFAULT_TIMEOUT_S
+}
+
+/**
+ * The runs' deadline (epoch ms) and the environment for them. The
+ * wrapper's own deadline counts from when its process started, as the
+ * host's hook timeout does; the children see it as
+ * PROBITY_HOOK_DEADLINE_MS, so a judge chain can leave time for a
+ * fallback. An earlier PROBITY_HOOK_DEADLINE_MS already set (the Kiro
+ * shim sets its own) wins and is left as it is.
+ */
+export function runDeadline(env, now = Date.now(), uptimeSeconds = process.uptime()) {
+  const started = now - uptimeSeconds * 1000
+  const own = Math.floor(started + timeoutSeconds(env.PROBITY_CLAUDE_TIMEOUT_S) * 1000)
+  const host = env.PROBITY_HOOK_DEADLINE_MS ? Number(env.PROBITY_HOOK_DEADLINE_MS) : Number.NaN
+  if (Number.isFinite(host) && host <= own) return { deadline: host, started, fromHost: true, env }
+  return { deadline: own, started, fromHost: false, env: { ...env, PROBITY_HOOK_DEADLINE_MS: String(own) } }
+}
+
+/** The deny reason for runs still going at the deadline. */
+export function timeoutReason(dirs, seconds, fromHost) {
+  const rounded = Math.round(seconds * 10) / 10
+  return (
+    `Probity: Probity took longer than ${rounded} second${rounded === 1 ? '' : 's'} in ${dirs.join(', ')}, and ` +
+    `${fromHost ? 'the host lets a call through when its hook deadline passes' : 'Claude Code lets a call through when its hook times out'}, ` +
+    'so probity-claude blocks it. Retry the call.'
+  )
+}
+
+// On POSIX each Probity child leads a process group of its own, so the
+// whole tree it starts can be stopped; Windows has no process groups.
+const POSIX = process.platform !== 'win32'
+const FORWARDED_SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP']
+
+/** Sends `signal` to the child's process group (on Windows, ends its process tree). */
+function signalTree(child, signal) {
+  try {
+    if (POSIX) process.kill(-child.pid, signal)
+    else spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
+  } catch {
+    // Already gone, or never started.
+  }
+}
+
+/**
+ * Starts Probity in `dir` on `input`. `done` resolves with its output
+ * and exit once its pipes close, or with what `settle` is given first.
+ */
+function startProbity(bin, args, dir, env, input) {
+  const child = spawn(process.execPath, [bin, ...args], { cwd: dir, env, stdio: ['pipe', 'pipe', 'pipe'], detached: POSIX })
+  const out = []
+  const err = []
+  let settled = false
+  let resolveDone
+  const done = new Promise((resolveRun) => {
+    resolveDone = resolveRun
   })
+  const settle = (fields) => {
+    if (settled) return
+    settled = true
+    resolveDone({ dir, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8'), ...fields })
+  }
+  const exited = new Promise((resolveExit) => {
+    child.on('exit', resolveExit)
+    child.on('error', resolveExit)
+  })
+  child.stdout.on('data', (chunk) => out.push(chunk))
+  child.stderr.on('data', (chunk) => err.push(chunk))
+  // A child that dies before reading its input closes the pipe.
+  child.stdin.on('error', () => {})
+  child.stdin.end(input)
+  child.on('error', (error) => settle({ status: 1, signal: null, error: error.message }))
+  child.on('close', (code, signal) => settle({ status: signal ? 1 : (code ?? 1), signal }))
+  return { child, done, exited, settle, isSettled: () => settled }
+}
+
+/**
+ * Stops each run's process tree: `first` (SIGTERM unless forwarding
+ * another signal), up to `graceMs` for the children to exit, then
+ * SIGKILL. Its pipes are let go, so a process that escaped the group
+ * and still holds one cannot keep the wrapper waiting.
+ */
+async function stopTrees(handles, graceMs, first = 'SIGTERM') {
+  if (handles.length === 0) return
+  for (const handle of handles) signalTree(handle.child, first)
+  let timer
+  await Promise.race([
+    Promise.all(handles.map((handle) => handle.exited)),
+    new Promise((resolveGrace) => {
+      timer = setTimeout(resolveGrace, graceMs)
+    }),
+  ])
+  clearTimeout(timer)
+  for (const handle of handles) {
+    signalTree(handle.child, 'SIGKILL')
+    for (const stream of [handle.child.stdin, handle.child.stdout, handle.child.stderr]) stream?.destroy()
+    handle.child.unref()
+  }
+}
+
+/**
+ * Runs every handle to its end or to `deadline`; runs still going then
+ * are stopped and settle as timed out. While they run, a SIGTERM,
+ * SIGINT or SIGHUP to the wrapper (the Kiro shim signals the wrapper's
+ * group, which no longer holds the children) stops their trees first,
+ * then ends the wrapper with that signal.
+ */
+async function runUntil(handles, deadline) {
+  const onSignal = async (signal) => {
+    for (const name of FORWARDED_SIGNALS) process.off(name, onSignal)
+    await stopTrees(handles.filter((handle) => !handle.isSettled()), 500, signal)
+    process.kill(process.pid, signal)
+  }
+  if (POSIX) for (const name of FORWARDED_SIGNALS) process.on(name, onSignal)
+  let timer
+  const late = await Promise.race([
+    Promise.all(handles.map((handle) => handle.done)).then(() => false),
+    new Promise((resolveLate) => {
+      timer = setTimeout(() => resolveLate(true), Math.max(0, deadline - Date.now()))
+    }),
+  ])
+  clearTimeout(timer)
+  if (late) {
+    const running = handles.filter((handle) => !handle.isSettled())
+    for (const handle of running) handle.settle({ status: 1, signal: null, timedOut: true })
+    await stopTrees(running, 1000)
+  }
+  for (const name of FORWARDED_SIGNALS) process.off(name, onSignal)
+  return Promise.all(handles.map((handle) => handle.done))
 }
 
 /**
@@ -703,12 +826,20 @@ async function main() {
   // first deny stands; otherwise workDir's answer does.
   const shellWritePaths = payload?.tool_name === 'Bash' ? await loadShellWritePaths() : null
   const dirs = [workDir, ...writtenTrees(payload, projectDir, workDir, shellWritePaths)]
-  const runs = await Promise.all(dirs.map((dir) => runProbity(probity.bin, args, dir, runEnv, judgedInput)))
+  const { deadline, started, fromHost, env: childEnv } = runDeadline(runEnv)
+  const handles = dirs.map((dir) => startProbity(probity.bin, args, dir, childEnv, judgedInput))
+  const runs = await runUntil(handles, deadline)
   cleanup()
-  // The first deny stands, then a bad-command-line exit 2 (Claude Code
-  // blocks on it). Otherwise a run in any tree that ended without an
-  // answer blocks the call: Claude Code would let it through.
-  const answer = runs.find((candidate) => isDeny(candidate.stdout)) ?? runs.find((candidate) => candidate.status === 2 && !candidate.signal && !candidate.error)
+  // The first deny that arrived in time stands, then a bad-command-line
+  // exit 2 (Claude Code blocks on it). Otherwise a run in any tree that
+  // timed out or ended without an answer blocks the call: Claude Code
+  // would let it through.
+  const answer = runs.find((candidate) => isDeny(candidate.stdout) && !candidate.timedOut) ?? runs.find((candidate) => candidate.status === 2 && !candidate.signal && !candidate.error && !candidate.timedOut)
+  const late = answer ? [] : runs.filter((candidate) => candidate.timedOut)
+  if (late.length > 0) {
+    process.stdout.write(denyResponse(timeoutReason(late.map((candidate) => candidate.dir), (deadline - started) / 1000, fromHost)))
+    return
+  }
   const failed = answer ? undefined : runs.find(hasNoAnswer)
   if (failed) {
     process.stdout.write(denyResponse(noAnswerReason(failed, `node ${probity.bin} ${args.join(' ')}`)))
