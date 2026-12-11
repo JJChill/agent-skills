@@ -53,6 +53,12 @@ export type ReviewReport = {
   /** True when read from a shallow clone, whose history may be cut short. */
   shallow: boolean
   commits: { read: number; withRecord: number; withoutRecord: number; malformed: number }
+  /**
+   * Set only when merge commits alone were read and there were none: the
+   * commits on the range's first-parent line. More than zero suggests a
+   * squash- or rebase-merge history. `null` when not counted.
+   */
+  firstParentCommits: number | null
   malformedCommits: { commit: string; subject: string }[]
   /** Malformed `Review-finding:` lines in otherwise valid records; their findings count as no disposition recorded. */
   malformedFindingLines: number
@@ -96,7 +102,7 @@ function withRates(stats: ReviewerStats): ReviewerStats {
 
 export function summarizeReviewRecords(
   commits: readonly ReportCommit[],
-  options: { range?: string; minClassCount?: number; shallow?: boolean } = {},
+  options: { range?: string; minClassCount?: number; shallow?: boolean; firstParentCommits?: number | null } = {},
 ): ReviewReport {
   const minClassCount = options.minClassCount ?? DEFAULT_MIN_CLASS_COUNT
   const report: ReviewReport = {
@@ -104,6 +110,7 @@ export function summarizeReviewRecords(
     range: options.range ?? null,
     shallow: options.shallow ?? false,
     commits: { read: commits.length, withRecord: 0, withoutRecord: 0, malformed: 0 },
+    firstParentCommits: options.firstParentCommits ?? null,
     malformedCommits: [],
     malformedFindingLines: 0,
     reviewers: [],
@@ -213,9 +220,24 @@ function table(rows: string[][], text: number[] = []): string[] {
 const statsRows = (report: ReviewReport, cells: (stats: ReviewerStats) => string[]) =>
   [...report.reviewers, report.total].map((stats) => [stats.agent, ...cells(stats)])
 
+/**
+ * The sentence for a merge-only walk that read no merges while the
+ * first-parent line has commits, or null when it does not apply.
+ */
+export function squashMergeHint(report: ReviewReport, options: { allFirstParent?: boolean } = {}): string | null {
+  const commits = report.firstParentCommits
+  if (options.allFirstParent || report.commits.read > 0 || commits === null || commits === 0) return null
+  return (
+    `Read no merge commits, but the branch's history has ${plural(commits, 'commit', 'commits')}. ` +
+    'If pull requests here are squash-merged or rebase-merged, the review records are on ' +
+    `${commits === 1 ? 'that commit' : 'those commits'}: rerun with --all-first-parent.`
+  )
+}
+
 export function reviewReportText(report: ReviewReport, options: { allFirstParent?: boolean } = {}): string {
   const { commits, total } = report
   const walked = options.allFirstParent ? 'commits' : 'merges'
+  const hint = squashMergeHint(report, options)
   const lines = [
     `Review records on the first-parent line, ${report.range ?? 'HEAD'} (${options.allFirstParent ? 'every commit' : 'merge commits only'})`,
     `${plural(commits.read, walked.slice(0, -1), walked)} read: ${count(commits.withRecord)} with a review record, ` +
@@ -223,6 +245,7 @@ export function reviewReportText(report: ReviewReport, options: { allFirstParent
       (commits.malformed > 0 ? ' (probity-review-record names the problems):' : ''),
     ...report.malformedCommits.slice(0, MALFORMED_LISTED).map(({ commit, subject }) => `  ${commit.slice(0, 10)} ${subject}`),
     ...(commits.malformed > MALFORMED_LISTED ? [`  and ${count(commits.malformed - MALFORMED_LISTED)} more`] : []),
+    ...(hint ? [hint] : []),
     ...(report.shallow
       ? ['Warning: this is a shallow clone, so history may be cut short; fetch full history (git fetch --unshallow) for a full report.']
       : []),
