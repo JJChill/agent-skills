@@ -18,9 +18,10 @@
  * adoption: earlier merges are not judged. `--all-first-parent` also
  * checks non-merge first-parent commits, for squash-merge workflows.
  *
- * --routed-range (issue #181): with `record.requireRoutedAgents`, the
- * commits in this range must also list every agent the CURRENT routes
- * select for their diff. Give it only the newly pushed commits
+ * --routed-range (issue #181): with `record.requireRoutedAgents` (on by
+ * default when the config has routes, a fallback or always agents; issue
+ * #264), the commits in this range must also list every agent the
+ * CURRENT routes select for their diff. Give it only the newly pushed commits
  * (`${{ github.event.before }}..HEAD`): re-routing old merges with
  * today's routes would fail every merge made before a route was added.
  * An all-zero start (a new branch or force push) skips these checks.
@@ -38,6 +39,7 @@ import { resolve } from 'node:path'
 
 import { obligationsOf } from '../rules/review-obligations.js'
 import { findingDispositionProblems, missingObligations, parseReviewRecord, routedAgentProblems } from '../rules/review-record.js'
+import { routedAgentsRequired } from '../rules/review-config.js'
 import { collectDiff, rootWarning, routeReview } from '../rules/review-router.js'
 import { firstParentCommits as listFirstParent, gitIn } from './first-parent.js'
 import { loadReview } from './load-review.js'
@@ -76,7 +78,8 @@ try {
 }
 const { review } = loaded
 const obligations = obligationsOf(loaded.config?.rules ?? [])
-const routedChecks = Boolean(review.record?.requireRoutedAgents || review.record?.requireObligations)
+const requireRouted = routedAgentsRequired(review)
+const routedChecks = Boolean(requireRouted || review.record?.requireObligations)
 const enforce = review.record?.enforceForPaths
 
 const git = gitIn(args.root)
@@ -98,7 +101,10 @@ let routed: Set<string> = new Set()
 const notes: string[] = []
 if (args.routedRange) {
   if (!routedChecks) {
-    notes.push('--routed-range given but neither requireRoutedAgents nor requireObligations is on: routed checks skipped.')
+    notes.push(
+      '--routed-range given but neither requireRoutedAgents (false, or unset with no routes, fallback or always) ' +
+        'nor requireObligations is on: routed checks skipped.',
+    )
   } else if (/^0+\.\./.test(args.routedRange)) {
     notes.push(`--routed-range ${args.routedRange} starts at the all-zero commit (new branch or force push): routed checks skipped.`)
   } else {
@@ -120,7 +126,7 @@ for (const commit of firstParentCommits(args.range!)) {
   if (problems.length === 0 && routed.has(commit)) {
     const input = collectDiff(top, { base: `${commit}^1`, head: commit })
     const routing = routeReview(review, input, top, obligations)
-    if (review.record?.requireRoutedAgents) problems.push(...routedAgentProblems(record, routing))
+    if (requireRouted) problems.push(...routedAgentProblems(record, routing))
     if (review.record?.requireObligations) problems.push(...missingObligations(record, routing))
   }
   if (problems.length > 0) {

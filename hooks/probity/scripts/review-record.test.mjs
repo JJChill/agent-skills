@@ -138,6 +138,35 @@ test('should skip routed checks for an all-zero before (new branch push)', (t) =
   assert.match(res.out, /skipp/i)
 })
 
+// #264: requireRoutedAgents defaults to on for a config that routes anything.
+function routedRepo(t, config) {
+  const r = repo(t)
+  writeFileSync(join(r.dir, 'probity.config.mjs'), config)
+  r.git('add', '.')
+  r.git('commit', '-q', '--allow-empty', '-m', 'config')
+  const before = r.git('rev-parse', 'HEAD')
+  r.merge('password-reset', 'src/pw.kt', `Merge password-reset\n\n${RECORD}`) // routes security-auditor; record omits it
+  return { ...r, routed: () => check(r.dir, `${r.base}..HEAD`, ['--routed-range', `${before}..HEAD`]) }
+}
+
+test('should check routed agents on --routed-range by default when the config has routes', (t) => {
+  const { dir, base, routed } = routedRepo(t, ROUTED_CONFIG.replace(', requireRoutedAgents: true', ''))
+  const res = routed()
+  assert.equal(res.status, 1, res.out)
+  assert.match(res.out, /security-auditor/)
+  // Without --routed-range, only presence and format are judged, as before.
+  assert.equal(check(dir, `${base}..HEAD`).status, 0)
+})
+
+test('should skip routed checks on --routed-range when requireRoutedAgents is false, or unset with nothing routed', (t) => {
+  const off = routedRepo(t, ROUTED_CONFIG.replace('requireRoutedAgents: true', 'requireRoutedAgents: false')).routed()
+  assert.equal(off.status, 0, off.out)
+  assert.match(off.out, /routed checks skipped/)
+  const unrouted = routedRepo(t, CONFIG).routed()
+  assert.equal(unrouted.status, 0, unrouted.out)
+  assert.match(unrouted.out, /routed checks skipped/)
+})
+
 test('should check obligations on --routed-range when requireObligations is on', (t) => {
   const { dir, base, merge, git } = repo(t)
   writeFileSync(join(dir, 'probity.config.mjs'), `
