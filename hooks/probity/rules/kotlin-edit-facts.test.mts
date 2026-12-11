@@ -316,6 +316,41 @@ test('an import of a name the code uses is judged, added or removed', async () =
   assert.equal(await judged(PRODUCTION, STORE, shadowing), true)
 })
 
+test('an import of a soft-keyword name the code uses is judged', async () => {
+  // `expect`, `value`, `data`, `inner` and `actual` are keywords in some
+  // places and plain names elsewhere; an explicit import of one outranks
+  // the star import the code used before.
+  const sumTest = `package com.example
+
+import kotlin.test.*
+
+class SumTest {
+    @Test
+    fun adds() {
+        expect(3) { 1 + 2 }
+    }
+}
+`
+  const rebound = sumTest.replace('import kotlin.test.*\n', 'import kotlin.test.*\nimport com.example.lenient.expect\n')
+  assert.equal(await judged(TEST, sumTest, rebound), true)
+  for (const name of ['value', 'data', 'inner', 'actual']) {
+    const uses = STORE.replace('        println("added $item")', `        println(${name}(item))`)
+    const imported = uses.replace('import kotlin.math.max\n', `import kotlin.math.max\nimport com.example.other.${name}\n`)
+    assert.equal(await judged(PRODUCTION, uses, imported), true, name)
+    assert.equal(await judged(PRODUCTION, imported, uses), true, name)
+  }
+})
+
+test('a backticked import binds the name between its backticks', async () => {
+  const uses = STORE.replace('        println("added $item")', '        println(`total of`(item))')
+  const imported = uses.replace('import kotlin.math.max\n', 'import kotlin.math.max\nimport com.example.other.`total of`\n')
+  assert.equal(await judged(PRODUCTION, uses, imported), true)
+  const unused = STORE.replace('import kotlin.math.max\n', 'import kotlin.math.max\nimport com.example.other.`never named`\n')
+  assertMechanicalPass(await skipped(PRODUCTION, STORE, unused))
+  const facts = kotlinEditFacts(STORE, unused)
+  assert.deepEqual(facts?.importsAdded, [{ text: 'com.example.other.`never named`', boundName: 'never named' }])
+})
+
 test('an alias import is judged by the name it binds', async () => {
   const unusedAlias = STORE.replace('import kotlin.math.max\n', 'import kotlin.math.max\nimport kotlin.math.min as smallest\n')
   assertMechanicalPass(await skipped(PRODUCTION, STORE, unusedAlias))
