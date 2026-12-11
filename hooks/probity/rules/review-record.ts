@@ -5,9 +5,9 @@ import { basename, isAbsolute, resolve } from 'node:path'
 import type { Rule, RuleEntry, RuleResult } from '@nizos/probity'
 
 import { gitSubcommand } from './commit-target.js'
-import { DEFAULT_PROTECTED_BRANCHES, type ReviewConfig } from './review-config.js'
+import { DEFAULT_PROTECTED_BRANCHES, type ReviewConfig, validateReviewConfig } from './review-config.js'
 import { obligationsOf, type ReviewedExemption } from './review-obligations.js'
-import { bareAgent, collectDiff, gitTop, parsePatch, routeReview, type DiffInput, type Routing } from './review-router.js'
+import { bareAgent, collectDiff, gitTop, parsePatch, routeReview, type DiffInput, type RoutedAgent, type Routing } from './review-router.js'
 import { COMMAND_PREFIXES, parseShell, type SimpleCommand } from './shell-writes.js'
 
 /**
@@ -563,7 +563,49 @@ export function missingRoutedAgents(record: ReviewRecord, routing: Routing): str
   const listed = new Set(record.agents.map((entry) => entry.agent))
   return routing.agents
     .filter(({ agent }) => !listed.has(bareAgent(agent)))
-    .map(({ agent, why }) => `the router selected \`${agent}\` (${why.join('; ')}) but the record does not list it; run it, or list it as (skipped: <reason>)`)
+    .map(({ agent, why, skip }) => `the router selected \`${agent}\` (${why.join('; ')}) but the record does not list it; ${howToCover(skip)}`)
+}
+
+function howToCover(skip: RoutedAgent['skip']): string {
+  if (skip === undefined) return 'run it, or list it as (skipped: <reason>)'
+  if (skip === 'never' || skip.length === 0) return 'run it (its route allows no skip)'
+  return `run it, or list it as (skipped: <key>[: <explanation>]) with <key> one of: ${skip.join(', ')}`
+}
+
+function firedOn(triggers: string[] = []): string {
+  const shown = triggers.slice(0, 3).join(', ')
+  return triggers.length > 3 ? `${shown} and ${triggers.length - 3} more` : shown
+}
+
+/**
+ * Routed agents (#264) recorded as skipped against their routes' skip
+ * policy, as problems: 'never' (or key lists that share no key) refuses
+ * any skip; a key list accepts only `<key>` or `<key>: <explanation>`.
+ */
+export function refusedSkips(record: ReviewRecord, routing: Routing): string[] {
+  return routing.agents.flatMap(({ agent, why, skip, triggers }) => {
+    if (skip === undefined) return []
+    const name = bareAgent(agent)
+    const entry = record.agents.find((listed) => listed.agent === name)
+    if (entry?.status !== 'skipped') return []
+    const had = `the record has (skipped: ${entry.reason})`
+    if (skip === 'never') {
+      return [`\`${name}\` must run: a route that selected it (${why.join('; ')}) allows no skip (skip: never) and fired on ${firedOn(triggers)}; ${had}`]
+    }
+    if (skip.length === 0) {
+      return [
+        `\`${name}\` must run: the routes that selected it (${why.join('; ')}) accept different skip keys with none in common, ` +
+          `so no skip reason satisfies them all; they fired on ${firedOn(triggers)}; ${had}`,
+      ]
+    }
+    // Keys are kebab-case (validateReviewConfig), so they need no escaping.
+    if (new RegExp(`^(?:${skip.join('|')})(?:: \\S.*)?$`).test(entry.reason)) return []
+    return [
+      `\`${name}\` is recorded as (skipped: ${entry.reason}), but a route that selected it (${why.join('; ')}) fired on ${firedOn(triggers)} ` +
+        `and accepts a skip only as (skipped: <key>) or (skipped: <key>: <explanation>), with <key> one of: ${skip.join(', ')}; ` +
+        'run it, or start the reason with one of those keys',
+    ]
+  })
 }
 
 /** Incurred obligations (#181) the record doesn't address, as problems. */
@@ -744,6 +786,7 @@ export function requireReviewRecord(
     obligationsFrom?: readonly RuleEntry[]
   } = {},
 ): Rule {
+  validateReviewConfig(review)
   const git = deps.git ?? defaultReviewRecordGit
   const obligations = deps.obligationsFrom ? obligationsOf(deps.obligationsFrom) : []
   const routeMerge = deps.routeMerge ?? defaultRouteMerge(review, obligations)
@@ -771,7 +814,7 @@ export function requireReviewRecord(
       const routing = route()
       return [
         ...dispositions,
-        ...(options.requireRoutedAgents ? missingRoutedAgents(record, routing) : []),
+        ...(options.requireRoutedAgents ? [...missingRoutedAgents(record, routing), ...refusedSkips(record, routing)] : []),
         ...(options.requireObligations ? missingObligations(record, routing) : []),
       ]
     } catch (error) {
