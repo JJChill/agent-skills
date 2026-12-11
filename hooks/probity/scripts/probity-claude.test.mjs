@@ -835,10 +835,26 @@ test('the children get the wrapper\'s deadline as PROBITY_HOOK_DEADLINE_MS, or a
 
 test('timeoutSeconds takes a positive number of seconds, else the 540-second default (#289)', async () => {
   const { timeoutSeconds } = await import('./probity-claude.mjs')
-  for (const raw of [undefined, '', ' ', '0', '-5', 'abc', 'Infinity', 'NaN', '1s']) assert.equal(timeoutSeconds(raw), 540, String(raw))
+  for (const raw of [undefined, '', ' ', '0', '-5', 'abc', 'Infinity', 'NaN', '1s', '0x10', '1e-6', '1e3', '+5', '.5', '5.', '0.5', '2147484', '99999999999']) {
+    assert.equal(timeoutSeconds(raw), 540, String(raw))
+  }
   assert.equal(timeoutSeconds('1'), 1)
   assert.equal(timeoutSeconds('2.5'), 2.5)
   assert.equal(timeoutSeconds(' 30 '), 30)
+  assert.equal(timeoutSeconds('2147483'), 2147483)
+})
+
+test('a timeout above 595 seconds warns once on stderr and still lets a quick allow through (#289)', (t) => {
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  for (const raw of ['900', '2147483']) {
+    const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: raw }) })
+    assert.equal(res.status, 0, res.stderr)
+    assert.equal(res.stdout, '', raw)
+    const warnings = res.stderr.split('\n').filter((line) => line.includes('PROBITY_CLAUDE_TIMEOUT_S'))
+    assert.equal(warnings.length, 1, res.stderr)
+    assert.match(warnings[0], new RegExp(`${raw} seconds.*at least 5 seconds above it`))
+  }
+  assert.equal(runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '595' }) }).stderr, '')
 })
 
 test('runDeadline counts from the wrapper\'s start and keeps an earlier host deadline as it is (#289)', async () => {
