@@ -1,5 +1,3 @@
-import { createRequire } from 'node:module'
-
 import type { Action, Rule, RuleContext, RuleResult } from '@nizos/probity'
 
 import {
@@ -10,6 +8,8 @@ import {
   type NamedPattern,
 } from './gates.js'
 import { splitTopLevelCommands } from './commit-target.js'
+import { loadKotlinAstGrep, type AstGrepModule, type AstGrepNode } from './kotlin-parser.js'
+import { kotlinEditFacts, type KotlinEditFacts } from './kotlin-edit-facts.js'
 import type { ApiDumpFormat, ExportLanguage } from './ports-and-adapters.js'
 
 /**
@@ -168,19 +168,6 @@ export const KOTLIN_FIXED_WAIT_PATTERNS: NamedPattern[] = [
   { label: 'delay()', pattern: /\bdelay\s*\(/g },
 ]
 
-type AstGrepNode = {
-  ancestors(): AstGrepNode[]
-  children(): AstGrepNode[]
-  findAll(rule: unknown): AstGrepNode[]
-  kind(): string
-  range(): { start: { index: number }; end: { index: number } }
-  text(): string
-}
-type AstGrepModule = {
-  registerDynamicLanguage: (langs: Record<string, unknown>) => void
-  parse: (lang: string, code: string) => { root(): AstGrepNode }
-}
-
 /**
  * ast-grep rules matching a JUnit-style test function. Kotest
  * string-invocation specs (`"does a thing" { }`) would need an
@@ -214,23 +201,6 @@ const KOTLIN_TEST_FILE_PATTERN =
  */
 export const KOTLIN_TEST_SOURCE_PATTERN =
   /(?:^|[/\\])src[/\\](?:test|[A-Za-z0-9]+Test)[/\\]/
-
-let astGrep: AstGrepModule | null | undefined
-
-function loadKotlinAstGrep(): AstGrepModule | null {
-  if (astGrep !== undefined) return astGrep
-  try {
-    const require = createRequire(import.meta.url)
-    const napi = require('@ast-grep/napi') as AstGrepModule
-    const lang = require('@ast-grep/lang-kotlin') as { default?: unknown }
-    napi.registerDynamicLanguage({ kotlin: lang.default ?? lang })
-    astGrep = napi
-  } catch {
-    // Optional dependencies unavailable on this install or platform.
-    astGrep = null
-  }
-  return astGrep
-}
 
 function findKotlinTestNodes(
   napi: AstGrepModule,
@@ -1086,6 +1056,59 @@ export function withTelemetryFastPath(
   }
   Object.defineProperty(wrapped, 'name', {
     value: `telemetryFastPath(${rule.name || 'rule'})`,
+  })
+  return wrapped
+}
+
+/** Whether the TDD judge has nothing to decide about this write. */
+function tddNeedsNoJudge(facts: KotlinEditFacts): boolean {
+  // A marker turns a deliberate break or a born-green test on or off;
+  // its round-trip wrappers and the judge must see that.
+  if (facts.probityMarkersChanged) return false
+  if (facts.unchanged) return true
+  if (facts.importsUnchanged) return facts.codeUnchanged
+  return facts.importChangeIsInert && facts.codeOutsideImportsUnchanged
+}
+
+/**
+ * Deterministic pass for a Kotlin write that cannot add behaviour,
+ * decided on the whole file before and after with the Kotlin parser
+ * ({@link kotlinEditFacts}): a write that leaves the file as it is,
+ * changes only comments or whitespace, or changes only imports that no
+ * code in the file can refer to. Deletions are judged: removing a line
+ * can regroup the code that is left. It passes with a `mechanical-edit`
+ * note and no judge call. Anything else, a new file, an unreadable or
+ * oversized one, source the parser can't read cleanly, or an error in
+ * the check itself, goes to the wrapped rule.
+ *
+ * Wrap it inside the characterization and mutation-probe wrappers:
+ * they read their markers first, and this pass leaves any write that
+ * touches a `probity:` marker to them and the judge.
+ */
+export function withMechanicalEditFastPath(rule: Rule): Rule {
+  const wrapped = async function mechanicalEditFastPath(
+    action: Action,
+    ctx?: RuleContext,
+  ): Promise<RuleResult> {
+    if (action.kind !== 'write' || !/\.kts?$/.test(action.path)) {
+      return rule(action, ctx)
+    }
+    let skip = false
+    try {
+      const before = await ctx?.readFile?.(action.path)
+      if (before?.kind === 'present') {
+        const facts = kotlinEditFacts(before.content, action.content)
+        skip = facts !== null && tddNeedsNoJudge(facts)
+      }
+    } catch {
+      // Fail closed: a check that breaks must never pass a write.
+      skip = false
+    }
+    if (skip) return { kind: 'pass', notes: [{ kind: 'mechanical-edit' }] }
+    return rule(action, ctx)
+  }
+  Object.defineProperty(wrapped, 'name', {
+    value: `mechanicalEditFastPath(${rule.name || 'rule'})`,
   })
   return wrapped
 }
