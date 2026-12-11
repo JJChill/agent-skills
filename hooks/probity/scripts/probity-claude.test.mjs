@@ -640,3 +640,125 @@ test('landedInput keeps the spelling of a symlinked project root (#221)', (t) =>
   const plain = JSON.stringify({ ...payload, tool_input: { ...payload.tool_input, file_path: join(alias, 'src/A.kt') } })
   assert.equal(landedInput(plain, alias, landedWithin), plain)
 })
+
+// Issue #289: Claude Code lets a call through when its hook exits with a
+// status other than 0 or 2, or runs past the hook timeout. Probity dying
+// without a verdict, or running long, skipped every rule.
+const POSIX = process.platform !== 'win32'
+
+/** The environment for a wrapper run, with no deadline from outside the test unless given. */
+function hookEnv(extra = {}) {
+  const env = { ...process.env }
+  delete env.PROBITY_HOOK_DEADLINE_MS
+  delete env.PROBITY_CLAUDE_TIMEOUT_S
+  return { ...env, ...extra }
+}
+
+/** A config whose one rule runs `body`, with `record(pid)` and a `sleep()` that never ends. */
+function ruleConfig(body) {
+  return `import { spawn } from 'node:child_process'
+import { appendFileSync, writeSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+const ROOT = dirname(fileURLToPath(import.meta.url))
+const record = (pid) => appendFileSync(join(ROOT, 'pids'), pid + '\\n')
+const sleep = () => new Promise(() => setInterval(() => {}, 1000))
+export default { rules: [async function probe() { ${body} }] }
+`
+}
+
+const recorded = (dir) =>
+  existsSync(join(dir, 'pids')) ? readFileSync(join(dir, 'pids'), 'utf8').split('\n').filter(Boolean).map(Number) : []
+
+function alive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error.code === 'EPERM'
+  }
+}
+
+function ruleProject(t, body) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'probity-claude-crash-')))
+  t.after(() => {
+    for (const pid of recorded(dir).filter(alive)) process.kill(pid, 'SIGKILL')
+    rmSync(dir, { recursive: true, force: true })
+  })
+  symlinkSync(join(HERE, '..', 'node_modules'), join(dir, 'node_modules'), 'dir')
+  writeFileSync(join(dir, 'probity.config.mjs'), ruleConfig(body))
+  return dir
+}
+
+const reasonOf = (stdout) => {
+  try {
+    return JSON.parse(stdout).hookSpecificOutput.permissionDecisionReason
+  } catch {
+    return null
+  }
+}
+
+function runHook(dir, { env = hookEnv(), payload = {} } = {}) {
+  const started = Date.now()
+  const res = spawnSync(process.execPath, [WRAPPER], {
+    cwd: dir,
+    env,
+    encoding: 'utf8',
+    timeout: 15_000,
+    killSignal: 'SIGKILL',
+    input: JSON.stringify({ session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: dir, tool_name: 'Bash', tool_input: { command: 'ls' }, ...payload }),
+  })
+  return { ...res, ms: Date.now() - started, reason: reasonOf(res.stdout) }
+}
+
+test('a Probity child killed by a signal blocks the call, naming the signal (#289)', { skip: !POSIX }, (t) => {
+  const dir = ruleProject(t, 'process.abort()')
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /^Probity: /)
+  assert.match(res.reason, /SIGABRT/)
+  assert.match(res.reason, /no rule judged this call/)
+  assert.ok(res.reason.includes(dir), res.reason)
+})
+
+test('a Probity child that exits 1 with no output blocks the call, naming the status (#289)', (t) => {
+  const dir = ruleProject(t, 'process.exit(1)')
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /^Probity: .*status 1/)
+})
+
+test('the block carries at most the last 500 characters of the child\'s stderr (#289)', (t) => {
+  const dir = ruleProject(t, "writeSync(2, 'head-' + '#'.repeat(2000) + '-tail'); process.exit(1)")
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /-tail/)
+  assert.doesNotMatch(res.reason, /head-/)
+  assert.equal(res.reason.split('#').length - 1, 495)
+})
+
+test('a deny printed before a non-zero exit is forwarded unchanged, with exit 0 (#289)', (t) => {
+  const deny = JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Probity: printed, then exited 3' } })
+  const dir = ruleProject(t, `writeSync(1, ${JSON.stringify(deny)}); process.exit(3)`)
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, deny)
+})
+
+test('an allow is forwarded as before: no output, exit 0 (#289)', (t) => {
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, '')
+  assert.equal(res.stderr, '')
+})
+
+test('a crash in a second tree blocks the call even when the first tree allows (#289)', { skip: !POSIX }, (t) => {
+  const { project, sibling } = siblingLayout(t, { siblingConfig: 'export default { rules: [function crash() { process.abort() }] }\n' })
+  writeFileSync(join(project, 'probity.config.ts'), ALLOW_ALL_CONFIG)
+  symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
+  const res = runHook(project, { payload: { tool_input: { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` } } })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /SIGABRT/)
+  assert.ok(res.reason.includes(sibling), res.reason)
+})
