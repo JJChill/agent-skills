@@ -14,11 +14,11 @@
  * HEAD. `--all-first-parent` reads every first-parent commit, for
  * squash-merge workflows. Commits with no record, or a malformed one,
  * are counted and skipped. When no merges are read but the first-parent
- * line has commits, it says to try `--all-first-parent`, except in a
- * shallow clone, whose own warning applies. --min-class-count (default 3): a finding
- * class seen this often is listed as recurring. In a shallow clone it
- * warns, since the history it reads may be cut short. It needs no config
- * file and makes no model calls.
+ * line has commits, it suggests `--all-first-parent` (not in a shallow
+ * clone; see below). --min-class-count (default 3): a finding class seen
+ * this often is listed as recurring. In a shallow clone it warns, since
+ * the history it reads may be cut short. It needs no config file and
+ * makes no model calls.
  *
  * Exit codes: 0 the report printed, 2 usage or git error.
  */

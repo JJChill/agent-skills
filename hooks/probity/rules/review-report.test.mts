@@ -233,7 +233,7 @@ test('should warn in the text when the history is a shallow clone', () => {
 
 // --- squash-merge hint (follow-up to #263) ----------------------------------------
 
-const SQUASH_HINT = /No merge commits in this range, but 5 commits on the first-parent line; if this repository squash-merges or rebases, rerun with `--all-first-parent` to read them\./
+const SQUASH_HINT = /^Read no merge commits, but the branch's history has 5 commits\. If pull requests here are squash-merged or rebase-merged, the review records are on those commits: rerun with --all-first-parent\.$/
 
 test('should say to rerun with --all-first-parent when no merges were read but the first-parent line has commits', () => {
   const report = summarizeReviewRecords([], { firstParentCommits: 5 })
@@ -241,7 +241,7 @@ test('should say to rerun with --all-first-parent when no merges were read but t
   const lines = reviewReportText(report).split('\n')
   assert.match(lines[1]!, /^0 merges read/)
   assert.match(lines[2]!, SQUASH_HINT)
-  assert.match(reviewReportText(summarizeReviewRecords([], { firstParentCommits: 1 })), /but 1 commit on the first-parent line;/)
+  assert.match(reviewReportText(summarizeReviewRecords([], { firstParentCommits: 1 })), /history has 1 commit\. If pull requests here are squash-merged or rebase-merged, the review records are on that commit: rerun/)
 })
 
 test('should give no squash-merge hint without first-parent commits, after reading merges, or when every commit was read', () => {

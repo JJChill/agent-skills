@@ -197,7 +197,7 @@ function squashed(t) {
   return r
 }
 
-const HINT = 'No merge commits in this range, but 2 commits on the first-parent line; if this repository squash-merges or rebases, rerun with `--all-first-parent` to read them.'
+const HINT = "Read no merge commits, but the branch's history has 2 commits. If pull requests here are squash-merged or rebase-merged, the review records are on those commits: rerun with --all-first-parent."
 
 test('should hint at --all-first-parent, on stderr, in the text and in the JSON, when a squash-merged range has no merges', (t) => {
   const { dir, base } = squashed(t)
@@ -205,8 +205,10 @@ test('should hint at --all-first-parent, on stderr, in the text and in the JSON,
   assert.equal(text.status, 0, text.err)
   assert.match(text.out, /^0 merges read/m)
   assert.ok(text.out.split('\n').includes(HINT), text.out)
-  assert.match(text.err, /^warning: No merge commits in this range, but 2 commits/m)
-  const json = JSON.parse(report(dir, ['--range', `${base}..HEAD`, '--format', 'json']).out)
+  assert.ok(text.err.split('\n').includes(`warning: ${HINT}`), text.err)
+  const jsonRun = report(dir, ['--range', `${base}..HEAD`, '--format', 'json'])
+  assert.ok(jsonRun.err.split('\n').includes(`warning: ${HINT}`), jsonRun.err)
+  const json = JSON.parse(jsonRun.out)
   assert.equal(json.commits.read, 0)
   assert.equal(json.firstParentCommits, 2)
 })
@@ -216,7 +218,7 @@ test('should read the squashed records with --all-first-parent, and give no hint
   const text = report(dir, ['--range', `${base}..HEAD`, '--all-first-parent'])
   assert.equal(text.status, 0, text.err)
   assert.match(text.out, /2 commits read: 2 with a review record/)
-  assert.doesNotMatch(text.out + text.err, /No merge commits/)
+  assert.doesNotMatch(text.out + text.err, /Read no merge commits/)
   assert.equal(JSON.parse(report(dir, ['--range', `${base}..HEAD`, '--all-first-parent', '--format', 'json']).out).firstParentCommits, null)
 })
 
@@ -224,11 +226,12 @@ test('should give no hint when merges were read or the range is empty', (t) => {
   const { dir } = history(t)
   const merged = report(dir)
   assert.equal(merged.status, 0, merged.err)
-  assert.doesNotMatch(merged.out + merged.err, /No merge commits/)
+  assert.doesNotMatch(merged.out + merged.err, /Read no merge commits/)
   assert.equal(JSON.parse(report(dir, ['--format', 'json']).out).firstParentCommits, null)
   const empty = report(dir, ['--range', 'HEAD..HEAD'])
   assert.equal(empty.status, 0, empty.err)
   assert.match(empty.out, /^0 merges read/m)
-  assert.doesNotMatch(empty.out + empty.err, /No merge commits/)
+  assert.doesNotMatch(empty.out + empty.err, /Read no merge commits/)
   assert.equal(JSON.parse(report(dir, ['--range', 'HEAD..HEAD', '--format', 'json']).out).firstParentCommits, 0)
+  assert.equal(JSON.parse(report(dir, ['--range', 'HEAD..HEAD', '--all-first-parent', '--format', 'json']).out).firstParentCommits, null)
 })
