@@ -341,6 +341,14 @@ test('a new file, an unreadable file and unparsable source are judged', async ()
   assert.equal(await judged(PRODUCTION, STORE + '\n'.repeat(1024 * 1024), STORE), true)
 })
 
+test('a file with more than 1,000 string templates reaches the judge', async () => {
+  // Nested deep enough, templates abort the parser's process; the count
+  // is checked before parsing, so this test uses a shallow form.
+  const templates = STORE.replace('"added $item"', `"${'${item}'.repeat(1001)}"`)
+  assert.equal(kotlinEditFacts(templates, templates.replace('Keeps items', 'Holds items')), null)
+  assert.equal(await judged(PRODUCTION, templates, templates.replace('Keeps items', 'Holds items')), true)
+})
+
 test('thousands of comment openers reach the judge without parsing', async () => {
   // Unclosed openers after a statement make the parser's time grow with
   // their square: 20,000 of them took about ten seconds.
