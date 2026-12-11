@@ -42,6 +42,7 @@ import { exactPathGlob, withExcludeGlobs } from '../rules/scoping.js'
 import { withShellWriteScreen } from '../rules/shell-writes.js'
 import { withJudgeTasks } from '../rules/judge-task.js'
 import { type CompactJudgeFilesOptions, compactingPreset } from '../rules/compact-judge-files.js'
+import { JS_DRIVING_ADAPTER_GLOBS } from './default-globs.js'
 import { drivingAdapterBlock } from './driving-adapter.js'
 import { testIsolationBlock } from './test-isolation.js'
 import { scenarioFidelityBlock } from './scenario-fidelity.js'
@@ -245,14 +246,7 @@ export function jsRuleEntries(options: JsPresetOptions = {}): RuleEntry[] {
   const tddGlobs = tddSplit.globs as unknown as Globs
   const specGlobs: Globs = options.specGlobs ?? ['specs/**', 'acceptance/**', '**/*.feature']
   const excludeGlobs = options.excludeGlobs ?? ['spikes/**', '**/build/**']
-  const drivingAdapterGlobs: readonly string[] = options.drivingAdapterGlobs ?? [
-    'src/ui/**',
-    'src/components/**',
-    'src/**/*.tsx',
-    '!**/*.test.*',
-    '!**/*.spec.*',
-    '!**/*.stories.*',
-  ]
+  const drivingAdapterGlobs: readonly string[] = options.drivingAdapterGlobs ?? JS_DRIVING_ADAPTER_GLOBS
 
   const entries: RuleEntry[] = [
     // ── Boundaries: ports-and-adapters ──────────────────────────────
