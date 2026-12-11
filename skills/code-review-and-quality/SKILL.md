@@ -248,6 +248,24 @@ Visual-check: ran (390w webkit, 1280w chromium; states: loading, empty, error, p
 - `Reviewed-by-agent: <agent> (ran, <N> findings[: <count> <severity>, …][; <M> fixed])` or `(skipped: <reason>)`. List a reviewer that found nothing as `0 findings`. Don't leave it out. A skip without a reason is invalid. The tallies use the Step 4 labels in lower case (`critical`, `required`, `optional`, `nit`, `fyi`) and sum to N; without tallies the form is `, <M> fixed`.
 - `Review-finding: <agent> <severity> deferred <issue>` or `Review-finding: <agent> <severity> rejected: <reason>`: one line for each finding not fixed, so the record says what happened to all N, not only the M fixed. The issue is `#123`, `group/repo#123`, `group/repo!123`, `PROJ-123` or a URL. FYI notes need no line. A critical finding can't be deferred, because it blocks the merge: fix it, or reject it with a reason if the reviewer was wrong.
 - A class after the severity names the kind of finding in one kebab-case word (`optional/error-handling`), so a report over many merges can show which kinds recur and deserve a rule. It is optional. `Review-finding: <agent> <severity>/<class> fixed` classes a fixed finding; it needs the class and is optional too.
+- The report counts classes by exact name, and each review starts with no memory of the names earlier reviews used, so pick the closest class from this list:
+  - `missing-test`: behaviour changed with no test for it
+  - `weak-test`: a test that would not fail if the behaviour broke
+  - `edge-case`: an unhandled boundary, empty or null input
+  - `error-handling`: a failure path that is swallowed, wrong or missing
+  - `input-validation`: untrusted input used without a check
+  - `naming`: a name that misleads or breaks the project's vocabulary
+  - `dead-code`: unused or unreachable code left behind
+  - `duplication`: a near copy of something that already exists
+  - `complexity`: more branches, layers or concepts than the job needs
+  - `boundary-violation`: a dependency reached without going through its port, or logic placed in the wrong layer
+  - `dependency`: a new or upgraded dependency that is unneeded or unvetted
+  - `docs-mismatch`: docs, comments or messages that disagree with the code
+  - `security`: a vulnerability not covered by a narrower class
+  - `performance`: avoidable cost on a hot or unbounded path
+  - `concurrency`: a race, ordering or shared-state problem
+
+  Coin a new kebab-case class only when none fits, and name the kind of problem, not the specific bug: `error-handling`, not `retry-loop-swallows-timeout`. A project can keep its own additions in its agent instructions. A class not on the list is still valid.
 - `Review-obligation: <id> (addressed by <agent>)`: one line for each review obligation the diff incurred (a TDD exemption that requires a reviewer).
 - `Visual-check:` records what the visual verification checkpoint captured, or `skipped: <reason>`.
 - Keep the record and any other trailers (`Co-Authored-By`, `Signed-off-by`) in **one** final block, with no blank line between them. A trailer paragraph after the record hides it from git and from the gate.
