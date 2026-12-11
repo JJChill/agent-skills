@@ -226,10 +226,10 @@ It returns up to two routes. `code-reviewer` is not one of them: put it in `fall
 
 | Preset | Design route globs | Observability route globs |
 |---|---|---|
-| `js` | `drivingAdapterGlobs` (default `src/ui/**`, `src/components/**`, `src/**/*.tsx`, minus `*.test.*`, `*.spec.*` and `*.stories.*`), `src/**/*.{css,scss,sass,less}`, `src/assets/**` | none: the JS preset has no adapter option |
-| `kotlin` | `drivingAdapterGlobs` (default none), `**/src/*/res/{layout,drawable,mipmap,color,font,anim,animator}*/**`, `**/src/*/res/values*/{colors,dimens,styles,themes}*.xml` | `adapterGlobs` (default `**/src/main/**/adapter/**`, `**/src/main/**/adapters/**`, `**/src/main/**/data/**`), `vendorAdapterGlobs` |
+| `js` | `drivingAdapterGlobs` when set, else `src/ui/**` and `src/components/**` minus `*.test.*`, `*.spec.*` and `*.stories.*` (narrower than the preset's own default, which takes every `src/**/*.tsx`); plus `src/**/*.{css,scss,sass,less}` and `src/assets/**/*.{svg,png,jpg,jpeg,gif,webp,avif,ico,woff,woff2,ttf,otf}` | none: the JS preset has no adapter option |
+| `kotlin` | `drivingAdapterGlobs` (default none), `**/src/*/res/{layout,drawable,mipmap,color,font,anim,animator}*/**`, `**/src/*/res/values*/{color,dimens,styles,themes}*.xml` (so `color.xml` and `colors.xml`) | `adapterGlobs` (default `**/src/main/**/adapter/**`, `**/src/main/**/adapters/**`, `**/src/main/**/data/**`), `vendorAdapterGlobs` |
 | `kmp` | `drivingAdapterGlobs` (default none), `**/src/*Main/composeResources/{drawable,font}*/**`, and the Android resource globs above | `**/src/*Main/kotlin/**/adapter/**`, `vendorAdapterGlobs` |
-| `swift` | `drivingAdapterGlobs` (default none), `**/*.xcassets/**`, `**/*.storyboard`, `**/*.xib` | `adapterGlobs` (default `App/Sources/**/Adapters/**`, `App/Sources/**/Services/**`, `App/Sources/**/Analytics/**`), `vendorAdapterGlobs` |
+| `swift` | `drivingAdapterGlobs` (default none), `**/*.xcassets/**`, `**/*.storyboard`, `**/*.xib`, minus `**/Preview Content/**` | `adapterGlobs` (default `App/Sources/**/Adapters/**`, `App/Sources/**/Services/**`, `App/Sources/**/Analytics/**`), `vendorAdapterGlobs` |
 
 - **Resources only, until you name your screens.** The Kotlin, KMP and Swift presets have no default `drivingAdapterGlobs`, so their design route fires only on resource changes until you set it. Strings (`values/strings.xml`) are left out: a copy change is rarely a design change.
 - **To drop a route,** filter it out: `presetReviewRoutes('kotlin', OPTIONS).filter((route) => route.agent !== 'agent-skills:observability-coverage-auditor')`. **To change one,** map over the list and replace its `paths`, `why` or `skip`. **To add one,** list it after the preset's.
