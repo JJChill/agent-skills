@@ -14,6 +14,17 @@ Specialist personas that play a single role with a single perspective. Each pers
 | [web-performance-auditor](../agents/web-performance-auditor.md) | Web Performance Engineer | Core Web Vitals audit, loading/rendering/network analysis |
 | [accessibility-auditor](../agents/accessibility-auditor.md) | Accessibility Engineer | WCAG 2.2 AA conformance audit, keyboard and screen reader review, contrast |
 
+## Reviewers and stand-ins
+
+Seven personas are reviewers: `code-reviewer`, `security-auditor`, `test-engineer`, `design-conformance-reviewer`, `observability-coverage-auditor`, `web-performance-auditor` and `accessibility-auditor`. They examine a change before merge, and each one appears in the review record (`code-review-and-quality`, Step 6) as ran or skipped with a reason. When a project has no review router, whoever writes the record decides from the diff which of them to consider; the **Invoke directly when** line in each reviewer's Composition block says when it runs.
+
+The two proxies, `domain-expert-proxy` and `product-owner-proxy`, are not reviewers. They stand in for people who are absent during discovery and specification, mostly before code exists:
+
+- `domain-expert-proxy` takes the domain seat in an `event-storming` working group and in the three-amigos example sessions of `specification-by-example`.
+- `product-owner-proxy` takes the product seat in an `event-storming` working group and rules on ordering and release slices in `story-mapping`.
+
+They never appear in a review record, so their absence from one is expected and does not mean they went unused.
+
 ## How personas relate to skills and commands
 
 Three layers, each with a distinct job:
