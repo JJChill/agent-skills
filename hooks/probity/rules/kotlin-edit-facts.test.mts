@@ -117,6 +117,23 @@ test('comment and whitespace edits in a test file pass too', async () => {
   assertMechanicalPass(await skipped(TEST, STORE_TEST, after))
 })
 
+test('a lone carriage return is judged, since Kotlin reads it as a line break', async () => {
+  // The grammar runs a line comment past a lone CR; the compiler ends
+  // the comment there and reads the rest of the line as code.
+  const hidden = STORE.replace('    // How many items it holds.', '    // How many items it holds.\rfun leak() = 1')
+  assert.equal(await judged(PRODUCTION, STORE, hidden), true)
+  const testHidden = STORE_TEST.replace('        val store = Store()', '        // arrange\rreturn\n        val store = Store()')
+  assert.equal(await judged(TEST, STORE_TEST, testHidden), true)
+  const split = STORE.replace('max(a, b)', 'max(a, b) - 1')
+  assert.equal(await judged(PRODUCTION, split, split.replace(' - 1', '\r- 1')), true)
+})
+
+test('a file with CRLF line endings throughout still passes a comment edit', async () => {
+  const crlf = STORE.replace(/\n/g, '\r\n')
+  assertMechanicalPass(await skipped(PRODUCTION, crlf, crlf.replace('Keeps items', 'Holds items')))
+  assertMechanicalPass(await skipped(PRODUCTION, STORE, crlf))
+})
+
 test('a nested block comment is one comment', async () => {
   const before = STORE.replace('    // How many items it holds.', '    /* How many /* nested */ items */')
   const edited = before.replace('/* nested */', '/* still nested */')
