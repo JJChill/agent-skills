@@ -199,6 +199,12 @@ function scan(parser: AstGrepModule, src: string): Scan | null {
         return
       }
       const text = node.text()
+      // The grammar reads a backslash in a raw string as an escape, where
+      // Kotlin reads none, so before `"` or `$` the two part ways.
+      if (kind === 'string_literal' && text.startsWith('"""') && /\\["$]/.test(text)) {
+        clean = false
+        return
+      }
       atoms.push({ text, start, end })
       if (LITERALS.has(kind)) literals.push(text)
       else if (IDENTIFIERS.has(kind)) names.add(unquote(text))
