@@ -561,21 +561,35 @@ export function timeoutWarning(env) {
  * host's hook timeout does; the children see it as
  * PROBITY_HOOK_DEADLINE_MS, so a judge chain can leave time for a
  * fallback. An earlier PROBITY_HOOK_DEADLINE_MS already set (the Kiro
- * shim sets its own) wins and is left as it is.
+ * shim sets its own) wins and is left as it is. It counts only as a
+ * plain integer later than the wrapper's start; anything else is
+ * ignored, and the children get the wrapper's own deadline instead.
  */
 export function runDeadline(env, now = Date.now(), uptimeSeconds = process.uptime()) {
   const started = now - uptimeSeconds * 1000
   const own = Math.floor(started + timeoutSeconds(env.PROBITY_CLAUDE_TIMEOUT_S) * 1000)
-  const host = env.PROBITY_HOOK_DEADLINE_MS ? Number(env.PROBITY_HOOK_DEADLINE_MS) : Number.NaN
-  if (Number.isFinite(host) && host <= own) return { deadline: host, started, fromHost: true, env }
+  const raw = typeof env.PROBITY_HOOK_DEADLINE_MS === 'string' ? env.PROBITY_HOOK_DEADLINE_MS.trim() : ''
+  const host = /^\d+$/.test(raw) ? Number(raw) : Number.NaN
+  if (host > started && host <= own) return { deadline: host, started, fromHost: true, env }
   return { deadline: own, started, fromHost: false, env: { ...env, PROBITY_HOOK_DEADLINE_MS: String(own) } }
 }
 
-/** The deny reason for runs still going at the deadline. */
-export function timeoutReason(dirs, seconds, fromHost) {
+/**
+ * The deny reason for runs still going at the deadline. When the
+ * deadline had already passed before the runs could start (`passed`),
+ * or `seconds` is not positive, it says so instead of a duration.
+ */
+export function timeoutReason(dirs, seconds, fromHost, passed = false) {
+  const where = dirs.join(', ')
   const rounded = Math.round(seconds * 10) / 10
+  if (passed || !(rounded > 0)) {
+    return (
+      `Probity: ${fromHost ? "the host's hook deadline" : 'the hook deadline'} had already passed before Probity could run in ${where}, ` +
+      'so probity-claude blocks this call. Retry the call.'
+    )
+  }
   return (
-    `Probity: Probity took longer than ${rounded} second${rounded === 1 ? '' : 's'} in ${dirs.join(', ')}, and ` +
+    `Probity: Probity took longer than ${rounded} second${rounded === 1 ? '' : 's'} in ${where}, and ` +
     `${fromHost ? 'the host lets a call through when its hook deadline passes' : 'Claude Code lets a call through when its hook times out'}, ` +
     'so probity-claude blocks it. Retry the call.'
   )
@@ -966,6 +980,12 @@ async function main(timing) {
   const shellWritePaths = payload?.tool_name === 'Bash' ? await loadShellWritePaths() : null
   const dirs = [workDir, ...writtenTrees(payload, projectDir, workDir, shellWritePaths)]
   const { deadline, started, fromHost } = timing
+  if (Date.now() >= deadline) {
+    // Spent before the runs could start (on the config check, say).
+    cleanup()
+    process.stdout.write(denyResponse(timeoutReason(dirs, (deadline - started) / 1000, fromHost, true)))
+    return
+  }
   const childEnv = fromHost ? runEnv : { ...runEnv, PROBITY_HOOK_DEADLINE_MS: String(deadline) }
   const handles = dirs.map((dir) => startProbity(probity.bin, args, dir, childEnv, judgedInput))
   const runs = (await runUntil(handles, deadline)).map((run) => ({ ...run, ...hookVerdict(run.stdout) }))

@@ -869,6 +869,49 @@ test('runDeadline counts from the wrapper\'s start and keeps an earlier host dea
   assert.equal(host.env, env)
   assert.equal(runDeadline({ PROBITY_HOOK_DEADLINE_MS: String(now + 9_999_999) }, now, 0).deadline, now + 540_000)
   assert.equal(runDeadline({ PROBITY_HOOK_DEADLINE_MS: 'soon' }, now, 0).deadline, now + 540_000)
+  // Only a plain integer later than the wrapper's start is a host deadline.
+  for (const raw of ['0', '1000', '-5', '1.5e12', `${now + 1000}.5`, String(now - 2000), String(now - 1000)]) {
+    const ignored = runDeadline({ PROBITY_HOOK_DEADLINE_MS: raw }, now, 1)
+    assert.equal(ignored.deadline, now - 1000 + 540_000, raw)
+    assert.equal(ignored.fromHost, false, raw)
+    assert.equal(ignored.env.PROBITY_HOOK_DEADLINE_MS, String(ignored.deadline), raw)
+  }
+})
+
+test('a host deadline of 0 or 1000 is ignored, so an allow and a deny still go through as they are (#289)', (t) => {
+  const allow = ruleProject(t, "return { kind: 'pass' }")
+  const deny = ruleProject(t, "return { kind: 'violation', reason: 'judged' }")
+  for (const raw of ['0', '1000']) {
+    const allowed = runHook(allow, { env: hookEnv({ PROBITY_HOOK_DEADLINE_MS: raw }) })
+    assert.equal(allowed.status, 0, allowed.stderr)
+    assert.equal(allowed.stdout, '', raw)
+    assert.equal(runHook(deny, { env: hookEnv({ PROBITY_HOOK_DEADLINE_MS: raw }) }).reason, 'Probity: judged', raw)
+  }
+})
+
+test('a host deadline that passed before the runs started blocks with a reason that says so (#289)', (t) => {
+  // The edit's config takes a second to load, so the in-process check
+  // holds the runs back past a deadline 400 ms out.
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const content = 'await new Promise((done) => setTimeout(done, 1000))\nexport default { rules: [] }\n'
+  const res = runHook(dir, {
+    env: hookEnv({ PROBITY_HOOK_DEADLINE_MS: String(Date.now() + 400) }),
+    payload: { tool_name: 'Write', tool_input: { file_path: join(dir, 'probity.config.mjs'), content } },
+  })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /^Probity: the host's hook deadline had already passed before Probity could run in /)
+  assert.doesNotMatch(res.reason, /-?\d+(\.\d+)? seconds?/)
+})
+
+test('timeoutReason never gives zero or negative seconds (#289)', async () => {
+  const { timeoutReason } = await import('./probity-claude.mjs')
+  assert.match(timeoutReason(['/t'], 2, false, false), /took longer than 2 seconds in \/t, and Claude Code lets/)
+  assert.match(timeoutReason(['/t'], 1, true, false), /took longer than 1 second in \/t, and the host lets/)
+  for (const [seconds, fromHost] of [[0.01, true], [0, false], [-5, true], [30, false]]) {
+    const reason = timeoutReason(['/t'], seconds, fromHost, seconds === 30)
+    assert.match(reason, /deadline had already passed before Probity could run in \/t/, `${seconds}`)
+    assert.doesNotMatch(reason, /seconds?/)
+  }
 })
 
 test('a SIGTERM to the wrapper stops the Probity child and what it started (#289)', { skip: !POSIX }, async (t) => {
