@@ -21,6 +21,9 @@ const code = (bytes: number) => {
 
 test('strings nested more than 1,000 deep are not safe to parse', () => {
   assert.equal(isSafeToParseKotlin(nested(1000)), true)
+  // Checked before anything deeper is handed to the loader, so a broken
+  // limit fails here instead of aborting the test process.
+  assert.equal(isSafeToParseKotlin(nested(1001)), false)
   for (const depth of [1025, 5000]) {
     assert.equal(isSafeToParseKotlin(nested(depth)), false, String(depth))
     assert.throws(() => loadKotlinAstGrep()!.parse('kotlin', nested(depth)), /not safe to parse/)
@@ -109,9 +112,13 @@ test('the single-test fast path still passes a test file full of side-by-side te
 
 test('the single-test fast path sends text that is not safe to parse to the judge, quickly', async () => {
   assert.equal((await fastPath(BEFORE, oneMoreTest(BEFORE, 'check(true)'))).judged, false)
-  assert.equal((await fastPath(BEFORE, oneMoreTest(BEFORE, `check(${nested(1025).slice(8, -1)} == "1")`))).judged, true)
-  // Unclosed comment openers before a long file: this took over ten seconds.
-  const slow = `${BEFORE}${'/* '.repeat(2000)}\n${code(90_000)}`
+  const deep = oneMoreTest(BEFORE, `check(${nested(1025).slice(8, -1)} == "1")`)
+  // Asked first, so a broken guard fails here instead of aborting the process.
+  assert.equal(isSafeToParseKotlin(deep), false)
+  assert.equal((await fastPath(BEFORE, deep)).judged, true)
+  // Unclosed comment openers after a statement, before a long file: this
+  // took over ten seconds when the guard only counted openers.
+  const slow = `${BEFORE}val pad = 1\n${'/* '.repeat(2000)}\n${code(90_000)}`
   const started = performance.now()
   assert.equal((await fastPath(slow, oneMoreTest(slow, 'check(true)'))).judged, true)
   assert.ok(performance.now() - started < 1000, `took ${Math.round(performance.now() - started)} ms`)
