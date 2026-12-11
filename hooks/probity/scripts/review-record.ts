@@ -56,11 +56,12 @@ function parseArgs(argv: string[]): Args {
     if (argv[i] === '--range') out.range = argv[++i]
     else if (argv[i] === '--routed-range') out.routedRange = argv[++i]
     else if (argv[i] === '--config') out.config = argv[++i]
-    else if (argv[i] === '--root') out.root = resolve(argv[++i] ?? '.')
+    else if (argv[i] === '--root') out.root = resolve(argv[++i] ?? usage('--root needs a directory'))
     else if (argv[i] === '--all-first-parent') out.allFirstParent = true
     else usage(`Unknown argument: ${argv[i]}`)
   }
   if (!out.range) usage('--range is required')
+  if (out.range.startsWith('-')) usage(`--range must be <base>..<head>, not ${out.range}`)
   return out
 }
 
