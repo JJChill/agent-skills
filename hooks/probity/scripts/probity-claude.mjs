@@ -407,23 +407,55 @@ function isDeny(response) {
   }
 }
 
+/**
+ * Whether a run ended without an answer the host can act on. Probity
+ * itself always exits 0 with a response on stdout (empty for allow,
+ * a deny when a rule blocks, when a rule throws, when the config fails
+ * to load, or when the payload is bad), or 2 with a reason on stderr
+ * for a bad command line, which Claude Code blocks on. Anything else is
+ * a crash: a signal, a start that failed, or another exit status
+ * without a deny, all of which Claude Code would let through.
+ */
+function hasNoAnswer(run) {
+  if (run.error || run.signal) return true
+  return run.status !== 0 && run.status !== 2 && !isDeny(run.stdout)
+}
+
+/** The deny reason for a run that ended without an answer (see {@link hasNoAnswer}). */
+export function noAnswerReason(run, command) {
+  const how = run.error
+    ? `could not start (${run.error})`
+    : run.signal
+      ? `was killed by ${run.signal}`
+      : `exited with status ${run.status}`
+  const tail = run.stderr.trim().slice(-500)
+  return (
+    `Probity: Probity in ${run.dir} ${how} without a verdict, so no rule judged this call and it is ` +
+    `blocked; to see the failure, run ${command} in ${run.dir} with the hook payload on stdin.` +
+    (tail ? ` Its stderr ended with: ${tail}` : '')
+  )
+}
+
 /** Runs Probity in `dir` on `input`; resolves with its output and exit. */
 function runProbity(bin, args, dir, env, input) {
   return new Promise((resolveRun) => {
     const child = spawn(process.execPath, [bin, ...args], { cwd: dir, env, stdio: ['pipe', 'pipe', 'pipe'] })
     const out = []
     const err = []
-    child.stdout.on('data', (chunk) => out.push(chunk))
-    child.stderr.on('data', (chunk) => err.push(chunk))
-    child.stdin.end(input)
-    child.on('close', (code, signal) =>
+    const settle = (fields) =>
       resolveRun({
         dir,
         stdout: Buffer.concat(out).toString('utf8'),
         stderr: Buffer.concat(err).toString('utf8'),
-        status: signal ? 1 : (code ?? 1),
-      }),
-    )
+        ...fields,
+      })
+    child.stdout.on('data', (chunk) => out.push(chunk))
+    child.stderr.on('data', (chunk) => err.push(chunk))
+    // A child that dies before reading its input closes the pipe.
+    child.stdin.on('error', () => {})
+    child.stdin.end(input)
+    child.on('error', (error) => settle({ status: 1, signal: null, error: error.message }))
+    child.on('close', (code, signal) => settle({ status: signal ? 1 : (code ?? 1), signal }))
   })
 }
 
@@ -673,7 +705,16 @@ async function main() {
   const dirs = [workDir, ...writtenTrees(payload, projectDir, workDir, shellWritePaths)]
   const runs = await Promise.all(dirs.map((dir) => runProbity(probity.bin, args, dir, runEnv, judgedInput)))
   cleanup()
-  const run = runs.find((candidate) => isDeny(candidate.stdout)) ?? runs[0]
+  // The first deny stands, then a bad-command-line exit 2 (Claude Code
+  // blocks on it). Otherwise a run in any tree that ended without an
+  // answer blocks the call: Claude Code would let it through.
+  const answer = runs.find((candidate) => isDeny(candidate.stdout)) ?? runs.find((candidate) => candidate.status === 2 && !candidate.signal && !candidate.error)
+  const failed = answer ? undefined : runs.find(hasNoAnswer)
+  if (failed) {
+    process.stdout.write(denyResponse(noAnswerReason(failed, `node ${probity.bin} ${args.join(' ')}`)))
+    return
+  }
+  const run = answer ?? runs[0]
   let stdout = run.stdout
   const runConfig = run.dir === workDir ? config : activeConfig(run.dir, args)
   // Probity writes `Probity: <reason>` to stderr only when it fails
@@ -689,7 +730,8 @@ async function main() {
   }
   process.stdout.write(stdout)
   process.stderr.write(run.stderr)
-  process.exitCode = run.status
+  // A deny counts only with exit 0; exit 2 blocks on its own.
+  process.exitCode = run.status === 2 ? 2 : 0
 }
 
 // Run only as a program (npm links bins through node_modules/.bin, so
