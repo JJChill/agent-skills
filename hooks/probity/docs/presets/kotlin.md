@@ -52,11 +52,12 @@ The preset ships `withKotlinFastPath(enforceKotlinTdd())`, because Probity's bui
 
 **Writes that can't add behaviour.** `withMechanicalEditFastPath` passes, with a `mechanical-edit` trace note and no AI call, a `.kt` or `.kts` write that changes nothing the TDD rules judge. It reads the whole file before and after with the same parser as the fast path above.
 
-- **Comments and whitespace.** Every token, string literal and import stays the same and in order. A line break may not appear or go away between two tokens, because Kotlin ends a statement at a line break. Text inside a string, raw string, template or character literal counts as code, and block comments nest.
+- **Comments and whitespace.** Every token, string literal and import stays the same and in order, and so does the code the grammar keeps out of its tree (a nullable type's `?`, a semicolon, an unsigned literal's suffix). A line break may not appear or go away between two tokens, because Kotlin ends a statement at a line break; a line break inside a block comment doesn't count, as in Kotlin. Text inside a string, raw string, template or character literal counts as code, and block comments nest.
 - **Imports no code refers to.** Reordering imports, or adding or removing an explicit import whose name (its alias, if it has one) appears nowhere in the file's code, strings included. An explicit import outranks same-package, star and default imports, so an import of a name the code uses can change what that code calls; those go to the judge, as do star imports and imports of operator and other convention names (`plus`, `get`, `invoke`, `getValue`, `componentN` and the like), which code uses without naming them.
 - **Always judged instead:**
   - a new file, a file it can't read or over 1 MiB, and source the parser can't read cleanly;
-  - any write that adds, removes or edits a `probity:` marker line, which the round-trip wrappers outside it check first;
+  - a file holding a lone carriage return, which Kotlin reads as a line break but the grammar runs a line comment past, or more than 2,000 `/*`, which would make the parser slow;
+  - any write that adds, removes or edits a `probity:` marker, which the round-trip wrappers outside it check first;
   - any deletion, since removing a line can regroup the code that is left (an `else` line gone, a continuation line joined to another statement);
   - any added or changed code line, however small.
 
