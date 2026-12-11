@@ -49,6 +49,22 @@ const MAX_CHARS = 1024 * 1024
  */
 const LONE_CARRIAGE_RETURN = /\r(?!\n)/
 
+/**
+ * The parser takes time that grows with the square of the number of
+ * unclosed `/*` openers (20,000 of them take about ten seconds), and a
+ * hook that slow could time out. No hand-written file comes near this
+ * many openers, so a file over the limit goes to the judge unparsed.
+ */
+const MAX_COMMENT_OPENERS = 2000
+
+function tooManyCommentOpeners(src: string): boolean {
+  let count = 0
+  for (let at = src.indexOf('/*'); at !== -1; at = src.indexOf('/*', at + 2)) {
+    if (++count > MAX_COMMENT_OPENERS) return true
+  }
+  return false
+}
+
 const COMMENTS = new Set(['line_comment', 'multiline_comment'])
 // Kept whole: whitespace and `//` inside a literal are code.
 const LITERALS = new Set(['string_literal', 'character_literal'])
@@ -76,6 +92,7 @@ export function kotlinEditFacts(
 ): KotlinEditFacts | null {
   if (!parser || before.length > MAX_CHARS || after.length > MAX_CHARS) return null
   if (LONE_CARRIAGE_RETURN.test(before) || LONE_CARRIAGE_RETURN.test(after)) return null
+  if (tooManyCommentOpeners(before) || tooManyCommentOpeners(after)) return null
   const a = scan(parser, before)
   const b = scan(parser, after)
   if (!a || !b) return null
