@@ -1081,19 +1081,50 @@ function isKotlinProductionPath(path: string): boolean {
 function tddNeedsNoJudge(path: string, facts: KotlinEditFacts): boolean {
   // A marker turns a deliberate break or a born-green test on or off;
   // its round-trip wrappers and the judge must see that.
-  if (facts.probityMarkersChanged || !facts.importsUnchanged) return false
-  if (facts.unchanged || facts.codeUnchanged) return true
+  if (facts.probityMarkersChanged) return false
+  if (!facts.importsUnchanged && !importChangeIsInert(facts)) return false
+  if (facts.unchanged || facts.codeOutsideImportsUnchanged) return true
   // Deleting code never needs a failing test, but deleting from a test
   // can weaken a red test, which the judge must see.
   return (facts.removedCodeLines ?? 0) > 0 && isKotlinProductionPath(path)
 }
 
 /**
+ * Names Kotlin calls by convention, not by name: operators, indexing,
+ * `invoke`, `for` loops, `in`, delegates and destructuring. An import
+ * of one can change what such code calls without the file naming it.
+ */
+const KOTLIN_CONVENTION_NAMES = new Set([
+  'plus', 'minus', 'times', 'div', 'rem', 'mod', 'rangeTo', 'rangeUntil', 'unaryPlus',
+  'unaryMinus', 'not', 'inc', 'dec', 'plusAssign', 'minusAssign', 'timesAssign',
+  'divAssign', 'remAssign', 'modAssign', 'compareTo', 'equals', 'contains', 'get', 'set',
+  'invoke', 'iterator', 'hasNext', 'next', 'getValue', 'setValue', 'provideDelegate',
+])
+
+/**
+ * Whether the write's import changes can't change what any code in the
+ * file refers to. An explicit import outranks same-package, star and
+ * default imports, so adding or removing one can rebind a name the file
+ * uses; that is left to the judge. A directive is inert only when it
+ * binds one known name (not a star import), the name is not a
+ * convention name, and the code never uses it. Reordering is inert.
+ */
+function importChangeIsInert(facts: KotlinEditFacts): boolean {
+  return [...facts.importsAdded, ...facts.importsRemoved].every(({ boundName }) =>
+    boundName !== undefined &&
+    !KOTLIN_CONVENTION_NAMES.has(boundName) &&
+    !/^component\d+$/.test(boundName) &&
+    !facts.usesName(boundName),
+  )
+}
+
+/**
  * Deterministic pass for a Kotlin write that cannot add behaviour,
  * decided on the whole file before and after with the Kotlin parser
  * ({@link kotlinEditFacts}): a write that leaves the file as it is,
- * changes only comments or whitespace, or only removes whole code lines
- * from a production source file. It passes with a `mechanical-edit`
+ * changes only comments or whitespace, changes only imports that no code
+ * in the file can refer to, or only removes whole code lines from a
+ * production source file. It passes with a `mechanical-edit`
  * note and no judge call. Anything else, a new file, an unreadable or
  * oversized one, source the parser can't read cleanly, or an error in
  * the check itself, goes to the wrapped rule.
