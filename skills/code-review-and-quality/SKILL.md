@@ -238,7 +238,8 @@ Merge feat/notes-sync: sync notes offline
 Reviewed-by-agent: code-reviewer (ran, 5 findings: 1 required, 3 optional, 1 nit; 3 fixed)
 Reviewed-by-agent: security-auditor (ran, 0 findings)
 Reviewed-by-agent: design-conformance-reviewer (skipped: no UI paths in diff)
-Review-finding: code-reviewer optional deferred #412
+Review-finding: code-reviewer required/missing-test fixed
+Review-finding: code-reviewer optional/error-handling deferred #412
 Review-finding: code-reviewer nit rejected: matches the formatter the project already runs
 Review-obligation: thin-rendering (addressed by code-reviewer)
 Visual-check: ran (390w webkit, 1280w chromium; states: loading, empty, error, populated)
@@ -246,12 +247,13 @@ Visual-check: ran (390w webkit, 1280w chromium; states: loading, empty, error, p
 
 - `Reviewed-by-agent: <agent> (ran, <N> findings[: <count> <severity>, …][; <M> fixed])` or `(skipped: <reason>)`. List a reviewer that found nothing as `0 findings`. Don't leave it out. A skip without a reason is invalid. The tallies use the Step 4 labels in lower case (`critical`, `required`, `optional`, `nit`, `fyi`) and sum to N; without tallies the form is `, <M> fixed`.
 - `Review-finding: <agent> <severity> deferred <issue>` or `Review-finding: <agent> <severity> rejected: <reason>`: one line for each finding not fixed, so the record says what happened to all N, not only the M fixed. The issue is `#123`, `group/repo#123`, `group/repo!123`, `PROJ-123` or a URL. FYI notes need no line. A critical finding can't be deferred, because it blocks the merge: fix it, or reject it with a reason if the reviewer was wrong.
+- A class after the severity names the kind of finding in one kebab-case word (`optional/error-handling`), so a report over many merges can show which kinds recur and deserve a rule. It is optional. `Review-finding: <agent> <severity>/<class> fixed` classes a fixed finding; it needs the class and is optional too.
 - `Review-obligation: <id> (addressed by <agent>)`: one line for each review obligation the diff incurred (a TDD exemption that requires a reviewer).
 - `Visual-check:` records what the visual verification checkpoint captured, or `skipped: <reason>`.
 - Keep the record and any other trailers (`Co-Authored-By`, `Signed-off-by`) in **one** final block, with no blank line between them. A trailer paragraph after the record hides it from git and from the gate.
 - Merge with `git merge --no-ff <branch> -m "…"`. A fast-forward merge creates no commit to hold the record.
 
-If the project configures a review router (`probity-review-route`), run every agent it selects, or list it as skipped with a reason. Don't drop a reviewer silently. When the router selects no agents, the record still needs a line, because a merge with no record looks unreviewed: `Reviewed-by-agent: code-reviewer (skipped: router selected no agents)`. Agent names are the persona file names in `agents/`. A plugin prefix (`agent-skills:code-reviewer`) is accepted and matched as the bare name. The record states what happened. It does not claim the review was enough: a skip with an honest reason beats a reviewer listed as ran when it never did. A project can enforce the record at merge time and in CI, and can require the tallies and `Review-finding:` lines with `record.requireFindingDispositions`. See `requireReviewRecord` and `probity-review-record` in [the Probity options reference](../../hooks/probity/docs/options.md#review-record-requirereviewrecord).
+If the project configures a review router (`probity-review-route`), run every agent it selects, or list it as skipped with a reason. Don't drop a reviewer silently. When the router selects no agents, the record still needs a line, because a merge with no record looks unreviewed: `Reviewed-by-agent: code-reviewer (skipped: router selected no agents)`. Agent names are the persona file names in `agents/`. A plugin prefix (`agent-skills:code-reviewer`) is accepted and matched as the bare name. The record states what happened. It does not claim the review was enough: a skip with an honest reason beats a reviewer listed as ran when it never did. A project can enforce the record at merge time and in CI, and can require the tallies and `Review-finding:` lines with `record.requireFindingDispositions`. See `requireReviewRecord` and `probity-review-record` in [the Probity options reference](../../hooks/probity/docs/options.md#review-record-requirereviewrecord); `probity-review-report` summarizes the records over a branch's history.
 
 ## Multi-Model Review Pattern
 
