@@ -5,7 +5,7 @@
 // work.
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
@@ -761,4 +761,17 @@ test('a crash in a second tree blocks the call even when the first tree allows (
   assert.equal(res.status, 0, res.stderr)
   assert.match(res.reason ?? '', /SIGABRT/)
   assert.ok(res.reason.includes(sibling), res.reason)
+})
+
+test('an error inside the wrapper itself blocks the call (#289)', { skip: !POSIX || process.getuid?.() === 0 }, (t) => {
+  // An oversized transcript the wrapper can't open: preparePayload throws.
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const transcript = join(dir, 'huge.jsonl')
+  writeFileSync(transcript, '')
+  truncateSync(transcript, PROBITY_MAX_TRANSCRIPT_BYTES + 1)
+  chmodSync(transcript, 0o000)
+  const res = runHook(dir, { payload: { transcript_path: transcript } })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /^Probity: probity-claude failed/)
+  assert.match(res.reason, /EACCES/)
 })
