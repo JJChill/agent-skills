@@ -15,6 +15,8 @@ import {
   requireReviewRecord,
   type ReviewRecordGit,
 } from './review-record.ts'
+import { reviewConfig } from './review-config.ts'
+import { routeReview } from './review-router.ts'
 
 const RECORD = [
   'Merge feat/x: add widget',
@@ -356,7 +358,7 @@ test('should not route at all unless requireRoutedAgents is on', async () => {
 const DESIGN = 'design-conformance-reviewer'
 const skipMessage = (...lines: string[]) => `"Merge b\n\n${lines.join('\n')}"`
 const routedDesign = (skip?: 'never' | string[], why = ['UI sources changed']) => ({
-  agents: [{ agent: `agent-skills:${DESIGN}`, why, ...(skip !== undefined && { skip, triggers: ['ui/Screen.kt', 'ui/List.kt'] }) }],
+  agents: [{ agent: `agent-skills:${DESIGN}`, why, ...(skip !== undefined && { skip, skipWhy: why, triggers: ['ui/Screen.kt', 'ui/List.kt'] }) }],
 })
 async function judgeSkip(designLine: string, skip?: 'never' | string[], record: Record<string, unknown> = { requireRoutedAgents: true }, why?: string[]) {
   const rule = requireReviewRecord({ record }, { git: fakeGit(), routeMerge: () => routedDesign(skip, why) })
@@ -375,7 +377,7 @@ test('should refuse a skip when the route says never, naming the reviewer, polic
   assert.equal(result.kind, 'violation')
   assert.match(
     result.reason ?? '',
-    /`design-conformance-reviewer` must run: a route that selected it \(UI sources changed\) allows no skip \(skip: never\) and fired on ui\/Screen\.kt, ui\/List\.kt; the record has \(skipped: only strings moved\)/,
+    /`design-conformance-reviewer` must run: the route with a skip policy that selected it \(UI sources changed\) allows no skip \(skip: never\) and fired on ui\/Screen\.kt, ui\/List\.kt; the record has \(skipped: only strings moved\)/,
   )
   assert.equal((await judgeSkip(RAN, 'never')).kind, 'pass')
 })
@@ -389,6 +391,11 @@ const keyedSkips: [string, string, boolean][] = [
   ['a key with an empty explanation', 'no-visual-change:', false],
   ['a key with no space before its explanation', 'no-visual-change:strings', false],
   ['free text that merely starts with a key', 'no-visual-change because strings', false],
+  ['a bare key with trailing spaces', 'no-visual-change   ', true],
+  ['a key and an explanation with trailing spaces', 'no-visual-change: copy  ', true],
+  ['a key with only spaces after its colon', 'no-visual-change:   ', false],
+  ['a key with two spaces before its explanation', 'no-visual-change:  copy', false],
+  ['a key with a tab before its explanation', 'no-visual-change:\tcopy', false],
 ]
 for (const [label, reason, accepted] of keyedSkips) {
   test(`should ${accepted ? 'accept' : 'refuse'} ${label} under a key list`, async () => {
@@ -398,9 +405,10 @@ for (const [label, reason, accepted] of keyedSkips) {
       assert.match(
         result.reason ?? '',
         new RegExp(
-          `\`design-conformance-reviewer\` is recorded as \\(skipped: ${reason.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\), but a route that selected it ` +
+          `\`design-conformance-reviewer\` is recorded as \\(skipped: ${reason.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\), but the route with a skip policy that selected it ` +
             '\\(UI sources changed\\) fired on ui/Screen\\.kt, ui/List\\.kt and accepts a skip only as \\(skipped: <key>\\) or ' +
-            '\\(skipped: <key>: <explanation>\\), with <key> one of: no-visual-change, no-design-source',
+            '\\(skipped: <key>: <explanation>\\), with one space after the colon and <key> one of: no-visual-change, no-design-source; ' +
+            'run it, or start the reason with one of those keys',
         ),
       )
     }
@@ -412,7 +420,7 @@ test('should refuse every skip when two routes\' key lists share none, and say o
   assert.equal(result.kind, 'violation')
   assert.match(
     result.reason ?? '',
-    /`design-conformance-reviewer` must run: the routes that selected it \(UI sources changed; copy changed\) accept different skip keys with none in common, so no skip reason satisfies them all; they fired on ui\/Screen\.kt, ui\/List\.kt/,
+    /`design-conformance-reviewer` must run: the routes with a skip policy that selected it \(UI sources changed; copy changed\) accept different skip keys with none in common, so no skip reason satisfies them all; they fired on ui\/Screen\.kt, ui\/List\.kt; the record has \(skipped: no-visual-change\)/,
   )
   assert.equal((await judgeSkip(RAN, [])).kind, 'pass')
 })
@@ -424,9 +432,59 @@ test('should ignore the skip policy when requireRoutedAgents is off', async () =
 
 test('should tell an agent the policy when the record omits a reviewer that has one', async () => {
   const never = await judgeSkip('Reviewed-by-agent: security-auditor (ran, 0 findings)', 'never')
-  assert.match(never.reason ?? '', /does not list it; run it \(its route allows no skip\)/)
+  assert.match(never.reason ?? '', /does not list it; run it: the route with a skip policy that selected it \(UI sources changed\) allows no skip/)
   const keyed = await judgeSkip('Reviewed-by-agent: security-auditor (ran, 0 findings)', KEYS)
-  assert.match(keyed.reason ?? '', /does not list it; run it, or list it as \(skipped: <key>\[: <explanation>\]\) with <key> one of: no-visual-change, no-design-source/)
+  assert.match(
+    keyed.reason ?? '',
+    /does not list it; run it, or list it as \(skipped: <key>\) or \(skipped: <key>: <explanation>\) with <key> one of: no-visual-change, no-design-source, as the route with a skip policy that selected it \(UI sources changed\) requires/,
+  )
+  const clash = await judgeSkip('Reviewed-by-agent: security-auditor (ran, 0 findings)', [], undefined, ['UI sources changed', 'copy changed'])
+  assert.match(
+    clash.reason ?? '',
+    /does not list it; run it: the routes with a skip policy that selected it \(UI sources changed; copy changed\) accept different skip keys with none in common/,
+  )
+})
+
+// Real routing, so the combinations come from routeReview, not a hand-built Routing.
+const MIXED = reviewConfig({
+  routes: [
+    { agent: `agent-skills:${DESIGN}`, why: 'UI sources changed', paths: ['ui/**'], skip: 'never' },
+    { agent: DESIGN, why: 'theme touched', paths: ['theme/**'] },
+  ],
+  always: [DESIGN],
+  record: { requireRoutedAgents: true },
+})
+const MIXED_ROUTING = () => routeReview(MIXED, { files: ['ui/Screen.kt', 'theme/Colors.kt'], added: {}, binary: [] }, '/repo')
+
+test('should name only the policy routes\' reasons when other routes and always also select the reviewer', async () => {
+  const rule = requireReviewRecord(MIXED, { git: fakeGit(), routeMerge: MIXED_ROUTING })
+  const refused = await rule(action(`git merge --no-ff b -m ${skipMessage(skipped('only colours'))}`))
+  assert.match(
+    refused.reason ?? '',
+    /`design-conformance-reviewer` must run: the route with a skip policy that selected it \(UI sources changed\) allows no skip \(skip: never\) and fired on ui\/Screen\.kt;/,
+  )
+  const missing = await rule(action(`git merge --no-ff b -m ${skipMessage('Reviewed-by-agent: code-reviewer (ran, 0 findings)')}`))
+  assert.match(
+    missing.reason ?? '',
+    /the router selected `agent-skills:design-conformance-reviewer` \(UI sources changed; theme touched; runs on every change\) but the record does not list it; run it: the route with a skip policy that selected it \(UI sources changed\) allows no skip/,
+  )
+  assert.equal((await rule(action(`git merge --no-ff b -m ${skipMessage(RAN)}`))).kind, 'pass')
+})
+
+test('should refuse a skip once each when an obligation and a policy route both name the reviewer', async () => {
+  const obligation = { glob: '!ui/**', id: 'thin-ui', reviewWith: DESIGN, check: 'renders only', reason: 'r' }
+  const routeMerge = () =>
+    routeReview(MIXED, { files: ['ui/Screen.kt'], added: {}, binary: [] }, '/repo', [obligation])
+  const rule = requireReviewRecord(
+    { ...MIXED, record: { requireRoutedAgents: true, requireObligations: true } },
+    { git: fakeGit(), routeMerge, obligationsFrom: [] },
+  )
+  const result = await rule(
+    action(`git merge --no-ff b -m ${skipMessage(skipped('only colours'), `Review-obligation: thin-ui (addressed by ${DESIGN})`)}`),
+  )
+  const reason = result.reason ?? ''
+  assert.match(reason, /`design-conformance-reviewer` must run: the route with a skip policy that selected it \(UI sources changed\) allows no skip/)
+  assert.match(reason, /obligation thin-ui needs design-conformance-reviewer to run/)
 })
 
 test('should judge a plugin-prefixed reviewer line against the policy by its bare name', async () => {

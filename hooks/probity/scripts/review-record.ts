@@ -37,7 +37,7 @@
 import { resolve } from 'node:path'
 
 import { obligationsOf } from '../rules/review-obligations.js'
-import { findingDispositionProblems, missingObligations, missingRoutedAgents, parseReviewRecord, refusedSkips } from '../rules/review-record.js'
+import { findingDispositionProblems, missingObligations, parseReviewRecord, routedAgentProblems } from '../rules/review-record.js'
 import { collectDiff, rootWarning, routeReview } from '../rules/review-router.js'
 import { firstParentCommits as listFirstParent, gitIn } from './first-parent.js'
 import { loadReview } from './load-review.js'
@@ -120,7 +120,7 @@ for (const commit of firstParentCommits(args.range!)) {
   if (problems.length === 0 && routed.has(commit)) {
     const input = collectDiff(top, { base: `${commit}^1`, head: commit })
     const routing = routeReview(review, input, top, obligations)
-    if (review.record?.requireRoutedAgents) problems.push(...missingRoutedAgents(record, routing), ...refusedSkips(record, routing))
+    if (review.record?.requireRoutedAgents) problems.push(...routedAgentProblems(record, routing))
     if (review.record?.requireObligations) problems.push(...missingObligations(record, routing))
   }
   if (problems.length > 0) {
