@@ -19,6 +19,7 @@ import { join, relative, sep } from 'node:path'
 import { forbidContentPattern, type RuleEntry } from '@nizos/probity'
 
 import { enforceKotlinTdd } from '../internal/kotlin-tdd.js'
+import { KOTLIN_ADAPTER_GLOBS } from './default-globs.js'
 import { withExtractionUnderGreen } from '../rules/gates.js'
 
 import {
@@ -207,11 +208,7 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
     '**/src/sharedTest/**',
   ], { requireInclude: true })
   const tddGlobs = tddSplit.globs as unknown as Globs
-  const adapterGlobs: Globs = options.adapterGlobs ?? [
-    '**/src/main/**/adapter/**',
-    '**/src/main/**/adapters/**',
-    '**/src/main/**/data/**',
-  ]
+  const adapterGlobs: Globs = options.adapterGlobs ?? KOTLIN_ADAPTER_GLOBS
   const excludeGlobs = options.excludeGlobs ?? ['spikes/**', '**/build/**']
   const vendorAdapter = vendorAdapterBlock(options.vendorAdapterGlobs)
   const harnessExclusions = (options.harnessGlobs ?? []).map((glob) => (glob.startsWith('!') ? glob : `!${glob}`))

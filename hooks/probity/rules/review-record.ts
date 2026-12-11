@@ -5,7 +5,7 @@ import { basename, isAbsolute, resolve } from 'node:path'
 import type { Rule, RuleEntry, RuleResult } from '@nizos/probity'
 
 import { gitSubcommand } from './commit-target.js'
-import { DEFAULT_PROTECTED_BRANCHES, type ReviewConfig, validateReviewConfig } from './review-config.js'
+import { DEFAULT_PROTECTED_BRANCHES, type ReviewConfig, routedAgentsRequired, validateReviewConfig } from './review-config.js'
 import { obligationsOf, type ReviewedExemption } from './review-obligations.js'
 import { bareAgent, collectDiff, gitTop, parsePatch, routeReview, type DiffInput, type RoutedAgent, type Routing } from './review-router.js'
 import { COMMAND_PREFIXES, parseShell, type SimpleCommand } from './shell-writes.js'
@@ -339,7 +339,8 @@ export type ReviewRecordGit = {
 }
 
 function run(command: string, args: string[], cwd: string): string {
-  return execFileSync(command, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+  // A PR or MR diff can pass the 1 MiB default and fail with ENOBUFS; collectDiff allows the same.
+  return execFileSync(command, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 256 * 1024 * 1024 }).trim()
 }
 const lines = (text: string) => text.split('\n').map((line) => line.trim()).filter(Boolean)
 
@@ -822,11 +823,12 @@ export function requireReviewRecord(
   }
   const options = review.record ?? {}
   const protectedBranches = options.protectedBranches ?? DEFAULT_PROTECTED_BRANCHES
+  const requireRouted = routedAgentsRequired(review)
   /** Record errors, plus routed agents it misses when requireRoutedAgents is on. */
   const problems = (record: ReviewRecord, route: () => Routing): string[] => {
     if (record.errors.length > 0) return record.errors
     const dispositions = options.requireFindingDispositions ? findingDispositionProblems(record) : []
-    if (!(options.requireRoutedAgents || options.requireObligations)) return dispositions
+    if (!(requireRouted || options.requireObligations)) return dispositions
     if (options.requireObligations && !deps.obligationsFrom) {
       return [
         ...dispositions,
@@ -837,11 +839,15 @@ export function requireReviewRecord(
       const routing = route()
       return [
         ...dispositions,
-        ...(options.requireRoutedAgents ? routedAgentProblems(record, routing) : []),
+        ...(requireRouted ? routedAgentProblems(record, routing) : []),
         ...(options.requireObligations ? missingObligations(record, routing) : []),
       ]
     } catch (error) {
-      return [`could not route the merge to check its reviewers (${error instanceof Error ? error.message : String(error)})`]
+      const cause = error instanceof Error ? error.message : String(error)
+      const optOut = requireRouted ? '; or set `review.record.requireRoutedAgents: false` to stop checking routed reviewers' : ''
+      return [
+        `could not route the merge to check its reviewers (${cause}). If this is a shallow clone, fetch full history (\`git fetch --unshallow\`)${optOut}`,
+      ]
     }
   }
   const touchesEnforced = (list: () => string[]): boolean => {

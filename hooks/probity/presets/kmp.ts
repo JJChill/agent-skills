@@ -38,6 +38,7 @@ import { withExcludeGlobs } from '../rules/scoping.js'
 import { withShellWriteScreen } from '../rules/shell-writes.js'
 import { withJudgeTasks } from '../rules/judge-task.js'
 import { type CompactJudgeFilesOptions, compactingPreset } from '../rules/compact-judge-files.js'
+import { KMP_ADAPTER_GLOBS } from './default-globs.js'
 import { drivingAdapterBlock } from './driving-adapter.js'
 import { testIsolationBlock } from './test-isolation.js'
 import { fixedWaitBlock } from './fixed-waits.js'
@@ -473,7 +474,7 @@ export function kmpRuleEntries(root: string, options: KmpPresetOptions = {}): Ru
     // port tap, or span). Delta-based — legacy uninstrumented paths
     // migrate incrementally.
     {
-      files: ['**/src/*Main/kotlin/**/adapter/**'],
+      files: KMP_ADAPTER_GLOBS,
       rules: [
         withTelemetryFastPath(
           enforceAdapterObservability({

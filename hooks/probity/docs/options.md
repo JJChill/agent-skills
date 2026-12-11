@@ -205,7 +205,42 @@ export const review = reviewConfig({
 - The diff runs from the base to the working tree, plus the index and any untracked files that aren't gitignored.
 - It reads only added lines, never the `+++ b/<path>` header, so a file name can't fire a content route.
 
-**Requiring the routed agents.** With `record.requireRoutedAgents`, the merge gate routes what the merge brings in and denies a record that doesn't list each selected agent (ran, or skipped with a reason). A routing error denies (fail safe). In CI, pass `--routed-range <before>..HEAD` (in GitHub Actions, `${{ github.event.before }}..HEAD`) to `probity-review-record`, so only newly pushed merges are judged against today's routes; re-routing old merges would fail every merge made before a route existed. An all-zero start (a new branch or a force push) skips the routed checks.
+<a id="preset-review-routes"></a>**Default routes from the preset (`presetReviewRoutes`, [#264](https://github.com/JJChill/agent-skills/issues/264)).** The options that tell a preset where the UI and the adapters are also say which changes need a design check and which need an observability check. `presetReviewRoutes(preset, options)` returns those routes, for `preset` `'js'`, `'kotlin'`, `'kmp'` or `'swift'` and the same options object the preset takes. Each [shipped template](../../PROBITY.md#presets) builds its `review` export this way, sharing one `OPTIONS` object with the preset:
+
+```ts
+import { presetReviewRoutes, reviewConfig } from '@jjchill/probity-rules'
+import { kotlinRuleEntries, type KotlinPresetOptions } from '@jjchill/probity-rules/presets/kotlin'
+
+const OPTIONS: KotlinPresetOptions = { drivingAdapterGlobs: ['**/src/main/**/ui/**', '!**/*Preview*.kt'] }
+
+export const review = reviewConfig({
+  routes: [...presetReviewRoutes('kotlin', OPTIONS), ...myRoutes],
+  always: ['agent-skills:code-reviewer'],
+})
+```
+
+It returns up to two routes. `code-reviewer` is not one of them: put it in `always`, not `fallback`. `fallback` is decided per merge, not per file: it runs only when no route fired anywhere in the merge, so a merge that touches one resource or adapter file plus unrelated source would get only the routed reviewer. In `always` it runs on every change, docs-only ones included.
+
+- **`agent-skills:design-conformance-reviewer`**, on the UI: the preset's `drivingAdapterGlobs` (with their `!` exclusions) plus the platform's visual resources. Its skip policy is `['no-visual-change', 'no-design-source']`, so the record may skip it only with one of those reasons.
+- **`agent-skills:observability-coverage-auditor`**, on the integration points: the adapter globs the preset holds to boundary observability, plus `vendorAdapterGlobs`. No skip policy.
+
+| Preset | Design route globs | Observability route globs |
+|---|---|---|
+| `js` | `drivingAdapterGlobs` when set, else `src/ui/**` and `src/components/**` minus `*.test.*`, `*.spec.*` and `*.stories.*` (narrower than the preset's own default, which takes every `src/**/*.tsx`); plus `src/**/*.{css,scss,sass,less}` and `src/assets/**/*.{svg,png,jpg,jpeg,gif,webp,avif,ico,woff,woff2,ttf,otf}` | none: the JS preset has no adapter option |
+| `kotlin` | `drivingAdapterGlobs` (default none), `**/src/*/res/{layout,drawable,mipmap,color,font,anim,animator}*/**`, `**/src/*/res/values*/{color,dimens,styles,themes}*.xml` (so `color.xml` and `colors.xml`) | `adapterGlobs` (default `**/src/main/**/adapter/**`, `**/src/main/**/adapters/**`, `**/src/main/**/data/**`), `vendorAdapterGlobs` |
+| `kmp` | `drivingAdapterGlobs` (default none), `**/src/*Main/composeResources/{drawable,font}*/**`, and the Android resource globs above | `**/src/*Main/kotlin/**/adapter/**`, `vendorAdapterGlobs` |
+| `swift` | `drivingAdapterGlobs` (default none), `**/*.xcassets/**`, `**/*.storyboard`, `**/*.xib`, minus `**/Preview Content/**` | `adapterGlobs` (default `App/Sources/**/Adapters/**`, `App/Sources/**/Services/**`, `App/Sources/**/Analytics/**`), `vendorAdapterGlobs` |
+
+- **Resources only, until you name your screens.** The Kotlin, KMP and Swift presets have no default `drivingAdapterGlobs`, so their design route fires only on resource changes until you set it. Strings (`values/strings.xml`) are left out: a copy change is rarely a design change.
+- **To drop a route,** filter it out: `presetReviewRoutes('kotlin', OPTIONS).filter((route) => route.agent !== 'agent-skills:observability-coverage-auditor')`. **To change one,** map over the list and replace its `paths`, `why` or `skip`. **To add one,** list it after the preset's.
+- **Nothing is implicit.** `reviewConfig` adds no routes; a config that doesn't call the helper gets none of these.
+- **Enforcement.** Two checks each require the routed reviewers in every merge's record, skip keys included: the merge gate, once `requireReviewRecord(review)` is in the rules (no template adds it), and the [CI job](../../PROBITY.md#ci)'s `probity-review-record --routed-range`, which judges every pushed merge. Both follow `record.requireRoutedAgents`, which is on by default for a config with `routes`, `fallback` or `always` (see below). To keep routing advisory, set `record: { requireRoutedAgents: false }`.
+
+**Requiring the routed agents (`record.requireRoutedAgents`).** With it on, the merge gate routes what the merge brings in and denies a record that doesn't list each selected agent (ran, or skipped with a reason). A routing error denies (fail safe); the denial names the cause, suggests `git fetch --unshallow` for a shallow clone, and names the opt-out. `probity-review-record` likewise fails a commit in `--routed-range` it can't route (a root commit, say), with one line naming the cause. In CI, pass `--routed-range <before>..HEAD` (in GitHub Actions, `${{ github.event.before }}..HEAD`) to `probity-review-record`, so only newly pushed merges are judged against today's routes; re-routing old merges would fail every merge made before a route existed. An all-zero start (a new branch or a force push) skips the routed checks.
+
+- **Default ([#264](https://github.com/JJChill/agent-skills/issues/264)):** unset, it is on when the `review` export has `routes`, `fallback` or `always`, and off when it has none of them. A config with nothing to route is never routed, unless `requireObligations` is on, so a routing error can't deny its merges. `requireRoutedAgents: false` turns it off; `true` turns it on even with nothing routed (obligations can still select agents).
+- **What the default changes:** only the merge gate (`requireReviewRecord`) and `probity-review-record` inside `--routed-range` read the option. A project without `requireReviewRecord` in its rules sees no change at merge time, `probity-review-route` prints the same output, and `probity-review-record` without `--routed-range` judges only presence and format, as before.
+- **Migration:** a project whose `review` export has `routes`, `fallback` or `always` and doesn't set the option now has its records judged against them, by the gate and by `probity-review-record --routed-range`. That includes a project that turned on only `requireObligations`: it now also gets the routed-agent check. For these projects a routing error now denies the merge too. To keep the old behaviour, set `record: { requireRoutedAgents: false }`. To adopt it, make sure CI passes `--routed-range` (the [CI templates](../../PROBITY.md#ci) do), so merges made before the change are not judged against today's routes.
 
 <a id="skip-policy"></a>**Skip policy (`skip` on a route, [#264](https://github.com/JJChill/agent-skills/issues/264)).** By default a routed reviewer may be recorded as `(skipped: <reason>)` with any reason. A route can make that stricter for the reviewer it selects:
 
@@ -230,7 +265,7 @@ With that route fired, `Reviewed-by-agent: design-conformance-reviewer (skipped:
 - **Keys** are kebab-case, each listed once. A policy that is not `'reason'`, `'never'` or a non-empty list of distinct kebab-case keys is a config error, raised when `requireReviewRecord` is built and when either CLI loads the config (exit 2).
 - **Several routes selecting one reviewer** combine to the strictest policy: `'never'` wins over any list and over `'reason'`; `'reason'` adds nothing; with several lists the reason must satisfy each, so only keys in every list are accepted. Lists that share no key leave nothing to accept, so only a run passes, and the refusal says so.
 - **`always` and `fallback`** agents are plain names and take no policy: they stay at `'reason'`, unless a route with a policy also selects them.
-- **Only with `record.requireRoutedAgents`.** The gate, and `probity-review-record` inside `--routed-range`, judge the policy; with the option off, or for a route without `skip`, nothing changes. The record grammar is unchanged: the reason after `skipped: ` is still free text.
+- **Only with `record.requireRoutedAgents`** (on by default for a config with routes). The gate, and `probity-review-record` inside `--routed-range`, judge the policy; with the option off, or for a route without `skip`, nothing changes. The record grammar is unchanged: the reason after `skipped: ` is still free text.
 
 ## Review obligations (TDD exemptions that name a reviewer)
 

@@ -32,15 +32,34 @@
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { claudeJudge, probityConfig } from '@jjchill/probity-rules'
-import { kotlinRuleEntries } from '@jjchill/probity-rules/presets/kotlin'
+import { claudeJudge, presetReviewRoutes, probityConfig, reviewConfig } from '@jjchill/probity-rules'
+import { kotlinRuleEntries, type KotlinPresetOptions } from '@jjchill/probity-rules/presets/kotlin'
 
 const ROOT = dirname(fileURLToPath(import.meta.url))
+
+// The preset's options, shared by its rules and the review routes below.
+const OPTIONS: KotlinPresetOptions = {}
+
+// Review routing (hooks/probity/docs/options.md, "Review routing"):
+// `npx probity-review-route` lists the reviewers a diff needs. The
+// preset's routes send UI changes to design-conformance-reviewer and
+// adapter changes to observability-coverage-auditor. code-reviewer runs on
+// every change: it is in `always`, not `fallback`, because `fallback` runs
+// only when no route fired anywhere in the merge, so a merge that also
+// touched one UI file would lose it. Add your own routes after the
+// preset's. The merge gate (add requireReviewRecord(review) to the rules)
+// and the CI job's `probity-review-record --routed-range` (ci/ templates)
+// each require the routed reviewers in every merge's record. To keep
+// routing advisory, add `record: { requireRoutedAgents: false }`.
+export const review = reviewConfig({
+  routes: [...presetReviewRoutes('kotlin', OPTIONS)],
+  always: ['agent-skills:code-reviewer'],
+})
 
 // probityConfig is defineConfig plus a judging-task label on every rule,
 // rules you add here included (hooks/PROBITY.md, "Choosing the AI judge").
 export default probityConfig({
-  rules: kotlinRuleEntries(ROOT),
+  rules: kotlinRuleEntries(ROOT, OPTIONS),
   // The installed Claude Code judges, not the copy bundled with Probity's
   // Agent SDK, on the model the judge's rules were measured on: unpinned,
   // it runs on whatever the CLI defaults to, and Sonnet let about a
