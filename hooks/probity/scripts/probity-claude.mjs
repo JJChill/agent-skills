@@ -73,12 +73,16 @@
  * that never finishes loading, 1 for an error thrown from a callback),
  * or still running 3 seconds past the deadline. A child that answered
  * and exited keeps its verdict even when a process it started holds its
- * pipe; that process is stopped. Output a rule wrote to stdout around
- * Probity's deny, which the host could not parse, goes to stderr, and
- * the deny alone to stdout. The runs get a deadline, PROBITY_CLAUDE_TIMEOUT_S
- * seconds after the wrapper started (default 540, below Claude Code's
- * 600), or an earlier PROBITY_HOOK_DEADLINE_MS from the host; past it
- * the wrapper stops each run's process tree and blocks the call.
+ * pipe; the processes in its process group are stopped. A deny a rule's
+ * stdout output surrounds, which the host could not parse, goes to
+ * stdout alone and the rest to stderr; the last deny wins. The runs get
+ * a deadline PROBITY_CLAUDE_TIMEOUT_S seconds (a plain number; default
+ * 540, below Claude Code's 600) after the wrapper started, or an earlier
+ * PROBITY_HOOK_DEADLINE_MS from the host (a plain integer later than the
+ * wrapper's start); past it the wrapper stops each run's process group
+ * and blocks the call. A signal to the wrapper stops every process group
+ * still running before it ends with that signal. The runs themselves
+ * are supervised in probity-claude-runs.mjs.
  *
  * Use it in place of the probity bin in `.claude/settings.json`:
  *
