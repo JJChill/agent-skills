@@ -99,19 +99,36 @@ const jiti = createJiti(import.meta.url, {
   },
 })
 
-const templates: [string, ReviewRoutesPreset][] = [
-  ['probity.config.ts', 'js'],
-  ['probity.config.kotlin.ts', 'kotlin'],
-  ['probity.config.kmp.ts', 'kmp'],
-  ['probity.config.swift.ts', 'swift'],
+const CODE_REVIEWER = 'agent-skills:code-reviewer'
+// [template, preset, a file a preset route picks up, an unrouted source file]
+const templates: [string, ReviewRoutesPreset, string, string][] = [
+  ['probity.config.ts', 'js', 'src/components/Button.tsx', 'src/core/order.ts'],
+  ['probity.config.kotlin.ts', 'kotlin', 'app/src/main/res/layout/main.xml', 'app-core/src/main/java/a/domain/Order.kt'],
+  ['probity.config.kmp.ts', 'kmp', 'shared/src/commonMain/kotlin/a/adapter/Http.kt', 'shared/src/commonMain/kotlin/a/domain/Order.kt'],
+  ['probity.config.swift.ts', 'swift', 'App/Assets.xcassets/Brand.colorset/Contents.json', 'App/Sources/Modules/Order/Order.swift'],
 ]
 
-for (const [file, preset] of templates) {
-  test(`should ship ${file} with a review export built from the ${preset} preset's routes and a code-reviewer fallback`, async () => {
-    const module = await jiti.import<{ review?: ReviewConfig }>(join(PACKAGE, file))
-    assert.ok(module.review, `${file} exports review`)
-    validateReviewConfig(module.review)
-    assert.deepEqual(module.review.routes, presetReviewRoutes(preset))
-    assert.deepEqual(module.review.fallback, ['agent-skills:code-reviewer'])
+const reviewOf = async (file: string) => {
+  const module = await jiti.import<{ review?: ReviewConfig }>(join(PACKAGE, file))
+  assert.ok(module.review, `${file} exports review`)
+  return module.review
+}
+const agentsFor = (review: ReviewConfig, files: string[]) =>
+  routeReview(review, { files, added: {}, binary: [] }, '/repo').agents.map(({ agent }) => agent)
+
+for (const [file, preset, routedFile, plainFile] of templates) {
+  test(`should ship ${file} with the ${preset} preset's routes and code-reviewer on every change`, async () => {
+    const review = await reviewOf(file)
+    validateReviewConfig(review)
+    assert.deepEqual(review.routes, presetReviewRoutes(preset))
+    assert.deepEqual(review.always, [CODE_REVIEWER])
+    assert.equal(review.fallback, undefined)
+  })
+
+  // fallback runs only when no route fired anywhere in the merge, so it would drop code-reviewer here.
+  test(`should route ${file}'s mixed merge (${routedFile} plus ${plainFile}) to code-reviewer too`, async () => {
+    const agents = agentsFor(await reviewOf(file), [routedFile, plainFile])
+    assert.ok(agents.includes(CODE_REVIEWER), agents.join(', '))
+    assert.ok(agents.some((agent) => agent !== CODE_REVIEWER), agents.join(', '))
   })
 }
