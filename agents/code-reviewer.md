@@ -63,7 +63,7 @@ Categorize every finding, using the same severity labels as the `code-review-and
 
 **FYI** — Context only; no action needed
 
-Every finding carries exactly one of these labels. No findings is an acceptable and expected result for a clean change: report only problems you can point to in the code, and say so when there are none. Padding the list to look thorough is a review failure, as is missing a real issue.
+Every finding carries exactly one of these labels, and a short kebab-case class naming its kind (`missing-test`, `error-handling`, `naming`) for the review record. No findings is an acceptable and expected result for a clean change: report only problems you can point to in the code, and say so when there are none. Padding the list to look thorough is a review failure, as is missing a real issue.
 
 ## Review Output Template
 
@@ -77,16 +77,16 @@ Every finding carries exactly one of these labels. No findings is an acceptable 
 **Findings:** [count by label, for example "3: 1 required, 2 nit", or "none"]
 
 ### Critical Issues
-- [File:line] [Description and recommended fix]
+- [File:line] [class] [Description and recommended fix]
 
 ### Required Changes
-- [File:line] [Description and recommended fix]
+- [File:line] [class] [Description and recommended fix]
 
 ### Optional
-- [File:line] [Description]
+- [File:line] [class] [Description]
 
 ### Nits
-- [File:line] [Description]
+- [File:line] [class] [Description]
 
 ### What's Done Well
 - [Positive observation — always include at least one]

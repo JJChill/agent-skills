@@ -32,12 +32,12 @@
  * Exit codes: 0 all records valid, 1 a record is missing, malformed or
  * incomplete, 2 usage or config error.
  */
-import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 
 import { obligationsOf } from '../rules/review-obligations.js'
 import { findingDispositionProblems, missingObligations, missingRoutedAgents, parseReviewRecord } from '../rules/review-record.js'
 import { collectDiff, rootWarning, routeReview } from '../rules/review-router.js'
+import { firstParentCommits as listFirstParent, gitIn } from './first-parent.js'
 import { loadReview } from './load-review.js'
 
 type Args = { range?: string; routedRange?: string; config?: string; root: string; allFirstParent: boolean }
@@ -56,11 +56,12 @@ function parseArgs(argv: string[]): Args {
     if (argv[i] === '--range') out.range = argv[++i]
     else if (argv[i] === '--routed-range') out.routedRange = argv[++i]
     else if (argv[i] === '--config') out.config = argv[++i]
-    else if (argv[i] === '--root') out.root = resolve(argv[++i] ?? '.')
+    else if (argv[i] === '--root') out.root = resolve(argv[++i] ?? usage('--root needs a directory'))
     else if (argv[i] === '--all-first-parent') out.allFirstParent = true
     else usage(`Unknown argument: ${argv[i]}`)
   }
   if (!out.range) usage('--range is required')
+  if (out.range.startsWith('-')) usage(`--range must be <base>..<head>, not ${out.range}`)
   return out
 }
 
@@ -76,18 +77,11 @@ const obligations = obligationsOf(loaded.config?.rules ?? [])
 const routedChecks = Boolean(review.record?.requireRoutedAgents || review.record?.requireObligations)
 const enforce = review.record?.enforceForPaths
 
-const git = (...gitArgs: string[]): string =>
-  execFileSync('git', gitArgs, {
-    cwd: args.root,
-    encoding: 'utf8',
-    maxBuffer: 64 * 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  }).trim()
+const git = gitIn(args.root)
 
 function firstParentCommits(range: string): string[] {
-  const revList = ['rev-list', '--first-parent', '--reverse', ...(args.allFirstParent ? [] : ['--merges']), range]
   try {
-    return git(...revList).split('\n').filter(Boolean)
+    return listFirstParent(git, range, args.allFirstParent)
   } catch {
     usage(`git could not list the range ${range} (in CI, check out full history: fetch-depth: 0)`)
   }
