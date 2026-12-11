@@ -69,7 +69,7 @@ If your project *can* get credentials into a session, a device test against the 
 
 ## Review record (`requireReviewRecord`)
 
-`requireGreenTestRun` proves the tests ran; nothing proved a review ran ([#178](https://github.com/JJChill/agent-skills/issues/178)). A merge into a protected branch can be required to carry the review record from code-review-and-quality (Step 6): `Reviewed-by-agent:` trailers in the last paragraph of the merge message. The record lists every reviewer considered, with `(ran, N findings[, M fixed])` or `(skipped: <reason>)`.
+`requireGreenTestRun` proves the tests ran; nothing proved a review ran ([#178](https://github.com/JJChill/agent-skills/issues/178)). A merge into a protected branch can be required to carry the review record from code-review-and-quality (Step 6): `Reviewed-by-agent:` trailers in the last paragraph of the merge message. The record lists every reviewer considered, with `(ran, N findings[, M fixed])` or `(skipped: <reason>)`, optionally with severity tallies and a `Review-finding:` line for each finding not fixed (see [Severities and dispositions](#severities-and-dispositions)).
 
 Settings live in a named `review` export next to the default one, because Probity's `Config` only takes `rules` and `ai`:
 
@@ -104,6 +104,25 @@ export default probityConfig({
 - `--all-first-parent` checks direct and squashed commits on the branch too.
 - CI needs full history (`fetch-depth: 0` in GitHub Actions), or the range won't resolve and the checker exits 2.
 - The [CI templates](../../PROBITY.md#ci) run it on every push to the default branch.
+
+<a id="severities-and-dispositions"></a>**Severities and dispositions (`record.requireFindingDispositions`, default `false`).** A count of fixed findings says nothing about the rest ([#263](https://github.com/JJChill/agent-skills/issues/263)). A reviewer line can carry severity tallies, and each finding not fixed can get a `Review-finding:` trailer in the same final block:
+
+```
+Reviewed-by-agent: code-reviewer (ran, 5 findings: 1 required, 3 optional, 1 nit; 3 fixed)
+Reviewed-by-agent: security-auditor (ran, 0 findings)
+Review-finding: code-reviewer optional deferred #412
+Review-finding: code-reviewer nit rejected: matches the formatter the project already runs
+```
+
+- **Tallies** are `<count> <severity>` pairs joined by `, `, with severities `critical`, `required`, `optional`, `nit` and `fyi` (code-review-and-quality, Step 4). They must sum to the finding count. With tallies, the fixed count follows a `;`. Tallies are checked whenever a line has them, with the option on or off.
+- **`Review-finding: <agent> <severity> deferred <issue>`** names an issue as `#123`, `owner/repo#123` or an `http(s)` URL. **`Review-finding: <agent> <severity> rejected: <reason>`** needs a reason. A plugin-prefixed agent is matched by its bare name.
+- **With the option on,** the gate and `probity-review-record` refuse a record when a reviewer that ran with findings has no tallies, when a reviewer with N findings and M fixed doesn't have exactly N − M well-formed `Review-finding:` lines, when more unfixed findings of a severity are listed than its tally counts, or when a `Review-finding:` line is malformed or names a reviewer that has no line or was skipped. The message names the reviewer and the counts.
+- **With it off** (the default), `Review-finding:` lines are not judged, so every record that was valid before stays valid.
+- **In CI** the option applies to every commit in `--range`, because it reads only the record. Start the range where you turned it on.
+
+```ts
+export const review = reviewConfig({ record: { enforceForPaths: CODE, requireFindingDispositions: true } })
+```
 
 ## Review routing (`probity-review-route`)
 
