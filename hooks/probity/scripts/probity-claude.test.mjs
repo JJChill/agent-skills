@@ -10,7 +10,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFile
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { PROBITY_MAX_TRANSCRIPT_BYTES, activeConfig, afterState, debugArgs, isInstallCommand, landedInput, preparePayload, probityDirectory, subagentTranscript, targetsConfig, transcriptTail, withoutRequestBlobs } from './probity-claude.mjs'
 import { landedWithin } from '../rules/landing.ts'
@@ -982,4 +982,67 @@ test('a child killed by a signal while a grandchild holds its stdout has no usab
   assert.match(res.reason ?? '', /killed by SIGKILL/)
   assert.ok(res.ms < 5000, `took ${res.ms} ms`)
   await assertGone(recorded(dir))
+})
+
+// Issue #289, follow-up 2: the wrapper ending before main() finishes
+// (an unsettled top-level await exits 13, a throw from a callback exits
+// 1) or hanging outside the runs skipped every rule.
+function runEntry(body, env = hookEnv()) {
+  const script = `import { runAsHook } from ${JSON.stringify(pathToFileURL(WRAPPER).href)}\nawait runAsHook(async () => { ${body} })\n`
+  return spawnSync(process.execPath, ['--input-type=module', '-e', script], { env, encoding: 'utf8', timeout: 15_000, killSignal: 'SIGKILL' })
+}
+
+test('an edit whose config never finishes loading is denied, not let through on exit 13 (#289)', (t) => {
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const config = join(dir, 'probity.config.mjs')
+  const res = runHook(dir, { payload: { tool_name: 'Write', tool_input: { file_path: config, content: 'await new Promise(() => {})\nexport default { rules: [] }\n' } } })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /^Probity: probity-claude failed before any rule judged this call/)
+  assert.match(res.reason, /status 13/)
+})
+
+test('an edit whose config keeps loading forever is denied by the backstop after the deadline (#289)', (t) => {
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const config = join(dir, 'probity.config.mjs')
+  const content = 'setInterval(() => {}, 1000)\nawait new Promise(() => {})\nexport default { rules: [] }\n'
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }), payload: { tool_name: 'Write', tool_input: { file_path: config, content } } })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /^Probity: Probity took longer than 2 seconds/)
+  assert.ok(res.ms < 10_000, `took ${res.ms} ms`)
+})
+
+test('a throw from an event callback, an unhandled rejection and an unsettled await each end as a deny (#289)', () => {
+  const cases = {
+    'status 1': "setTimeout(() => { throw new Error('thrown from a callback') }, 10); await new Promise(() => setInterval(() => {}, 1000))",
+    'status 1 ': "setTimeout(() => { Promise.reject(new Error('rejected outside the chain')) }, 10); await new Promise(() => setInterval(() => {}, 1000))",
+    'status 13': 'await new Promise(() => {})',
+  }
+  for (const [status, body] of Object.entries(cases)) {
+    const res = runEntry(body)
+    assert.equal(res.status, 0, `${body}: ${res.stderr}`)
+    assert.match(reasonOf(res.stdout) ?? '', new RegExp(`^Probity: probity-claude failed.*${status.trim()}`), body)
+  }
+})
+
+test('the deliberate exits keep their status and output (#289)', (t) => {
+  // No @nizos/probity to be found: exit 2 with the reason on stderr.
+  const bare = realpathSync(mkdtempSync(join(tmpdir(), 'probity-claude-bare-')))
+  t.after(() => rmSync(bare, { recursive: true, force: true }))
+  const missing = runHook(bare)
+  assert.equal(missing.status, 2)
+  assert.equal(missing.stdout, '')
+  assert.match(missing.stderr, /cannot find @nizos\/probity/)
+  // An edit to a config that already fails to load: exit 0, no output.
+  const { config, dir } = configProject(t, BROKEN_CONFIG)
+  const broken = runHook(dir, { payload: editConfig(config, 'function ran()', 'function ran2()') })
+  assert.equal(broken.status, 0, broken.stderr)
+  assert.equal(broken.stdout, '')
+  assert.match(broken.stderr, /fails to load; not blocking this edit/)
+})
+
+test('runAsHook leaves no exit listener behind once the entry finishes (#289)', async () => {
+  const { runAsHook } = await import('./probity-claude.mjs')
+  const before = process.listenerCount('exit')
+  await runAsHook(async () => {})
+  assert.equal(process.listenerCount('exit'), before)
 })
