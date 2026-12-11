@@ -438,9 +438,9 @@ export function kmpRuleEntries(root: string, options: KmpPresetOptions = {}): Ru
       // line) pass deterministically — instrumentation demanded by the
       // adapter-observability rule must not be judged as unasserted
       // behavior by the TDD gate. So does a write that cannot add
-      // behaviour: comments or whitespace only, imports no code refers
-      // to, or whole lines removed from production code. It sits inside
-      // the marker wrappers, which must see a marker change first.
+      // behaviour: comments or whitespace only, or imports no code
+      // refers to. It sits inside the marker wrappers, which must see a
+      // marker change first.
       rules: [
         withCharacterizationTest(
           withMutationProbe(
