@@ -69,7 +69,9 @@
  * other than 0 or 2, or runs past its timeout (issue #289). So a Probity
  * run that ends without a verdict (a signal, or another exit without a
  * deny) blocks the call, in any tree, and so does an error in the
- * wrapper itself. The runs get a deadline, PROBITY_CLAUDE_TIMEOUT_S
+ * wrapper itself. Output a rule wrote to stdout around Probity's
+ * response, which the host could not parse, goes to stderr, and the
+ * response alone to stdout. The runs get a deadline, PROBITY_CLAUDE_TIMEOUT_S
  * seconds after the wrapper started (default 540, below Claude Code's
  * 600), or an earlier PROBITY_HOOK_DEADLINE_MS from the host; past it
  * the wrapper stops each run's process tree and blocks the call.
@@ -414,6 +416,60 @@ function isDeny(response) {
   } catch {
     return false
   }
+}
+
+/** The end (exclusive) of the JSON object that opens at `from`, or -1. */
+function objectEnd(text, from) {
+  let depth = 0
+  let inString = false
+  for (let i = from; i < text.length; i++) {
+    const c = text[i]
+    if (inString) {
+      if (c === '\\') i++
+      else if (c === '"') inString = false
+    } else if (c === '"') inString = true
+    else if (c === '{') depth++
+    else if (c === '}' && --depth === 0) return i + 1
+  }
+  return -1
+}
+
+const RESPONSE_START = '{"hookSpecificOutput"'
+
+/**
+ * A run's stdout read as its verdict. Empty output, and output that
+ * parses as JSON as a whole, stay exactly as they are. Otherwise
+ * something else wrote to stdout (a rule's `console.log`, say) around
+ * Probity's response, which the host could not parse: the response is
+ * found inside it (Probity writes it as one `JSON.stringify` line, so it
+ * starts with `{"hookSpecificOutput"`), a deny winning over any other,
+ * and the rest becomes `noise`. Output with no response in it stays as
+ * it is. Text in the noise can only add a deny or another response; a
+ * response that parsed is never re-read.
+ */
+export function hookVerdict(stdout) {
+  const unchanged = { stdout, noise: '' }
+  if (stdout.trim() === '') return unchanged
+  try {
+    JSON.parse(stdout)
+    return unchanged
+  } catch {
+    // Not one response: look inside it.
+  }
+  const found = []
+  for (let at = stdout.indexOf(RESPONSE_START); at !== -1; ) {
+    const end = objectEnd(stdout, at)
+    try {
+      const parsed = end === -1 ? null : JSON.parse(stdout.slice(at, end))
+      if (parsed && typeof parsed === 'object' && 'hookSpecificOutput' in parsed) found.push({ at, end })
+    } catch {
+      // Looked like a response, wasn't one.
+    }
+    at = stdout.indexOf(RESPONSE_START, at + 1)
+  }
+  if (found.length === 0) return unchanged
+  const chosen = found.findLast(({ at, end }) => isDeny(stdout.slice(at, end))) ?? found.at(-1)
+  return { stdout: stdout.slice(chosen.at, chosen.end), noise: stdout.slice(0, chosen.at) + stdout.slice(chosen.end) }
 }
 
 /**
@@ -828,7 +884,7 @@ async function main() {
   const dirs = [workDir, ...writtenTrees(payload, projectDir, workDir, shellWritePaths)]
   const { deadline, started, fromHost, env: childEnv } = runDeadline(runEnv)
   const handles = dirs.map((dir) => startProbity(probity.bin, args, dir, childEnv, judgedInput))
-  const runs = await runUntil(handles, deadline)
+  const runs = (await runUntil(handles, deadline)).map((run) => ({ ...run, ...hookVerdict(run.stdout) }))
   cleanup()
   // The first deny that arrived in time stands, then a bad-command-line
   // exit 2 (Claude Code blocks on it). Otherwise a run in any tree that
@@ -860,7 +916,8 @@ async function main() {
     // Forward Probity's deny as it is.
   }
   process.stdout.write(stdout)
-  process.stderr.write(run.stderr)
+  // What else the run wrote to stdout, kept where the host won't parse it.
+  process.stderr.write(run.noise + run.stderr)
   // A deny counts only with exit 0; exit 2 blocks on its own.
   process.exitCode = run.status === 2 ? 2 : 0
 }
