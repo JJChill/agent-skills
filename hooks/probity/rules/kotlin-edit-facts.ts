@@ -137,7 +137,9 @@ function scan(parser: AstGrepModule, src: string): Scan | null {
       return
     }
     const children = node.children()
-    if (LITERALS.has(kind) || children.length === 0) {
+    // A name is one token: a soft keyword used as a name (`value`,
+    // `expect`, `data`) has a keyword child the walk must not descend to.
+    if (LITERALS.has(kind) || IDENTIFIERS.has(kind) || children.length === 0) {
       const { start, end } = rangeOf(node)
       // A zero-width token is one the parser invented to recover from
       // broken source.
@@ -207,6 +209,7 @@ function rangeOf(node: AstGrepNode): { start: number; end: number } {
 
 function importOf(node: AstGrepNode): KotlinImport | null {
   let path = ''
+  let last = ''
   let star = false
   let alias: string | undefined
   for (const child of node.children()) {
@@ -216,8 +219,15 @@ function importOf(node: AstGrepNode): KotlinImport | null {
     if (COMMENTS.has(kind)) continue
     if (!IMPORT_PARTS.has(kind)) return null
     if (kind === 'identifier') {
-      if (child.children().some((part) => COMMENTS.has(part.kind()))) return null
-      path = child.text().replace(/\s+/g, '')
+      // Segments one by one: a backticked segment can hold spaces.
+      const segments: string[] = []
+      for (const part of child.children()) {
+        if (part.kind() === 'simple_identifier') segments.push(part.text())
+        else if (part.kind() !== '.') return null
+      }
+      if (segments.length === 0) return null
+      path = segments.join('.')
+      last = unquote(segments[segments.length - 1]!)
     } else if (kind === 'wildcard_import') star = true
     else if (kind === 'import_alias') {
       const parts = child.children()
@@ -226,7 +236,7 @@ function importOf(node: AstGrepNode): KotlinImport | null {
     }
   }
   if (!path || (alias !== undefined && (star || !alias))) return null
-  const boundName = star ? undefined : (alias ?? unquote(path.split('.').pop() ?? ''))
+  const boundName = star ? undefined : (alias ?? last)
   return {
     text: path + (star ? '.*' : '') + (alias ? ` as ${alias}` : ''),
     ...(boundName ? { boundName } : {}),
