@@ -32,7 +32,7 @@ export type KotlinEditFacts = {
    *  convention, and the code never uses it. */
   importChangeIsInert: boolean
   /** A comment mentioning probity, or a line holding `probity:`, was
-   *  added, removed or edited. */
+   *  added, removed, edited or moved to other code. */
   probityMarkersChanged: boolean
   /** Whether the file's code outside its imports, before or after the
    *  write, names `name`: as an identifier, or anywhere inside a string
@@ -86,7 +86,8 @@ type Scan = {
   imports: KotlinImport[]
   names: Set<string>
   literals: string[]
-  /** The whole text of every comment that mentions probity. */
+  /** Every comment that mentions probity: its whole text and how many
+   *  tokens come before it. */
   markerComments: string[]
 }
 
@@ -180,8 +181,10 @@ function scan(parser: AstGrepModule, src: string): Scan | null {
       // that isn't a well-formed comment means the parse can't be trusted.
       const text = node.text()
       if (!text.startsWith('//') && !(text.startsWith('/*') && text.endsWith('*/'))) clean = false
-      // Whole, because a marker can run across the lines of a block comment.
-      if (/probity/i.test(text)) markerComments.push(text)
+      // Whole, because a marker can run across the lines of a block
+      // comment, and with the number of tokens before it, because it
+      // names the code that follows it.
+      if (/probity/i.test(text)) markerComments.push(`${atoms.length}:${text}`)
       cuts.push(rangeOf(node))
       return
     }

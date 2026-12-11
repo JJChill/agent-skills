@@ -311,6 +311,15 @@ test('a write that touches a probity marker is left to the wrappers and the judg
   assert.equal(await judged(PRODUCTION, STORE, marked), true)
 })
 
+test('a probity marker moved to other code is guarded too', async () => {
+  // The marker names the code below it, so moving it is a change.
+  const marked = STORE.replace('    fun add(', '    // probity: mutation-probe\n    fun add(')
+  const moved = STORE.replace('    fun largest(', '    // probity: mutation-probe\n    fun largest(')
+  assert.equal(await judged(PRODUCTION, marked, moved), true)
+  // Re-indenting the file keeps it where it was.
+  assertMechanicalPass(await skipped(PRODUCTION, marked, marked.replace(/^ {4}/gm, '\t')))
+})
+
 test('a probity marker split across a block comment is guarded too', async () => {
   // The round-trip wrappers' marker patterns match across a line break.
   const split = STORE.replace('    fun add(', '    /* probity:\n       mutation-probe */\n    fun add(')
