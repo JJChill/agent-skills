@@ -54,10 +54,10 @@ The preset ships `withKotlinFastPath(enforceKotlinTdd())`, because Probity's bui
 
 - **Comments and whitespace.** Every token, string literal and import stays the same and in order. A line break may not appear or go away between two tokens, because Kotlin ends a statement at a line break. Text inside a string, raw string, template or character literal counts as code, and block comments nest.
 - **Deleted lines in production code.** Whole code lines removed from a production source set (`src/main`, `src/<target>Main`), every other line unchanged and in order. The same deletion in a test source set goes to the judge, since removing an assertion can weaken a red test. A path it can't place counts as a test path.
+- **Imports no code refers to.** Reordering imports, or adding or removing an explicit import whose name (its alias, if it has one) appears nowhere in the file's code, strings included. An explicit import outranks same-package, star and default imports, so an import of a name the code uses can change what that code calls; those go to the judge, as do star imports and imports of operator and other convention names (`plus`, `get`, `invoke`, `getValue`, `componentN` and the like), which code uses without naming them.
 - **Always judged instead:**
   - a new file, a file it can't read or over 1 MiB, and source the parser can't read cleanly;
   - any write that adds, removes or edits a `probity:` marker line, which the round-trip wrappers outside it check first;
-  - import changes;
   - any added or changed code line, however small.
 
 **The judge's window.** The delegated judge keeps 20 recent events, each clipped at 6,000 characters, so nearby Gradle reds survive normal source inspection while prompt growth stays bounded.
