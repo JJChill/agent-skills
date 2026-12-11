@@ -61,7 +61,8 @@ review-record:
     # Checks only what this push brought in; a push with no usable
     # before-SHA (new branch, force push) checks its own commit.
     # --routed-range also checks each record names every agent today's
-    # routes select (only when review.record.requireRoutedAgents is set).
+    # routes select (unless the config has no routes, fallback or
+    # always, or sets review.record.requireRoutedAgents: false).
     # --all-first-parent also judges direct commits; drop it to judge
     # merges only.
     - |

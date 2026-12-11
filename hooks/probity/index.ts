@@ -35,3 +35,5 @@ export * from './rules/review-record.js'
 export * from './rules/review-router.js'
 export * from './rules/review-obligations.js'
 export * from './rules/round-trips.js'
+// The one preset module re-exported: it imports the presets' option types only.
+export { presetReviewRoutes, type PresetOptions, type ReviewRoutesPreset } from './presets/review-routes.js'

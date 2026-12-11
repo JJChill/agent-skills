@@ -15,8 +15,8 @@ import {
   requireReviewRecord,
   type ReviewRecordGit,
 } from './review-record.ts'
-import { reviewConfig } from './review-config.ts'
-import { routeReview } from './review-router.ts'
+import { reviewConfig, routedAgentsRequired, type ReviewConfig } from './review-config.ts'
+import { routeReview, type Routing } from './review-router.ts'
 
 const RECORD = [
   'Merge feat/x: add widget',
@@ -340,17 +340,102 @@ test('should deny (fail safe) when the merge cannot be routed', async () => {
   assert.match(result.reason ?? '', /could not route/)
 })
 
-test('should not route at all unless requireRoutedAgents is on', async () => {
-  let called = false
-  const rule = requireReviewRecord({ record: {} }, {
+// #264: requireRoutedAgents defaults to on for a config that routes anything.
+function countingRule(config: ReviewConfig, routing: () => Routing = () => ({ agents: [] })) {
+  const calls = { n: 0 }
+  const rule = requireReviewRecord(config, {
     git: fakeGit(),
     routeMerge: () => {
-      called = true
-      return { agents: [] }
+      calls.n++
+      return routing()
     },
   })
-  await rule(action(`git merge --no-ff b -m ${VALID}`))
-  assert.equal(called, false)
+  return { calls, judge: async (message = VALID) => rule(action(`git merge --no-ff b -m ${message}`)) }
+}
+const SECURITY_ROUTED = () => ({ agents: [{ agent: 'agent-skills:security-auditor', why: ['secrets'] }] })
+const SECURITY_ROUTE = { agent: 'agent-skills:security-auditor', why: 'secrets', added: /password/ }
+
+test('should not route a config with no routes, fallback or always when requireRoutedAgents is unset', async () => {
+  const { calls, judge } = countingRule({ record: {} }, SECURITY_ROUTED)
+  assert.equal((await judge()).kind, 'pass')
+  assert.equal(calls.n, 0)
+})
+
+test('should require the routed agents by default when the config has routes', async () => {
+  const { calls, judge } = countingRule({ routes: [SECURITY_ROUTE], record: {} }, SECURITY_ROUTED)
+  const result = await judge()
+  assert.equal(calls.n, 1)
+  assert.equal(result.kind, 'violation')
+  assert.match(result.reason ?? '', /security-auditor.*secrets/)
+})
+
+test('should require the routed agents by default when the config has only a fallback or always', async () => {
+  for (const config of [{ fallback: ['code-reviewer'] }, { always: ['code-reviewer'] }] satisfies ReviewConfig[]) {
+    const { judge } = countingRule(config, SECURITY_ROUTED)
+    assert.equal((await judge()).kind, 'violation', JSON.stringify(config))
+  }
+})
+
+test('should not route a config with routes when requireRoutedAgents is false', async () => {
+  const { calls, judge } = countingRule({ routes: [SECURITY_ROUTE], record: { requireRoutedAgents: false } }, SECURITY_ROUTED)
+  assert.equal((await judge()).kind, 'pass')
+  assert.equal(calls.n, 0)
+})
+
+test('should deny (fail safe) a routing error by default only when the config routes something', async () => {
+  const failing = () => {
+    throw new Error('bad ref')
+  }
+  const routed = await countingRule({ routes: [SECURITY_ROUTE] }, failing).judge()
+  assert.equal(routed.kind, 'violation')
+  assert.match(routed.reason ?? '', /could not route/)
+  assert.equal((await countingRule({ record: { enforceForPaths: /^src\// } }, failing).judge()).kind, 'pass')
+})
+
+test('should name the cause and the remedies when a merge cannot be routed', async () => {
+  const failing = () => {
+    throw new Error('bad ref')
+  }
+  const routed = await countingRule({ routes: [SECURITY_ROUTE] }, failing).judge()
+  assert.match(
+    routed.reason ?? '',
+    /could not route the merge to check its reviewers \(bad ref\)\. If this is a shallow clone, fetch full history \(`git fetch --unshallow`\); or set `review\.record\.requireRoutedAgents: false` to stop checking routed reviewers\./,
+  )
+})
+
+test('should route a gh pr diff larger than 1 MiB', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'review-record-big-diff-'))
+  execFileSync('git', ['init', '-q'], { cwd: dir })
+  const bin = mkdtempSync(join(tmpdir(), 'review-record-gh-'))
+  const patch = join(bin, 'patch')
+  const big = Array.from({ length: 40_000 }, (_, i) => `+val line${i} = "${'x'.repeat(30)}"`).join('\n')
+  writeFileSync(patch, `diff --git a/src/app.kt b/src/app.kt\n--- a/src/app.kt\n+++ b/src/app.kt\n@@ -0,0 +1,40000 @@\n${big}\n`)
+  assert.ok(readFileSync(patch).length > 1024 * 1024)
+  writeFileSync(join(bin, 'gh'), `#!/bin/sh\ncat '${patch}'\n`, { mode: 0o755 })
+  const path = process.env.PATH
+  process.env.PATH = `${bin}:${path}`
+  t.after(() => {
+    process.env.PATH = path
+  })
+  const rule = requireReviewRecord({ routes: [{ agent: 'agent-skills:security-auditor', why: 'big', added: /line39999/ }] }, { git: fakeGit() })
+  const result = await rule(action(`cd ${dir} && gh pr merge 7 --merge --body ${VALID}`))
+  assert.equal(result.kind, 'violation')
+  assert.doesNotMatch(result.reason ?? '', /could not route/)
+  assert.match(result.reason ?? '', /security-auditor/)
+})
+
+test('should resolve requireRoutedAgents from the option, else from whether the config routes anything', () => {
+  const cases: [ReviewConfig, boolean][] = [
+    [{}, false],
+    [{ record: {} }, false],
+    [{ routes: [], fallback: [], always: [] }, false],
+    [{ routes: [SECURITY_ROUTE] }, true],
+    [{ fallback: ['code-reviewer'] }, true],
+    [{ always: ['code-reviewer'] }, true],
+    [{ routes: [SECURITY_ROUTE], record: { requireRoutedAgents: false } }, false],
+    [{ record: { requireRoutedAgents: true } }, true],
+  ]
+  for (const [config, expected] of cases) assert.equal(routedAgentsRequired(config), expected, JSON.stringify(config, (_k, v) => (v instanceof RegExp ? String(v) : v)))
 })
 
 // --- #264: a route's skip policy --------------------------------------------
@@ -426,8 +511,8 @@ test('should refuse every skip when two routes\' key lists share none, and say o
 })
 
 test('should ignore the skip policy when requireRoutedAgents is off', async () => {
-  assert.equal((await judgeSkip(skipped('whatever'), 'never', {})).kind, 'pass')
-  assert.equal((await judgeSkip(skipped('whatever'), KEYS, { requireFindingDispositions: true })).kind, 'pass')
+  assert.equal((await judgeSkip(skipped('whatever'), 'never', { requireRoutedAgents: false })).kind, 'pass')
+  assert.equal((await judgeSkip(skipped('whatever'), KEYS, { requireRoutedAgents: false, requireFindingDispositions: true })).kind, 'pass')
 })
 
 test('should tell an agent the policy when the record omits a reviewer that has one', async () => {

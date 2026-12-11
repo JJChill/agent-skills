@@ -72,8 +72,9 @@ jobs:
         # Checks only what this push brought in. A new branch or a
         # force push has no usable before-SHA, so the push's own commit
         # is checked. --routed-range also checks that each record names
-        # every agent today's routes select (only when
-        # review.record.requireRoutedAgents is set). --all-first-parent
+        # every agent today's routes select (unless the config has no
+        # routes, fallback or always, or sets
+        # review.record.requireRoutedAgents: false). --all-first-parent
         # also judges direct commits to the branch; drop it to judge
         # merges only.
         run: |
