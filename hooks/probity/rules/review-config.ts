@@ -23,7 +23,10 @@ export type ReviewRecordOptions = {
   /** Branches a merge into which needs a record. Default ['main', 'master']. */
   protectedBranches?: string[]
   /** Also require every agent the router selects for the merge's diff to
-   *  appear in the record, ran or skipped with a reason. Default false. */
+   *  appear in the record, ran or skipped with a reason. Default: on when
+   *  the config has `routes`, a `fallback` or `always` agents, off when it
+   *  has none (#264); `false` turns it off. Read it through
+   *  `routedAgentsRequired`. */
   requireRoutedAgents?: boolean
   /** Also require a `Review-obligation:` line, addressed by the declared
    *  reviewer who ran, for every exemption obligation the merge incurs.
@@ -100,6 +103,19 @@ export function reviewConfig(config: ReviewConfig): ReviewConfig {
 }
 
 export const DEFAULT_PROTECTED_BRANCHES = ['main', 'master']
+
+/**
+ * Whether the merge gate and `probity-review-record` judge the routed
+ * agents: `record.requireRoutedAgents` when set, else whether the config
+ * routes anything. A config with no routes, fallback or always agents
+ * selects no agent, so it is not routed at all, and a routing error
+ * can't deny its merges.
+ */
+export function routedAgentsRequired(config: ReviewConfig): boolean {
+  const option = config.record?.requireRoutedAgents
+  if (option !== undefined) return option
+  return Boolean(config.routes?.length || config.fallback?.length || config.always?.length)
+}
 
 const SKIP_KEY = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
 
