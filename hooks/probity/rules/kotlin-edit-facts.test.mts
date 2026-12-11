@@ -203,6 +203,17 @@ test('comment markers inside literals are code, so changing them is judged', asy
   }
 })
 
+test('a raw string with a backslash before a quote or dollar sign is judged', async () => {
+  // Raw strings have no escapes in Kotlin, but the grammar reads one, so
+  // the two disagree on where the string ends and on what is a comment.
+  const before = 'package com.example\n\nval a = """x\\"""\nval b = """ /* note */ + """ // """\n'
+  const after = before.replace('/* note */', '/* ${System.exit(1)} */')
+  assert.equal(kotlinEditFacts(before, after), null)
+  assert.equal(await judged(PRODUCTION, before, after), true)
+  const dollar = 'package com.example\n\nval a = """x\\$"""\n'
+  assert.equal(kotlinEditFacts(dollar, dollar), null)
+})
+
 test('a changed character literal or string delimiter is judged', async () => {
   // The parser keeps neither a character's value nor a string's quotes
   // as separate tokens, so literals must be compared whole.
