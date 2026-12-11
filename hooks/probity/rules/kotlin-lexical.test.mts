@@ -96,15 +96,7 @@ test('a first line starting with #! is a comment, as in Kotlin', () => {
   assert.equal(text('val a = 1\n#!x'), 'val a = 1\n#!x')
 })
 
-test('the report gives the deepest nesting of strings inside templates', () => {
-  assert.equal(kotlinLexicalReport('val s = "a"').maxStringDepth, 1)
-  assert.equal(kotlinLexicalReport(`val s = "${'${a}'.repeat(3000)}"`).maxStringDepth, 1)
-  assert.equal(kotlinLexicalReport('val s = "a${"b${"""c${"d"}"""}"}"').maxStringDepth, 4)
-  assert.equal(kotlinLexicalReport(`val s = ${'"${'.repeat(1025)}1${'}"'.repeat(1025)}`).maxStringDepth, 1025)
-  assert.equal(kotlinLexicalReport('val x = 1').maxStringDepth, 0)
-})
-
-test('the report flags a comment left open, inside a template too', () => {
+test('nesting deep enough to overflow the scanner is reported as unread, not thrown', () => {
   for (const src of ['val a = 1 /* open\nval b = 2', 'val s = "${ 1 /* open }"']) {
     const report = kotlinLexicalReport(src)
     assert.equal(report.text, null, src)

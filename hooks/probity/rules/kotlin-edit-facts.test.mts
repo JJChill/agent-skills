@@ -388,17 +388,18 @@ test('a new file, an unreadable file and unparsable source are judged', async ()
   assert.equal(await judged(PRODUCTION, STORE + '\n'.repeat(1024 * 1024), STORE), true)
 })
 
-test('a file with strings nested more than 1,000 deep reaches the judge', async () => {
-  // Nested that deep, templates abort the parser's process; the guard
-  // refuses the text before the parser sees it.
+test('a file with more than 1,000 templates reaches the judge', async () => {
+  // Nested or side by side, past 1,024 open strings the parser's process
+  // aborts; the guard refuses the text before the parser sees it.
   const deep = STORE.replace('"added $item"', `${'"${'.repeat(1025)}item${'}"'.repeat(1025)}`)
   // Asked first, so a broken guard fails here instead of aborting the process.
   assert.equal(isSafeToParseKotlin(deep), false)
   assert.equal(kotlinEditFacts(deep, deep.replace('Keeps items', 'Holds items')), null)
   assert.equal(await judged(PRODUCTION, deep, deep.replace('Keeps items', 'Holds items')), true)
-  // Side by side, thousands of templates are parsed as usual.
-  const wide = STORE.replace('"added $item"', `"${'${item}'.repeat(3000)}"`)
-  assertMechanicalPass(await skipped(PRODUCTION, wide, wide.replace('Keeps items', 'Holds items')))
+  // Side by side, 1,000 are parsed as usual and 1,001 are judged.
+  const wide = (n: number) => STORE.replace('"added $item"', `"${'${item}'.repeat(n)}"`)
+  assertMechanicalPass(await skipped(PRODUCTION, wide(1000), wide(1000).replace('Keeps items', 'Holds items')))
+  assert.equal(await judged(PRODUCTION, wide(1001), wide(1001).replace('Keeps items', 'Holds items')), true)
 })
 
 test('thousands of comment openers reach the judge without parsing', async () => {

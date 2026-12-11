@@ -19,7 +19,7 @@ const code = (bytes: number) => {
   return text
 }
 
-test('strings nested more than 1,000 deep are not safe to parse', () => {
+test('text holding more than 1,000 `${` is not safe to parse, nested or not', () => {
   assert.equal(isSafeToParseKotlin(nested(1000)), true)
   // Checked before anything deeper is handed to the loader, so a broken
   // limit fails here instead of aborting the test process.
@@ -28,6 +28,21 @@ test('strings nested more than 1,000 deep are not safe to parse', () => {
     assert.equal(isSafeToParseKotlin(nested(depth)), false, String(depth))
     assert.throws(() => loadKotlinAstGrep()!.parse('kotlin', nested(depth)), /not safe to parse/)
   }
+  const sideBySide = (n: number) => `val s = "${'${a}'.repeat(n)}"\n`
+  assert.equal(isSafeToParseKotlin(sideBySide(1000)), true)
+  assert.equal(isSafeToParseKotlin(sideBySide(1001)), false)
+  assert.equal(loadKotlinAstGrep()!.parse('kotlin', sideBySide(1000)).root().kind(), 'source_file')
+})
+
+test('strings the grammar leaves open without nesting are bounded by the count', () => {
+  // A template with a syntax error leaves its string open for the
+  // grammar, and an empty template stays open for it, so its stack can
+  // grow past 1,024 while the strings never nest. Only the guard is
+  // asked: the parser would abort.
+  const leaked = `class Store {\n${Array.from({ length: 1025 }, (_, i) => `    val a${i} = "\${ ) }"`).join('\n')}\n}\n`
+  assert.equal(isSafeToParseKotlin(leaked), false)
+  const tower = `val v = ${'"${} f('.repeat(1100)}"a"${') }"'.repeat(1100)}\n`
+  assert.equal(isSafeToParseKotlin(tower), false)
 })
 
 test('strings hidden behind a lenient character literal are counted', () => {
@@ -53,12 +68,12 @@ test('the fallback bounds comment openers times length at 25 million', () => {
   assert.equal(isSafeToParseKotlin(fill(1_000_000, 26)), false)
 })
 
-test('thousands of templates side by side are safe to parse', () => {
-  // They never nest, so the grammar's string stack stays shallow.
+test('thousands of templates side by side are not safe to parse', () => {
+  // They never nest, but the count is the only bound that does not
+  // depend on how the grammar recovers from errors.
   const builders = Array.from({ length: 3000 }, (_, i) => `fun m${i}(a: String) = "row $i: \${a} and \${a.length}"`).join('\n')
-  assert.ok(builders.split('${').length > 5000)
-  assert.equal(isSafeToParseKotlin(builders), true)
-  assert.equal(loadKotlinAstGrep()!.parse('kotlin', builders).root().kind(), 'source_file')
+  assert.equal(isSafeToParseKotlin(builders), false)
+  assert.throws(() => loadKotlinAstGrep()!.parse('kotlin', builders), /not safe to parse/)
 })
 
 test('an unclosed block comment is not safe to parse, however short the file', () => {
@@ -87,14 +102,13 @@ test('text the scanner cannot follow falls back to the count limits', () => {
   assert.equal(isSafeToParseKotlin(`${multiDollar}${'/* x */\n'.repeat(3000)}${code(70_000)}`), false)
 })
 
-test('a raw string with a backslash before a quote falls back to the count limits', () => {
+test('a raw string with a backslash before a quote falls back to the comment cost bound', () => {
   // There the grammar's string boundaries differ from the scanner's, so
-  // the scanner's nesting depth can't be trusted.
+  // the scanner's reading of which comments are closed can't be trusted.
   const desync = 'val a = """x\\"""\n'
-  const sideBySide = `val t = "${'${a}'.repeat(1001)}"\n`
-  assert.equal(isSafeToParseKotlin(sideBySide), true)
-  assert.equal(isSafeToParseKotlin(`${desync}${sideBySide}`), false)
-  assert.equal(isSafeToParseKotlin(`${desync}${nested(1025)}`), false)
+  const comments = `${'/* x */\n'.repeat(3000)}${code(70_000)}`
+  assert.equal(isSafeToParseKotlin(comments), true)
+  assert.equal(isSafeToParseKotlin(`${desync}${comments}`), false)
   assert.equal(isSafeToParseKotlin(`${desync}val t = "\${a}"\n`), true)
 })
 
@@ -125,12 +139,13 @@ async function fastPath(before: string, after: string): Promise<{ judged: boolea
   return { judged: calls === 1, notes: result.kind === 'pass' ? result.notes : undefined }
 }
 
-test('the single-test fast path still passes a test file full of side-by-side templates', async () => {
-  const expected = Array.from({ length: 2000 }, (_, i) => `  private val row${i} = "row $i: \${1} \${2}"`).join('\n')
-  const before = BEFORE.replace('class ExampleTest {\n', `class ExampleTest {\n${expected}\n`)
-  const result = await fastPath(before, oneMoreTest(before, 'check(row1.isNotEmpty())'))
-  assert.equal(result.judged, false)
-  assert.deepEqual(result.notes, [{ kind: 'fast-path' }])
+test('the single-test fast path passes a test file with 1,000 templates and judges one with more', async () => {
+  const rows = (n: number) => Array.from({ length: n }, (_, i) => `  private val row${i} = "row $i: \${1} \${2}"`).join('\n')
+  const withRows = (n: number) => BEFORE.replace('class ExampleTest {\n', `class ExampleTest {\n${rows(n)}\n`)
+  const passed = await fastPath(withRows(500), oneMoreTest(withRows(500), 'check(row1.isNotEmpty())'))
+  assert.equal(passed.judged, false)
+  assert.deepEqual(passed.notes, [{ kind: 'fast-path' }])
+  assert.equal((await fastPath(withRows(501), oneMoreTest(withRows(501), 'check(row1.isNotEmpty())'))).judged, true)
 })
 
 test('the single-test fast path sends text that is not safe to parse to the judge, quickly', async () => {
