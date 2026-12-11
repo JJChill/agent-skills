@@ -167,6 +167,48 @@ test('should skip routed checks on --routed-range when requireRoutedAgents is fa
   assert.match(unrouted.out, /routed checks skipped/)
 })
 
+test('should check routed agents on --routed-range by default for a fallback-only or always-only config', (t) => {
+  for (const key of ['fallback', 'always']) {
+    const config = `
+export const review = { record: { enforceForPaths: /^src\\// }, ${key}: ['agent-skills:security-auditor'] }
+export default { rules: [] }
+`
+    const res = routedRepo(t, config).routed()
+    assert.equal(res.status, 1, `${key}: ${res.out}`)
+    assert.match(res.out, /security-auditor/, key)
+  }
+})
+
+test('should check an obligation\'s reviewer as a routed agent when requireRoutedAgents is true and there are no routes', (t) => {
+  const config = `
+import { reviewedBlock } from '${join(HERE, '..', 'rules', 'review-obligations.ts')}'
+export const review = { record: { enforceForPaths: /^src\\//, requireRoutedAgents: true } }
+export default { rules: [reviewedBlock({ files: ['src/**', { glob: '!src/pw.kt', id: 'thin-rendering', reviewWith: 'agent-skills:security-auditor', check: 'renders only', reason: 'thin' }], rules: [] })] }
+`
+  const res = routedRepo(t, config).routed()
+  assert.equal(res.status, 1, res.out)
+  assert.match(res.out, /security-auditor/)
+})
+
+test('should report a commit it cannot route as one readable problem, and fail', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'review-record-ci-root-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const git = (...args) => execFileSync('git', args, { cwd: dir, encoding: 'utf8' }).trim()
+  git('init', '-q', '-b', 'main')
+  git('config', 'user.email', 't@example.com')
+  git('config', 'user.name', 't')
+  writeFileSync(join(dir, 'probity.config.mjs'), `
+export const review = { routes: [{ agent: 'agent-skills:security-auditor', why: 'secrets', added: /password/ }] }
+export default { rules: [] }
+`)
+  git('add', '.')
+  git('commit', '-q', '-m', `init\n\n${RECORD}`) // a root commit: it has no parent to diff against
+  const res = check(dir, 'HEAD', ['--routed-range', 'HEAD', '--all-first-parent'])
+  assert.equal(res.status, 1, res.out)
+  assert.match(res.out, /init\n  - could not route this commit to check its reviewers \(.+\)/)
+  assert.doesNotMatch(res.out, /\n\s+at /)
+})
+
 test('should check obligations on --routed-range when requireObligations is on', (t) => {
   const { dir, base, merge, git } = repo(t)
   writeFileSync(join(dir, 'probity.config.mjs'), `
