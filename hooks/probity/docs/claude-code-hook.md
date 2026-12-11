@@ -15,13 +15,15 @@ Wire the hook manually in `.claude/settings.json`:
       {
         "matcher": "Bash|Write|Edit|NotebookEdit",
         "hooks": [
-          { "type": "command", "command": "cd \"$CLAUDE_PROJECT_DIR\" && ./node_modules/.bin/probity-claude" }
+          { "type": "command", "command": "cd \"$CLAUDE_PROJECT_DIR\" && ./node_modules/.bin/probity-claude", "onFailure": "block" }
         ]
       }
     ]
   }
 }
 ```
+
+**`"onFailure": "block"`** makes Claude Code block the call when the hook itself fails, which covers what `probity-claude` can't: the command failing to start (a missing `node_modules`, for example) and the wrapper being killed. It needs Claude Code 2.1.295 or later; see the [hooks reference](https://code.claude.com/docs/en/hooks).
 
 **The plugin alternative.** Probity's plugin (`/plugin marketplace add nizos/probity`, then `/plugin install probity@probity`) is simpler to install. It runs the bare `probity` bin, though, which can't see work done inside sub-agents (below). If agents in the project use sub-agents, use the manual hook.
 
@@ -72,6 +74,15 @@ Probity loads `probity.config.*` on every call, and blocks every call when the l
 
 - **Edits are checked first.** For an Edit or Write to the config Probity would load, `probity-claude` loads the after-state first, from a scratch copy beside the config, and blocks the edit if it wouldn't load.
 - **An already-broken config.** If the config already fails to load, edits to it aren't blocked (the normal permission flow decides), and every other deny names the file to fix.
+
+### A crash or a long run blocks the call
+
+Claude Code lets a call through when its hook exits with a status other than 0 or 2, or runs past its hook timeout ([hooks reference](https://code.claude.com/docs/en/hooks)). Without the wrapper, a Probity crash or a judge that hangs skips every rule.
+
+- **No verdict.** When Probity in any tree is killed by a signal, or exits with another status without printing a deny, `probity-claude` denies the call. The reason names the tree, the signal or status, and the end of Probity's stderr, and gives the command that shows the failure. An error in the wrapper itself is denied the same way.
+- **A deadline.** The runs get 540 seconds from when the wrapper started, below Claude Code's 600-second default. Set `PROBITY_CLAUDE_TIMEOUT_S` to change it. Past the deadline the wrapper stops Probity and everything it started, and denies the call with a reason that says to retry it. A deny that one tree gave in time still stands.
+- **A hook `timeout`.** A project that sets a `timeout` on the hook must set `PROBITY_CLAUDE_TIMEOUT_S` below it, or Claude Code gives up on the hook first and lets the call through.
+- **Judges see the deadline.** Probity's children get it as `PROBITY_HOOK_DEADLINE_MS` (epoch milliseconds), so a judge chain can leave time for a fallback. When the host has already set an earlier one, as the Kiro shim does, that one is used and left as it is.
 
 ## Capturing what the judge said
 
