@@ -24,6 +24,8 @@
  * (`${{ github.event.before }}..HEAD`): re-routing old merges with
  * today's routes would fail every merge made before a route was added.
  * An all-zero start (a new branch or force push) skips these checks.
+ * They include each route's `skip` policy (issue #264): a routed agent
+ * recorded as skipped against it fails the commit.
  *
  * `record.requireFindingDispositions` (issue #263) is judged on every
  * commit in --range, since it reads only the record, not today's routes:
@@ -35,7 +37,7 @@
 import { resolve } from 'node:path'
 
 import { obligationsOf } from '../rules/review-obligations.js'
-import { findingDispositionProblems, missingObligations, missingRoutedAgents, parseReviewRecord } from '../rules/review-record.js'
+import { findingDispositionProblems, missingObligations, missingRoutedAgents, parseReviewRecord, refusedSkips } from '../rules/review-record.js'
 import { collectDiff, rootWarning, routeReview } from '../rules/review-router.js'
 import { firstParentCommits as listFirstParent, gitIn } from './first-parent.js'
 import { loadReview } from './load-review.js'
@@ -118,7 +120,7 @@ for (const commit of firstParentCommits(args.range!)) {
   if (problems.length === 0 && routed.has(commit)) {
     const input = collectDiff(top, { base: `${commit}^1`, head: commit })
     const routing = routeReview(review, input, top, obligations)
-    if (review.record?.requireRoutedAgents) problems.push(...missingRoutedAgents(record, routing))
+    if (review.record?.requireRoutedAgents) problems.push(...missingRoutedAgents(record, routing), ...refusedSkips(record, routing))
     if (review.record?.requireObligations) problems.push(...missingObligations(record, routing))
   }
   if (problems.length > 0) {

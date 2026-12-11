@@ -157,6 +157,44 @@ export default { rules: [reviewedBlock({ files: ['src/**', { glob: '!src/ui/**',
   assert.equal(check(dir, `${base}..HEAD`, ['--routed-range', `${last}..HEAD`]).status, 0)
 })
 
+// --- #264: a route's skip policy, judged on --routed-range only ----------------
+
+const SKIP_CONFIG = `
+export const review = {
+  record: { enforceForPaths: /^src\\//, requireRoutedAgents: true },
+  routes: [{ agent: 'agent-skills:design-conformance-reviewer', why: 'UI sources changed', paths: ['src/ui/**'], skip: ['no-visual-change'] }],
+}
+export default { rules: [] }
+`
+const DESIGN_SKIPPED = (reason) => `${RECORD}\nReviewed-by-agent: agent-skills:design-conformance-reviewer (skipped: ${reason})`
+
+test('should refuse a skip its route\'s keys do not accept, inside --routed-range only', (t) => {
+  const { dir, base, merge, git } = repo(t)
+  writeFileSync(join(dir, 'probity.config.mjs'), SKIP_CONFIG)
+  git('add', '.')
+  git('commit', '-q', '-m', 'config')
+  const before = git('rev-parse', 'HEAD')
+  merge('screen', 'src/ui/Screen.kt', `Merge screen\n\n${DESIGN_SKIPPED('looked fine')}`)
+  const routed = check(dir, `${base}..HEAD`, ['--routed-range', `${before}..HEAD`])
+  assert.equal(routed.status, 1, routed.out)
+  assert.match(routed.out, /Merge screen/)
+  assert.match(routed.out, /`design-conformance-reviewer` is recorded as \(skipped: looked fine\), but a route that selected it \(UI sources changed\) fired on src\/ui\/Screen\.kt/)
+  // Outside --routed-range only presence and format are judged.
+  assert.equal(check(dir, `${base}..HEAD`).status, 0)
+  merge('copy', 'src/ui/Copy.kt', `Merge copy\n\n${DESIGN_SKIPPED('no-visual-change: strings moved to resources')}`)
+  const last = git('rev-parse', 'HEAD~1')
+  const keyed = check(dir, `${last}..HEAD`, ['--routed-range', `${last}..HEAD`])
+  assert.equal(keyed.status, 0, keyed.out)
+})
+
+test('should exit 2 on a malformed skip policy, naming the route', (t) => {
+  const { dir, base } = repo(t)
+  writeFileSync(join(dir, 'probity.config.mjs'), SKIP_CONFIG.replace("['no-visual-change']", "'sometimes'"))
+  const { status, out } = check(dir, `${base}..HEAD`)
+  assert.equal(status, 2, out)
+  assert.match(out, /Invalid review route for agent-skills:design-conformance-reviewer: skip must be/)
+})
+
 // --- #263: dispositions for unfixed findings -----------------------------------
 
 const UNFIXED = 'Reviewed-by-agent: code-reviewer (ran, 2 findings: 1 required, 1 nit; 1 fixed)'
