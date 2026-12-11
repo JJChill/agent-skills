@@ -77,9 +77,10 @@ Probity loads `probity.config.*` on every call, and blocks every call when the l
 
 ### A crash or a long run blocks the call
 
-Claude Code lets a call through when its hook exits with a status other than 0 or 2, or runs past its hook timeout ([hooks reference](https://code.claude.com/docs/en/hooks)). Without the wrapper, a Probity crash or a judge that hangs skips every rule.
+Claude Code lets a call through when its hook exits with a status other than 0 or 2, or runs past its hook timeout ([hooks reference](https://code.claude.com/docs/en/hooks)). Without the wrapper, a Probity crash or a judge that hangs skips every rule; with the bare `probity` bin, `"onFailure": "block"` is the only protection.
 
 - **No verdict.** When Probity in any tree is killed by a signal, or exits with another status without printing a deny, `probity-claude` denies the call. The reason names the tree, the signal or status, and the end of Probity's stderr, and gives the command that shows the failure. An error in the wrapper itself is denied the same way.
+- **Stdout noise.** When a rule writes to stdout around Probity's response (a stray `console.log`), the host can't parse the output, so `probity-claude` finds the response in it, prints it alone, and moves the rest to stderr.
 - **A deadline.** The runs get 540 seconds from when the wrapper started, below Claude Code's 600-second default. Set `PROBITY_CLAUDE_TIMEOUT_S` to change it. Past the deadline the wrapper stops Probity and everything it started, and denies the call with a reason that says to retry it. A deny that one tree gave in time still stands.
 - **A hook `timeout`.** A project that sets a `timeout` on the hook must set `PROBITY_CLAUDE_TIMEOUT_S` below it, or Claude Code gives up on the hook first and lets the call through.
 - **Judges see the deadline.** Probity's children get it as `PROBITY_HOOK_DEADLINE_MS` (epoch milliseconds), so a judge chain can leave time for a fallback. When the host has already set an earlier one, as the Kiro shim does, that one is used and left as it is.
