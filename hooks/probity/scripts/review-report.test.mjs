@@ -85,11 +85,12 @@ test('should print the documented JSON shape', (t) => {
   assert.equal(status, 0, err)
   const json = JSON.parse(out)
   assert.deepEqual(Object.keys(json), [
-    'version', 'range', 'shallow', 'commits', 'malformedCommits', 'malformedFindingLines', 'reviewers', 'total', 'minClassCount', 'classes', 'recurringClasses', 'padding',
+    'version', 'range', 'shallow', 'commits', 'firstParentCommits', 'malformedCommits', 'malformedFindingLines', 'reviewers', 'total', 'minClassCount', 'classes', 'recurringClasses', 'padding',
   ])
   assert.equal(json.version, 1)
   assert.equal(json.range, null)
   assert.deepEqual(json.commits, { read: 4, withRecord: 2, withoutRecord: 1, malformed: 1 })
+  assert.equal(json.firstParentCommits, null)
   assert.deepEqual(json.malformedCommits, [{ commit: git('rev-parse', 'HEAD~1'), subject: 'Merge c' }])
   assert.deepEqual(json.recurringClasses, ['naming'])
   assert.deepEqual(json.classes[0].deferredTo, ['#7'])
@@ -141,7 +142,13 @@ test('should warn on stderr, in the text and in the JSON when the clone is shall
   assert.equal(text.status, 0, text.err)
   assert.match(text.err, /shallow clone/)
   assert.match(text.out, /Warning: this is a shallow clone/)
-  assert.equal(JSON.parse(report(clone, ['--format', 'json']).out).shallow, true)
+  const shallowJson = JSON.parse(report(clone, ['--format', 'json']).out)
+  assert.equal(shallowJson.shallow, true)
+  // A depth-1 clone cuts the merge's parents, so it reads no merges; the
+  // fix is full history, not --all-first-parent, so no squash-merge hint.
+  assert.equal(shallowJson.commits.read, 0)
+  assert.equal(shallowJson.firstParentCommits, null)
+  assert.doesNotMatch(text.out + text.err, /--all-first-parent/)
   assert.equal(JSON.parse(report(dir, ['--format', 'json']).out).shallow, false)
   const cut = report(clone, ['--range', 'HEAD~3..HEAD'])
   assert.equal(cut.status, 2)
@@ -176,4 +183,55 @@ test('should refuse a --range that git would read as an option, and a --root wit
   const res = spawnSync(TSX, [SCRIPT, '--root'], { encoding: 'utf8' })
   assert.equal(res.status, 2)
   assert.match(res.stderr, /--root needs a directory/)
+})
+
+// --- squash-merge hint (follow-up to #263) ----------------------------------------
+
+function squashed(t) {
+  const r = repo(t)
+  for (const name of ['a', 'b']) {
+    writeFileSync(join(r.dir, `${name}.txt`), `${name}\n`)
+    r.git('add', '.')
+    r.git('commit', '-q', '-m', `Squashed ${name}\n\nReviewed-by-agent: code-reviewer (ran, 1 finding, 1 fixed)`)
+  }
+  return r
+}
+
+const HINT = "Read no merge commits, but the branch's history has 2 commits. If pull requests here are squash-merged or rebase-merged, the review records are on those commits: rerun with --all-first-parent."
+
+test('should hint at --all-first-parent, on stderr, in the text and in the JSON, when a squash-merged range has no merges', (t) => {
+  const { dir, base } = squashed(t)
+  const text = report(dir, ['--range', `${base}..HEAD`])
+  assert.equal(text.status, 0, text.err)
+  assert.match(text.out, /^0 merges read/m)
+  assert.ok(text.out.split('\n').includes(HINT), text.out)
+  assert.ok(text.err.split('\n').includes(`warning: ${HINT}`), text.err)
+  const jsonRun = report(dir, ['--range', `${base}..HEAD`, '--format', 'json'])
+  assert.ok(jsonRun.err.split('\n').includes(`warning: ${HINT}`), jsonRun.err)
+  const json = JSON.parse(jsonRun.out)
+  assert.equal(json.commits.read, 0)
+  assert.equal(json.firstParentCommits, 2)
+})
+
+test('should read the squashed records with --all-first-parent, and give no hint', (t) => {
+  const { dir, base } = squashed(t)
+  const text = report(dir, ['--range', `${base}..HEAD`, '--all-first-parent'])
+  assert.equal(text.status, 0, text.err)
+  assert.match(text.out, /2 commits read: 2 with a review record/)
+  assert.doesNotMatch(text.out + text.err, /Read no merge commits/)
+  assert.equal(JSON.parse(report(dir, ['--range', `${base}..HEAD`, '--all-first-parent', '--format', 'json']).out).firstParentCommits, null)
+})
+
+test('should give no hint when merges were read or the range is empty', (t) => {
+  const { dir } = history(t)
+  const merged = report(dir)
+  assert.equal(merged.status, 0, merged.err)
+  assert.doesNotMatch(merged.out + merged.err, /Read no merge commits/)
+  assert.equal(JSON.parse(report(dir, ['--format', 'json']).out).firstParentCommits, null)
+  const empty = report(dir, ['--range', 'HEAD..HEAD'])
+  assert.equal(empty.status, 0, empty.err)
+  assert.match(empty.out, /^0 merges read/m)
+  assert.doesNotMatch(empty.out + empty.err, /Read no merge commits/)
+  assert.equal(JSON.parse(report(dir, ['--range', 'HEAD..HEAD', '--format', 'json']).out).firstParentCommits, 0)
+  assert.equal(JSON.parse(report(dir, ['--range', 'HEAD..HEAD', '--all-first-parent', '--format', 'json']).out).firstParentCommits, null)
 })
