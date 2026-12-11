@@ -90,6 +90,46 @@ export default { rules: [reviewedBlock({ files: ['ui/**', { glob: '!ui/**/*Scree
   assert.match(route(dir).stdout, /^code-reviewer\|.*obligation thin-rendering: renders only/m)
 })
 
+test('should show a routed reviewer\'s skip policy in text and json, and none for a route without one', (t) => {
+  const { dir, write } = repo(t)
+  write('probity.config.mjs', `
+export const review = {
+  routes: [
+    { agent: 'design-conformance-reviewer', why: 'UI sources changed', paths: ['ui/**'], skip: ['no-visual-change', 'no-design-source'] },
+    { agent: 'security-auditor', why: 'auth', paths: ['ui/auth/**'], skip: 'never' },
+    { agent: 'silent-failure-hunter', why: 'error handling', added: /runCatching/ },
+  ],
+}
+export default { rules: [] }
+`)
+  write('ui/auth/Login.kt', 'val a = runCatching { 1 }\n')
+  const text = route(dir)
+  assert.equal(text.status, 0, text.stderr)
+  assert.equal(
+    text.stdout,
+    'design-conformance-reviewer|UI sources changed|skip: no-visual-change, no-design-source\n' +
+      'security-auditor|auth|skip: never\n' +
+      'silent-failure-hunter|error handling\n',
+  )
+  const json = JSON.parse(route(dir, ['--format', 'json']).stdout)
+  assert.deepEqual(json.agents, [
+    { agent: 'design-conformance-reviewer', why: ['UI sources changed'], skip: ['no-visual-change', 'no-design-source'], triggers: ['ui/auth/Login.kt'] },
+    { agent: 'security-auditor', why: ['auth'], skip: 'never', triggers: ['ui/auth/Login.kt'] },
+    { agent: 'silent-failure-hunter', why: ['error handling'] },
+  ])
+})
+
+test('should exit 2 on a malformed skip policy, naming the route', (t) => {
+  const { dir, write } = repo(t)
+  write('probity.config.mjs', `
+export const review = { routes: [{ agent: 'design-conformance-reviewer', why: 'ui', paths: ['ui/**'], skip: [] }] }
+export default { rules: [] }
+`)
+  const res = route(dir)
+  assert.equal(res.status, 2)
+  assert.match(res.stderr, /Invalid review route for design-conformance-reviewer: an empty list would refuse every skip/)
+})
+
 test('should warn when review.root lies outside the repository (another worktree)', (t) => {
   const { dir, write } = repo(t)
   write('probity.config.mjs', `
