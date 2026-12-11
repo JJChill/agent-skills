@@ -392,6 +392,38 @@ test('should deny (fail safe) a routing error by default only when the config ro
   assert.equal((await countingRule({ record: { enforceForPaths: /^src\// } }, failing).judge()).kind, 'pass')
 })
 
+test('should name the cause and the remedies when a merge cannot be routed', async () => {
+  const failing = () => {
+    throw new Error('bad ref')
+  }
+  const routed = await countingRule({ routes: [SECURITY_ROUTE] }, failing).judge()
+  assert.match(
+    routed.reason ?? '',
+    /could not route the merge to check its reviewers \(bad ref\)\. If this is a shallow clone, fetch full history \(`git fetch --unshallow`\); or set `review\.record\.requireRoutedAgents: false` to stop checking routed reviewers\./,
+  )
+})
+
+test('should route a gh pr diff larger than 1 MiB', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'review-record-big-diff-'))
+  execFileSync('git', ['init', '-q'], { cwd: dir })
+  const bin = mkdtempSync(join(tmpdir(), 'review-record-gh-'))
+  const patch = join(bin, 'patch')
+  const big = Array.from({ length: 40_000 }, (_, i) => `+val line${i} = "${'x'.repeat(30)}"`).join('\n')
+  writeFileSync(patch, `diff --git a/src/app.kt b/src/app.kt\n--- a/src/app.kt\n+++ b/src/app.kt\n@@ -0,0 +1,40000 @@\n${big}\n`)
+  assert.ok(readFileSync(patch).length > 1024 * 1024)
+  writeFileSync(join(bin, 'gh'), `#!/bin/sh\ncat '${patch}'\n`, { mode: 0o755 })
+  const path = process.env.PATH
+  process.env.PATH = `${bin}:${path}`
+  t.after(() => {
+    process.env.PATH = path
+  })
+  const rule = requireReviewRecord({ routes: [{ agent: 'agent-skills:security-auditor', why: 'big', added: /line39999/ }] }, { git: fakeGit() })
+  const result = await rule(action(`cd ${dir} && gh pr merge 7 --merge --body ${VALID}`))
+  assert.equal(result.kind, 'violation')
+  assert.doesNotMatch(result.reason ?? '', /could not route/)
+  assert.match(result.reason ?? '', /security-auditor/)
+})
+
 test('should resolve requireRoutedAgents from the option, else from whether the config routes anything', () => {
   const cases: [ReviewConfig, boolean][] = [
     [{}, false],
