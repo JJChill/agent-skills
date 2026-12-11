@@ -187,3 +187,13 @@ test('should refuse an unfixed finding with no disposition when requireFindingDi
   const complete = check(dir, `${last}..HEAD`)
   assert.equal(complete.status, 0, complete.out)
 })
+
+test('should refuse a --range that git would read as an option, and a --root with no directory', (t) => {
+  const { dir } = repo(t)
+  const option = check(dir, '-n1')
+  assert.equal(option.status, 2, option.out)
+  assert.match(option.out, /--range must be <base>\.\.<head>/)
+  const res = spawnSync(TSX, [SCRIPT, '--range', 'HEAD~1..HEAD', '--root'], { encoding: 'utf8' })
+  assert.equal(res.status, 2)
+  assert.match(res.stderr, /--root needs a directory/)
+})

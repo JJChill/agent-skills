@@ -28,15 +28,16 @@ export function firstParentCommits(git: Git, range: string, all: boolean): strin
 
 export type CommitMessage = { commit: string; subject: string; message: string }
 
-/** Each commit's message, oldest first, read with one git call. */
+/**
+ * Each commit's message, oldest first, read with one git call. Fields and
+ * commits are separated by NUL (`-z`), the one byte a commit message
+ * cannot hold.
+ */
 export function firstParentMessages(git: Git, range: string, all: boolean): CommitMessage[] {
-  const out = git('log', '--format=%H%x1f%s%x1f%B%x1e', ...walk(range, all))
-  return out
-    .split('\x1e')
-    .map((entry) => entry.replace(/^\n+/, ''))
-    .filter(Boolean)
-    .map((entry) => {
-      const [commit, subject, message] = entry.split('\x1f')
-      return { commit: commit!, subject: subject!, message: message ?? '' }
-    })
+  const fields = git('log', '-z', '--format=%H%x00%s%x00%B', ...walk(range, all)).split('\0')
+  const commits: CommitMessage[] = []
+  for (let i = 0; i + 2 < fields.length; i += 3) {
+    commits.push({ commit: fields[i]!.trim(), subject: fields[i + 1]!, message: fields[i + 2]! })
+  }
+  return commits
 }
