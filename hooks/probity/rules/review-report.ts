@@ -228,14 +228,16 @@ export function squashMergeHint(report: ReviewReport, options: { allFirstParent?
   const commits = report.firstParentCommits
   if (options.allFirstParent || report.commits.read > 0 || commits === null || commits === 0) return null
   return (
-    `No merge commits in this range, but ${plural(commits, 'commit', 'commits')} on the first-parent line; ` +
-    'if this repository squash-merges or rebases, rerun with `--all-first-parent` to read them.'
+    `Read no merge commits, but the branch's history has ${plural(commits, 'commit', 'commits')}. ` +
+    'If pull requests here are squash-merged or rebase-merged, the review records are on ' +
+    `${commits === 1 ? 'that commit' : 'those commits'}: rerun with --all-first-parent.`
   )
 }
 
 export function reviewReportText(report: ReviewReport, options: { allFirstParent?: boolean } = {}): string {
   const { commits, total } = report
   const walked = options.allFirstParent ? 'commits' : 'merges'
+  const hint = squashMergeHint(report, options)
   const lines = [
     `Review records on the first-parent line, ${report.range ?? 'HEAD'} (${options.allFirstParent ? 'every commit' : 'merge commits only'})`,
     `${plural(commits.read, walked.slice(0, -1), walked)} read: ${count(commits.withRecord)} with a review record, ` +
@@ -243,7 +245,7 @@ export function reviewReportText(report: ReviewReport, options: { allFirstParent
       (commits.malformed > 0 ? ' (probity-review-record names the problems):' : ''),
     ...report.malformedCommits.slice(0, MALFORMED_LISTED).map(({ commit, subject }) => `  ${commit.slice(0, 10)} ${subject}`),
     ...(commits.malformed > MALFORMED_LISTED ? [`  and ${count(commits.malformed - MALFORMED_LISTED)} more`] : []),
-    ...[squashMergeHint(report, options)].filter((hint) => hint !== null),
+    ...(hint ? [hint] : []),
     ...(report.shallow
       ? ['Warning: this is a shallow clone, so history may be cut short; fetch full history (git fetch --unshallow) for a full report.']
       : []),
