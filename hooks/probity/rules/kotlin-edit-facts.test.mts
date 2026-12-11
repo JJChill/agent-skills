@@ -280,6 +280,17 @@ test('a new file, an unreadable file and unparsable source are judged', async ()
   assert.equal(await judged(PRODUCTION, STORE + '\n'.repeat(1024 * 1024), STORE), true)
 })
 
+test('thousands of comment openers reach the judge without parsing', async () => {
+  // Unclosed openers after a statement make the parser's time grow with
+  // their square: 20,000 of them took about ten seconds.
+  const before = 'package com.example\n\nval x = 1\n'
+  const openers = `${before}${'/* '.repeat(20000)}\n`
+  const started = performance.now()
+  assert.equal(await judged(PRODUCTION, before, openers), true)
+  assert.equal(await judged(PRODUCTION, openers, `${openers} `), true)
+  assert.ok(performance.now() - started < 1000, `took ${Math.round(performance.now() - started)} ms`)
+})
+
 test('an error inside the check falls through to the judge', async () => {
   const spy = judgeSpy()
   const rule = withMechanicalEditFastPath(spy.rule)
