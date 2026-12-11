@@ -10,7 +10,7 @@ import { createJiti } from 'jiti'
 
 import type { Config } from '@nizos/probity'
 
-import type { ReviewConfig } from '../rules/review-config.js'
+import { validateReviewConfig, type ReviewConfig } from '../rules/review-config.js'
 
 const jiti = createJiti(import.meta.url)
 
@@ -26,5 +26,6 @@ export async function loadReview(root: string, configPath?: string): Promise<Loa
   if (!module.review) {
     throw new Error(`${path} has no review settings. Add: export const review = reviewConfig({ … })`)
   }
+  validateReviewConfig(module.review)
   return { path, review: module.review, config: module.default }
 }
