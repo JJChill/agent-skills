@@ -68,10 +68,14 @@
  * Claude Code lets a call through when its hook exits with a status
  * other than 0 or 2, or runs past its timeout (issue #289). So a Probity
  * run that ends without a verdict (a signal, or another exit without a
- * deny) blocks the call, in any tree, and so does an error in the
- * wrapper itself. Output a rule wrote to stdout around Probity's
- * response, which the host could not parse, goes to stderr, and the
- * response alone to stdout. The runs get a deadline, PROBITY_CLAUDE_TIMEOUT_S
+ * deny) blocks the call, in any tree, and so does the wrapper itself
+ * failing: an error, an exit before it gave a verdict (13 for a config
+ * that never finishes loading, 1 for an error thrown from a callback),
+ * or still running 3 seconds past the deadline. A child that answered
+ * and exited keeps its verdict even when a process it started holds its
+ * pipe; that process is stopped. Output a rule wrote to stdout around
+ * Probity's deny, which the host could not parse, goes to stderr, and
+ * the deny alone to stdout. The runs get a deadline, PROBITY_CLAUDE_TIMEOUT_S
  * seconds after the wrapper started (default 540, below Claude Code's
  * 600), or an earlier PROBITY_HOOK_DEADLINE_MS from the host; past it
  * the wrapper stops each run's process tree and blocks the call.
@@ -96,6 +100,7 @@ import {
   realpathSync,
   rmSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs'
 import Module, { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -836,7 +841,8 @@ function probityRoot() {
   throw new Error('package root not found')
 }
 
-async function main() {
+/** The hook itself; `timing` is the runs' deadline from {@link runAsHook}. */
+async function main(timing) {
   const chunks = []
   for await (const chunk of process.stdin) chunks.push(chunk)
   const raw = Buffer.concat(chunks).toString('utf8')
@@ -905,7 +911,8 @@ async function main() {
   // first deny stands; otherwise workDir's answer does.
   const shellWritePaths = payload?.tool_name === 'Bash' ? await loadShellWritePaths() : null
   const dirs = [workDir, ...writtenTrees(payload, projectDir, workDir, shellWritePaths)]
-  const { deadline, started, fromHost, env: childEnv } = runDeadline(runEnv)
+  const { deadline, started, fromHost } = timing
+  const childEnv = fromHost ? runEnv : { ...runEnv, PROBITY_HOOK_DEADLINE_MS: String(deadline) }
   const handles = dirs.map((dir) => startProbity(probity.bin, args, dir, childEnv, judgedInput))
   const runs = (await runUntil(handles, deadline)).map((run) => ({ ...run, ...hookVerdict(run.stdout) }))
   cleanup()
@@ -951,16 +958,60 @@ export function wrapperFailureReason(error) {
   return `Probity: probity-claude failed before any rule judged this call, so it is blocked: ${message}`
 }
 
+/** How long after the runs' deadline the backstop ends a wrapper that is still running. */
+const BACKSTOP_MS = 3000
+
+/** Writes `response` to stdout at once: the process may end right after. */
+function writeNow(response) {
+  try {
+    writeSync(1, response)
+  } catch {
+    // Nowhere left to write.
+  }
+}
+
 /**
- * Runs `entry` as the hook. An error it throws would exit non-zero,
- * which Claude Code treats as "proceed", so it becomes a deny instead.
+ * Runs `entry` as the hook, with the runs' deadline ({@link runDeadline},
+ * computed once here). Every way the wrapper could end without a
+ * verdict, which Claude Code treats as "proceed", becomes a deny:
+ * - an error `entry` throws;
+ * - the process ending before `entry` finishes with a status other
+ *   than 0 or 2 (the deliberate exits): 13 for a top-level await that
+ *   never settles, such as a config that never finishes loading, or 1
+ *   for an error thrown from an event callback or a rejection nobody
+ *   handles;
+ * - `entry` still running {@link BACKSTOP_MS} after the deadline, an
+ *   asynchronous hang outside the runs. A synchronous loop holds the
+ *   event loop, so no timer can end it.
  */
 export async function runAsHook(entry) {
+  const timing = runDeadline(process.env)
+  const onExit = (code) => {
+    if (code === 0 || code === 2) return
+    const cause = code === 13 ? ' (a top-level await never settled: a config that never finishes loading, for example)' : ''
+    writeNow(denyResponse(wrapperFailureReason(`it ended with status ${code} before giving a verdict${cause}`)))
+    process.exitCode = 0
+  }
+  process.on('exit', onExit)
+  const backstop = setTimeout(() => {
+    let dir = 'this project'
+    try {
+      dir = process.cwd()
+    } catch {
+      // The working directory is gone.
+    }
+    writeNow(denyResponse(timeoutReason([dir], (timing.deadline - timing.started) / 1000, timing.fromHost)))
+    process.exit(0)
+  }, Math.max(0, timing.deadline + BACKSTOP_MS - Date.now()))
+  backstop.unref()
   try {
-    await entry()
+    await entry(timing)
   } catch (error) {
     process.stdout.write(denyResponse(wrapperFailureReason(error)))
     process.exitCode = 0
+  } finally {
+    clearTimeout(backstop)
+    process.off('exit', onExit)
   }
 }
 
