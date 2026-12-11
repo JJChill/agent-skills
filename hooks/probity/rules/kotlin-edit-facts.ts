@@ -60,6 +60,8 @@ type Scan = {
   imports: KotlinImport[]
   names: Set<string>
   literals: string[]
+  /** The whole text of every comment that mentions probity. */
+  markerComments: string[]
 }
 
 /**
@@ -87,7 +89,8 @@ export function kotlinEditFacts(
     codeOutsideImportsUnchanged: outsideUnchanged,
     importsAdded: multisetMinus(b.imports, a.imports),
     importsRemoved: multisetMinus(a.imports, b.imports),
-    probityMarkersChanged: !sameList(markerLines(before), markerLines(after)),
+    probityMarkersChanged:
+      !sameList(a.markerComments, b.markerComments) || !sameList(markerLines(before), markerLines(after)),
     usesName: (name) => uses(a, name) || uses(b, name),
   }
 }
@@ -113,6 +116,7 @@ function scan(parser: AstGrepModule, src: string): Scan | null {
   const imports: KotlinImport[] = []
   const names = new Set<string>()
   const literals: string[] = []
+  const markerComments: string[] = []
   let clean = true
   const visit = (node: AstGrepNode): void => {
     if (!clean) return
@@ -126,6 +130,8 @@ function scan(parser: AstGrepModule, src: string): Scan | null {
       // that isn't a well-formed comment means the parse can't be trusted.
       const text = node.text()
       if (!text.startsWith('//') && !(text.startsWith('/*') && text.endsWith('*/'))) clean = false
+      // Whole, because a marker can run across the lines of a block comment.
+      if (/probity/i.test(text)) markerComments.push(text)
       cuts.push(rangeOf(node))
       return
     }
@@ -133,6 +139,8 @@ function scan(parser: AstGrepModule, src: string): Scan | null {
       const directive = importOf(node)
       if (directive) imports.push(directive)
       else clean = false
+      // The comments the parser hangs on an import still count as comments.
+      for (const child of node.children()) if (COMMENTS.has(child.kind())) visit(child)
       cuts.push(rangeOf(node))
       return
     }
@@ -199,7 +207,7 @@ function scan(parser: AstGrepModule, src: string): Scan | null {
   })
   if (atoms.length > 0) addGap(`${between(atoms[atoms.length - 1]!.end, src.length)}\n`)
   if (line) lines.push(line)
-  return { lines, imports, names, literals }
+  return { lines, imports, names, literals, markerComments }
 }
 
 function rangeOf(node: AstGrepNode): { start: number; end: number } {

@@ -259,6 +259,16 @@ test('a write that touches a probity marker is left to the wrappers and the judg
   assert.equal(await judged(PRODUCTION, STORE, marked), true)
 })
 
+test('a probity marker split across a block comment is guarded too', async () => {
+  // The round-trip wrappers' marker patterns match across a line break.
+  const split = STORE.replace('    fun add(', '    /* probity:\n       mutation-probe */\n    fun add(')
+  assert.equal(await judged(PRODUCTION, split, split.replace('mutation-probe */', 'done */')), true)
+  assert.equal(await judged(PRODUCTION, split.replace('mutation-probe */', 'done */'), split), true)
+  // Right after the imports, where the grammar hangs a comment on the import.
+  const afterImports = STORE.replace('import kotlin.math.max\n\n', 'import kotlin.math.max\n\n/* probity:\n   mutation-probe */\n')
+  assert.equal(await judged(PRODUCTION, afterImports, afterImports.replace('mutation-probe */', 'done */')), true)
+})
+
 test('a new file, an unreadable file and unparsable source are judged', async () => {
   for (const before of [{ kind: 'absent' as const }, { kind: 'unknown' as const }]) {
     const spy = judgeSpy()
