@@ -70,6 +70,7 @@ import {
   requireGreenTestRun,
   withCharacterizationTest,
   withKotlinFastPath,
+  withMechanicalEditFastPath,
   withMutationProbe,
   withTelemetryFastPath,
   KOTLIN_FIXED_WAIT_PATTERNS,
@@ -436,18 +437,23 @@ export function kmpRuleEntries(root: string, options: KmpPresetOptions = {}): Ru
       // Telemetry-only additions (a complete logger.event/breadcrumb
       // line) pass deterministically — instrumentation demanded by the
       // adapter-observability rule must not be judged as unasserted
-      // behavior by the TDD gate.
+      // behavior by the TDD gate. So does a write that cannot add
+      // behaviour: comments or whitespace only, or whole lines removed
+      // from production code. It sits inside the marker wrappers, which
+      // must see a marker change first.
       rules: [
         withCharacterizationTest(
           withMutationProbe(
             withTelemetryFastPath(
-              withKotlinFastPath(
-                withExtractionUnderGreen(enforceKotlinTdd(), {
-                  ...kotlinGreenRunOptions(),
-                  unresolvedReferences: kotlinUnresolvedReferences,
-                  productionPattern: KOTLIN_PRODUCTION_SOURCE_PATTERN,
-                  testPattern: KOTLIN_TEST_SOURCE_PATTERN,
-                }),
+              withMechanicalEditFastPath(
+                withKotlinFastPath(
+                  withExtractionUnderGreen(enforceKotlinTdd(), {
+                    ...kotlinGreenRunOptions(),
+                    unresolvedReferences: kotlinUnresolvedReferences,
+                    productionPattern: KOTLIN_PRODUCTION_SOURCE_PATTERN,
+                    testPattern: KOTLIN_TEST_SOURCE_PATTERN,
+                  }),
+                ),
               ),
             ),
           ),

@@ -1,0 +1,316 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import type { Rule, RuleContext, RuleEntry, RuleResult } from '@nizos/probity'
+
+import { kmpRuleEntries } from '../presets/kmp.ts'
+import { kotlinRuleEntries } from '../presets/kotlin.ts'
+import { withMechanicalEditFastPath } from './kotlin.ts'
+import { kotlinEditFacts } from './mechanical-edit.ts'
+
+const PRODUCTION = '/repo/app/src/main/kotlin/com/example/Store.kt'
+const KMP_PRODUCTION = '/repo/sdk/core/src/commonMain/kotlin/com/example/Store.kt'
+const TEST = '/repo/app/src/test/kotlin/com/example/StoreTest.kt'
+
+const STORE = `package com.example
+
+import kotlin.math.max
+
+/**
+ * Keeps items in memory.
+ */
+class Store(private val items: MutableList<String> = mutableListOf()) {
+    // How many items it holds.
+    fun size(): Int = items.size
+
+    fun add(item: String) {
+        items.add(item)
+        println("added $item")
+    }
+
+    fun largest(a: Int, b: Int): Int = max(a, b)
+}
+`
+
+const STORE_TEST = `package com.example
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+class StoreTest {
+    @Test
+    fun counts() {
+        val store = Store()
+        store.add("a")
+        assertEquals(1, store.size())
+        assertEquals(2, store.largest(1, 2))
+    }
+}
+`
+
+/** A wrapped rule that fails the test if it is ever asked. */
+function judgeMustNotRun(): Rule {
+  return async () => assert.fail('the judge was asked about a mechanical write')
+}
+
+/** A wrapped rule that records that it was asked. */
+function judgeSpy() {
+  let calls = 0
+  return {
+    calls: () => calls,
+    rule: (async () => {
+      calls++
+      return { kind: 'violation', reason: 'judged' }
+    }) as Rule,
+  }
+}
+
+function readsAs(before: { kind: 'present'; content: string } | { kind: 'absent' } | { kind: 'unknown' }): RuleContext {
+  return { readFile: async () => before }
+}
+
+async function skipped(path: string, before: string, after: string): Promise<RuleResult> {
+  const rule = withMechanicalEditFastPath(judgeMustNotRun())
+  return rule({ kind: 'write', path, content: after }, readsAs({ kind: 'present', content: before }))
+}
+
+async function judged(path: string, before: string, after: string): Promise<boolean> {
+  const spy = judgeSpy()
+  const rule = withMechanicalEditFastPath(spy.rule)
+  await rule({ kind: 'write', path, content: after }, readsAs({ kind: 'present', content: before }))
+  return spy.calls() === 1
+}
+
+function assertMechanicalPass(result: RuleResult, message?: string): void {
+  assert.equal(result.kind, 'pass', message)
+  assert.deepEqual(result.kind === 'pass' ? result.notes : undefined, [{ kind: 'mechanical-edit' }], message)
+}
+
+test('an unchanged file passes without the judge', async () => {
+  assertMechanicalPass(await skipped(PRODUCTION, STORE, STORE))
+})
+
+test('comment-only edits pass without the judge', async () => {
+  const cases = {
+    'a KDoc edit': STORE.replace('Keeps items in memory.', 'Keeps items in memory, in the order added.'),
+    'a line comment turned into a block comment': STORE.replace(
+      '// How many items it holds.',
+      '/* How many items it holds. */',
+    ),
+    'a new comment line': STORE.replace('    fun add(', '    // Adds one.\n    fun add('),
+    'a removed comment': STORE.replace('    // How many items it holds.\n', ''),
+  }
+  for (const [name, after] of Object.entries(cases)) {
+    assertMechanicalPass(await skipped(PRODUCTION, STORE, after), name)
+  }
+})
+
+test('whitespace-only edits pass without the judge', async () => {
+  const reindented = STORE.replace(/^ {4}/gm, '\t')
+  const trailing = STORE.replace(/\n/g, '   \n')
+  assertMechanicalPass(await skipped(PRODUCTION, STORE, reindented))
+  assertMechanicalPass(await skipped(PRODUCTION, trailing, STORE))
+})
+
+test('comment and whitespace edits in a test file pass too', async () => {
+  const after = STORE_TEST.replace('    @Test', '    // The happy path.\n    @Test').replace(/^ {4}/gm, '  ')
+  assertMechanicalPass(await skipped(TEST, STORE_TEST, after))
+})
+
+test('a nested block comment is one comment', async () => {
+  const before = STORE.replace('    // How many items it holds.', '    /* How many /* nested */ items */')
+  const edited = before.replace('/* nested */', '/* still nested */')
+  assertMechanicalPass(await skipped(PRODUCTION, before, edited))
+  // Closing the outer comment early would turn its tail into code.
+  const opened = before.replace('/* nested */ items */', '*/ items */')
+  assert.equal(await judged(PRODUCTION, before, opened), true)
+})
+
+test('comment markers inside literals are code, so changing them is judged', async () => {
+  const withLiterals = STORE.replace(
+    '        println("added $item")',
+    '        println("added $item // to the list")\n' +
+      '        val raw = """keep /* this */ text"""\n' +
+      '        val tag = "tag: ${"// not a comment" + item}"',
+  )
+  for (const after of [
+    withLiterals.replace('// to the list', '// to the end'),
+    withLiterals.replace('/* this */', '/* that */'),
+    withLiterals.replace('// not a comment', '// changed'),
+  ]) {
+    // Read cleanly, and read as a code change, not as an unparsable file.
+    const facts = kotlinEditFacts(withLiterals, after)
+    assert.ok(facts)
+    assert.equal(facts.codeUnchanged, false)
+    assert.equal(await judged(PRODUCTION, withLiterals, after), true)
+  }
+})
+
+test('a changed character literal or string delimiter is judged', async () => {
+  // The parser keeps neither a character's value nor a string's quotes
+  // as separate tokens, so literals must be compared whole.
+  const before = STORE.replace('println("added $item")', "println(\"added $item\" + '.')")
+  assert.equal(await judged(PRODUCTION, before, before.replace("'.'", "'!'")), true)
+  assert.equal(await judged(PRODUCTION, before, before.replace('"added $item"', '"""added $item"""')), true)
+})
+
+test('whitespace inside a string literal is code', async () => {
+  const before = STORE.replace('"added $item"', '"""\n            added $item\n        """')
+  const reindented = before.replace('            added', '        added')
+  assert.equal(await judged(PRODUCTION, before, reindented), true)
+})
+
+test('joining two lines is judged, since Kotlin ends statements at line breaks', async () => {
+  const before = STORE.replace('fun size(): Int = items.size', 'fun size(): Int = items\n        .size')
+  assert.equal(await judged(PRODUCTION, before, STORE), true)
+})
+
+test('a code line added beside a comment change is judged', async () => {
+  const after = STORE.replace('Keeps items in memory.', 'Keeps items.').replace(
+    '        items.add(item)',
+    '        items.add(item)\n        items.add(item)',
+  )
+  assert.equal(await judged(PRODUCTION, STORE, after), true)
+})
+
+test('whole code lines removed from production pass without the judge', async () => {
+  const after = STORE.replace('        println("added $item")\n', '')
+  assertMechanicalPass(await skipped(PRODUCTION, STORE, after))
+  assertMechanicalPass(await skipped(KMP_PRODUCTION, STORE, after))
+  const withoutFunction = STORE.replace('\n    fun largest(a: Int, b: Int): Int = max(a, b)\n', '\n')
+  assertMechanicalPass(await skipped(PRODUCTION, STORE, withoutFunction))
+})
+
+test('the same deletion in a test source set is judged', async () => {
+  const after = STORE_TEST.replace('        assertEquals(2, store.largest(1, 2))\n', '')
+  assert.equal(await judged(TEST, STORE_TEST, after), true)
+  for (const path of [
+    '/repo/sdk/core/src/commonTest/kotlin/StoreTest.kt',
+    '/repo/app/src/androidTest/java/StoreTest.kt',
+    '/repo/app/src/main/kotlin/StoreTest.kt',
+    '/repo/app/src/main/kotlin/StoreFake.kt',
+    '/repo/app/src/testFixtures/kotlin/Store.kt',
+    '/repo/build-logic/Store.kt',
+  ]) {
+    const deleted = STORE.replace('        println("added $item")\n', '')
+    assert.equal(await judged(path, STORE, deleted), true, path)
+  }
+})
+
+test('a deletion that also changes a remaining line is judged', async () => {
+  const after = STORE.replace('        println("added $item")\n', '').replace('items.add(item)', 'items.add(item.trim())')
+  assert.equal(await judged(PRODUCTION, STORE, after), true)
+})
+
+test('removing comment delimiters that hid code is judged', async () => {
+  const before = STORE.replace('    fun largest', '    /*\n    fun hidden(): Int = 0\n    */\n    fun largest')
+  const after = before.replace('    /*\n', '').replace('    */\n', '')
+  assert.equal(await judged(PRODUCTION, before, after), true)
+})
+
+test('a write that touches a probity marker is left to the wrappers and the judge', async () => {
+  const marked = STORE.replace('    fun add(', '    // probity: mutation-probe\n    fun add(')
+  assert.equal(await judged(PRODUCTION, marked, STORE), true)
+  assert.equal(await judged(PRODUCTION, STORE, marked), true)
+})
+
+test('a new file, an unreadable file and unparsable source are judged', async () => {
+  for (const before of [{ kind: 'absent' as const }, { kind: 'unknown' as const }]) {
+    const spy = judgeSpy()
+    await withMechanicalEditFastPath(spy.rule)({ kind: 'write', path: PRODUCTION, content: STORE }, readsAs(before))
+    assert.equal(spy.calls(), 1, before.kind)
+  }
+  const broken = STORE.replace('fun size(): Int = items.size', 'fun size(: Int = items.size')
+  assert.equal(await judged(PRODUCTION, broken, broken.replace('// How many', '// How many more')), true)
+  assert.equal(await judged(PRODUCTION, STORE + '\n'.repeat(1024 * 1024), STORE), true)
+})
+
+test('an error inside the check falls through to the judge', async () => {
+  const spy = judgeSpy()
+  const rule = withMechanicalEditFastPath(spy.rule)
+  const ctx = { readFile: async () => ({ kind: 'present', content: 42 }) } as unknown as RuleContext
+  const result = await rule({ kind: 'write', path: PRODUCTION, content: STORE }, ctx)
+  assert.equal(result.kind, 'violation')
+  assert.equal(spy.calls(), 1)
+})
+
+test('only Kotlin files are considered', async () => {
+  assert.equal(await judged('/repo/app/src/main/java/Store.java', STORE, STORE), true)
+})
+
+// The presets: the wrapper sits inside the marker wrappers.
+
+const presets = [
+  ['KMP', kmpRuleEntries, KMP_PRODUCTION, '/repo/sdk/core/src/commonTest/kotlin/com/example/StoreTest.kt'],
+  ['classic Kotlin', kotlinRuleEntries, PRODUCTION, TEST],
+] as const
+
+function tddRule(entries: RuleEntry[], preset: string): Rule {
+  for (const entry of entries) {
+    if (typeof entry === 'function') continue
+    const rule = entry.rules.find((candidate) => candidate.name.includes('enforceTdd'))
+    if (rule) return rule
+  }
+  assert.fail(`${preset} preset should expose a TDD rule`)
+}
+
+function presetContext(before: string) {
+  let calls = 0
+  const ctx: RuleContext = {
+    readFile: async () => ({ kind: 'present', content: before }),
+    rawHistory: async () => [],
+    history: async () => [],
+    agent: {
+      reason: async () => {
+        calls++
+        return { kind: 'violation', reason: 'No failing test drives this.' }
+      },
+    },
+  }
+  return { ctx, judgeCalls: () => calls }
+}
+
+for (const [preset, factory, productionPath, testPath] of presets) {
+  const rule = tddRule(factory('/repo'), preset)
+
+  test(`${preset}: a comment-only write passes without the judge`, async () => {
+    const { ctx, judgeCalls } = presetContext(STORE)
+    const result = await rule(
+      { kind: 'write', path: productionPath, content: STORE.replace('Keeps items', 'Holds items') },
+      ctx,
+    )
+    assertMechanicalPass(result)
+    assert.equal(judgeCalls(), 0)
+  })
+
+  test(`${preset}: a behaviour change still reaches the judge`, async () => {
+    const { ctx, judgeCalls } = presetContext(STORE)
+    const result = await rule(
+      { kind: 'write', path: productionPath, content: STORE.replace('items.size', 'items.size + 1') },
+      ctx,
+    )
+    assert.equal(result.kind, 'violation')
+    assert.equal(judgeCalls(), 1)
+  })
+
+  test(`${preset}: removing a characterization marker still meets the characterization check`, async () => {
+    const marked = STORE_TEST.replace('    @Test', '    // probity: characterization\n    @Test')
+    const { ctx, judgeCalls } = presetContext(marked)
+    const result = await rule({ kind: 'write', path: testPath, content: STORE_TEST }, ctx)
+    assert.equal(result.kind, 'violation')
+    assert.match(result.kind === 'violation' ? result.reason : '', /counts/)
+    assert.equal(judgeCalls(), 0)
+  })
+
+  test(`${preset}: a comment edit in a marked test is the characterization wrapper's pass`, async () => {
+    const marked = STORE_TEST.replace('    @Test', '    // probity: characterization\n    @Test')
+    const { ctx, judgeCalls } = presetContext(marked)
+    const result = await rule(
+      { kind: 'write', path: testPath, content: marked.replace('class StoreTest {', '// Store checks.\nclass StoreTest {') },
+      ctx,
+    )
+    assert.equal(result.kind, 'pass')
+    assert.deepEqual(result.kind === 'pass' ? result.notes : undefined, [{ kind: 'characterization' }])
+    assert.equal(judgeCalls(), 0)
+  })
+}
