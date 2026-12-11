@@ -8,6 +8,7 @@ Back to the [overview](../../PROBITY.md).
 - [Adapters only an app can exercise (`harnessGlobs`)](#adapters-only-an-app-can-exercise-harnessglobs)
 - [Vendor adapters only a live session can exercise (`vendorAdapterGlobs`)](#vendor-adapters-only-a-live-session-can-exercise-vendoradapterglobs)
 - [Review record (`requireReviewRecord`)](#review-record-requirereviewrecord)
+- [Review report (`probity-review-report`)](#review-report-probity-review-report)
 - [Review routing (`probity-review-route`)](#review-routing-probity-review-route)
 - [Review obligations (TDD exemptions that name a reviewer)](#review-obligations-tdd-exemptions-that-name-a-reviewer)
 - [Driving adapters by project layout (`drivingAdapterGlobs`)](#driving-adapters-by-project-layout-drivingadapterglobs)
@@ -116,11 +117,20 @@ Review-finding: code-reviewer nit rejected: matches the formatter the project al
 
 - **Tallies** are `<count> <severity>` pairs joined by `, `, with severities `critical`, `required`, `optional`, `nit` and `fyi` (code-review-and-quality, Step 4). They must sum to the finding count. With tallies, the fixed count follows a `;`. Tallies are checked whenever a line has them, with the option on or off.
 - **`Review-finding: <agent> <severity> deferred <issue>`** names an issue as `#123`, `group/repo#123` (nested groups too), a merge request `group/repo!123`, a tracker key `PROJ-123` or an `http(s)` URL, with nothing after it. **`Review-finding: <agent> <severity> rejected: <reason>`** needs a space and a reason after `rejected:`. A plugin-prefixed agent is matched by its bare name.
+- **Classes.** A kebab-case class may follow the severity after a `/`, naming the kind of finding so that [`probity-review-report`](#review-report-probity-review-report) can find the kinds that recur: `Review-finding: code-reviewer optional/error-handling deferred #412`. A line without a class means what it always did. To class a finding that was fixed, write `Review-finding: <agent> <severity>/<class> fixed`, with nothing after `fixed`. A fixed line must name a class, because without one the fixed count already says everything it would. Fixed lines are optional and don't count toward the lines needed for unfixed findings.
+
+  ```
+  Reviewed-by-agent: code-reviewer (ran, 3 findings: 1 required, 2 optional; 2 fixed)
+  Review-finding: code-reviewer required/missing-test fixed
+  Review-finding: code-reviewer optional/error-handling fixed
+  Review-finding: code-reviewer optional/error-handling deferred #412
+  ```
 - **With the option on,** the gate and `probity-review-record` refuse a record when:
   - a reviewer that ran with findings has no tallies;
   - a reviewer with N findings, M fixed and F tallied as `fyi` doesn't have exactly N − M − F well-formed `Review-finding:` lines, or M is more than N − F;
-  - more unfixed findings of a severity are listed than its tally counts;
-  - a `Review-finding:` line is malformed, names a reviewer that has no line or was skipped, has severity `fyi` (FYI notes need no disposition), or defers a `critical` finding (a critical finding blocks the merge: fix it, or reject it with a reason if the reviewer was wrong).
+  - more lines of a severity, fixed and unfixed together, are listed than its tally counts;
+  - a reviewer has more `fixed` lines than its fixed count M;
+  - a `Review-finding:` line is malformed (a class that isn't kebab-case, a `fixed` line with no class or with text after it), names a reviewer that has no line or was skipped, has severity `fyi` (FYI notes need no disposition, and are never fixed), or defers a `critical` finding (a critical finding blocks the merge: fix it, or reject it with a reason if the reviewer was wrong).
 
   The message names the reviewer and the counts.
 - **With it off** (the default), `Review-finding:` lines are not judged, so every record that was valid before stays valid.
@@ -129,6 +139,36 @@ Review-finding: code-reviewer nit rejected: matches the formatter the project al
 ```ts
 export const review = reviewConfig({ record: { enforceForPaths: CODE, requireFindingDispositions: true } })
 ```
+
+## Review report (`probity-review-report`)
+
+How often each reviewer runs, how many findings it raises and fixes, and what happens to the rest is only visible across many merges ([#263](https://github.com/JJChill/agent-skills/issues/263)). The report reads the review records in a branch's history and prints those numbers. It needs no config file and makes no model calls.
+
+```
+npx probity-review-report [--range <base>..<head>] [--format text|json] [--min-class-count <n>] [--all-first-parent] [--root <dir>]
+```
+
+- **Which commits.** The merge commits on the first-parent line of `--range`, the same walk as `probity-review-record`, or every first-parent commit with `--all-first-parent`. With no range, the whole first-parent history of `HEAD`. A commit with no record, or with a malformed one, is counted and skipped; the report never fails on what it finds. It exits 2 on a usage or git error.
+- **Per reviewer and in total:** runs, skips, findings, fixed, the fix rate, and the runs with zero findings and their share of all runs.
+- **Findings by severity**, from the tallies. Findings on reviewer lines without tallies go in a *no severity recorded* column, so older history is counted, not dropped.
+- **Findings not fixed:** deferred, rejected, FYI (which need no line), and *no disposition recorded*, the remainder that no line accounts for. A sentence under the table gives that remainder as a share of all findings not fixed. Malformed `Review-finding:` lines in an otherwise valid record are counted there too.
+- **Finding classes:** each class's findings, fixed and not fixed, per reviewer, most frequent first, with the issues deferred ones went to. Classes seen at least `--min-class-count` times (default 3) are listed under a heading that says they recur and may each deserve a rule.
+- **No clean run.** A reviewer with at least 20 runs (`PADDING_MIN_RUNS` in `rules/review-report.ts`) and none with zero findings is named in one sentence with its run count. A clean change is a valid review result, so a reviewer that never reports one is worth a look.
+
+`--format json` prints the same numbers as one object, `version: 1`:
+
+| Field | Holds |
+|---|---|
+| `range` | the `--range` given, or `null` for the whole history of `HEAD` |
+| `commits` | `{ read, withRecord, withoutRecord, malformed }` |
+| `malformedCommits` | `[{ commit, subject }]` for each malformed record |
+| `malformedFindingLines` | malformed `Review-finding:` lines in valid records |
+| `reviewers`, `total` | per reviewer, and summed: `{ agent, runs, skips, findings, fixed, fixRate, cleanRuns, cleanRunShare, bySeverity, notFixed }`. `fixRate` and `cleanRunShare` are fractions, or `null` with nothing to divide by. `bySeverity` has `critical`, `required`, `optional`, `nit`, `fyi` and `unrecorded`; `notFixed` has `total`, `deferred`, `rejected`, `fyi` and `noDisposition` |
+| `minClassCount`, `recurringClasses` | the threshold, and the classes at or above it |
+| `classes` | `[{ class, findings, fixed, notFixed, byReviewer: { <agent>: { fixed, notFixed } }, deferredTo }]`, most frequent first |
+| `padding` | `[{ agent, runs }]` for each reviewer with no clean run in at least 20 |
+
+`summarizeReviewRecords` and `reviewReportText` in `rules/review-report.ts` build the same report from parsed records, for a project that reads its records another way.
 
 ## Review routing (`probity-review-route`)
 
