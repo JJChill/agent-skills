@@ -10,13 +10,15 @@ Specialist personas that play a single role with a single perspective. Each pers
 | [observability-coverage-auditor](../agents/observability-coverage-auditor.md) | Observability Engineer | Whether a change keeps integration points diagnosable: telemetry gaps and field hygiene (no secrets/PII) |
 | [product-owner-proxy](../agents/product-owner-proxy.md) | Product Owner Stand-in | Source-cited value/priority/scope rulings when no human owner is available; product seat in event storming and release slicing |
 | [security-auditor](../agents/security-auditor.md) | Security Engineer | Vulnerability detection, OWASP-style audit |
-| [test-engineer](../agents/test-engineer.md) | QA Engineer | Test strategy, coverage analysis, Prove-It pattern |
+| [test-engineer](../agents/test-engineer.md) | QA Engineer | Writing and designing tests, coverage analysis on request, Prove-It tests for bugs; testing seat in three-amigos sessions |
 | [web-performance-auditor](../agents/web-performance-auditor.md) | Web Performance Engineer | Core Web Vitals audit, loading/rendering/network analysis |
 | [accessibility-auditor](../agents/accessibility-auditor.md) | Accessibility Engineer | WCAG 2.2 AA conformance audit, keyboard and screen reader review, contrast |
 
 ## Reviewers and stand-ins
 
-Seven personas are reviewers: `code-reviewer`, `security-auditor`, `test-engineer`, `design-conformance-reviewer`, `observability-coverage-auditor`, `web-performance-auditor` and `accessibility-auditor`. They examine a change before merge, and each one appears in the review record (`code-review-and-quality`, Step 6) as ran or skipped with a reason. When a project has no review router, whoever writes the record decides from the diff which of them to consider; the **Invoke directly when** line in each reviewer's Composition block says when it runs.
+Six personas are reviewers: `code-reviewer`, `security-auditor`, `design-conformance-reviewer`, `observability-coverage-auditor`, `web-performance-auditor` and `accessibility-auditor`. They examine a change before merge, and each one appears in the review record (`code-review-and-quality`, Step 6) as ran or skipped with a reason. When a project has no review router, whoever writes the record decides from the diff which of them to consider; the **Invoke directly when** line in each reviewer's Composition block says when it runs.
+
+`test-engineer` is not a reviewer. It writes and designs tests when asked and takes the testing seat in the three-amigos sessions of `specification-by-example`. Test gaps in a change are `code-reviewer`'s to find: it reviews the tests first (`code-review-and-quality`, Step 2) and reports missing tests, weak tests and untested edge cases. `test-engineer` is never listed in a review record.
 
 The two proxies, `domain-expert-proxy` and `product-owner-proxy`, are not reviewers. They stand in for people who are absent during discovery and specification, mostly before code exists:
 
@@ -54,12 +56,12 @@ Pick this when there's a repeatable workflow you'd otherwise re-explain every ti
 - `/webperf` → wraps `web-performance-auditor` for performance-focused audits on web apps
 - `/a11y` → wraps `accessibility-auditor` for WCAG 2.2 AA audits
 
-`/review` and `/test` are not persona wrappers. They run the `code-review-and-quality` and `test-driven-development` skills in the main session, where the conversation's context is. To get `code-reviewer` or `test-engineer` in a fresh context, invoke the persona directly or run `/ship`.
+`/review` and `/test` are not persona wrappers. They run the `code-review-and-quality` and `test-driven-development` skills in the main session, where the conversation's context is. To get `code-reviewer` in a fresh context, invoke it directly or run `/ship`. To get `test-engineer` in a fresh context, invoke it directly.
 
 ### Slash command (orchestrator — fan-out)
 Pick this only when **independent** investigations can run in parallel and produce reports that a single agent then merges.
 
-- `/ship` → fans out to `code-reviewer` + `security-auditor` + `test-engineer` in parallel, then synthesizes their reports into a go/no-go decision
+- `/ship` → fans out to `code-reviewer` + `security-auditor` in parallel, then synthesizes their reports into a go/no-go decision. `code-reviewer`'s report covers the tests
 - A three-amigos example session (see the `specification-by-example` skill) → fans out to `domain-expert-proxy` + `code-reviewer` + `test-engineer`, each reviewing the candidate examples independently, then merges rulings, probes, and open questions
 - An event-storming working group (see the `event-storming` skill) → fans out to `domain-expert-proxy` + `product-owner-proxy` + `code-reviewer` over the emerging map; persona output stays candidate until humans confirm
 
@@ -81,9 +83,8 @@ Is the work a single perspective on a single artifact?
 
 ```
 /ship
-  ├── (parallel) code-reviewer    → review report
-  ├── (parallel) security-auditor → audit report
-  └── (parallel) test-engineer    → coverage report
+  ├── (parallel) code-reviewer    → review report (tests first, then five axes)
+  └── (parallel) security-auditor → audit report
                   ↓
         merge phase (main agent)
                   ↓
