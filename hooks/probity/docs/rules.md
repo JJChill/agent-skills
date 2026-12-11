@@ -32,7 +32,7 @@ Probity's built-in; `enforceJsTdd()` in the JS preset, `enforceKotlinTdd()` in t
 
 - **AI-validated:** every production write must address an observed failing test, minimally.
 - Refactor debts block the next red.
-- The Kotlin specifics (fast path, extraction under green, `TODO()` reds) are in the [Kotlin presets page](presets/kotlin.md#the-kotlin-tdd-gate).
+- The Kotlin specifics (fast paths, extraction under green, `TODO()` reds) are in the [Kotlin presets page](presets/kotlin.md#the-kotlin-tdd-gate).
 
 ## `forbidContentPattern(KNOWN_INFRASTRUCTURE_IMPORTS)`
 

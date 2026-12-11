@@ -9,6 +9,7 @@ import {
 } from './gates.js'
 import { splitTopLevelCommands } from './commit-target.js'
 import { loadKotlinAstGrep, type AstGrepModule, type AstGrepNode } from './kotlin-parser.js'
+import { kotlinEditFacts, type KotlinEditFacts } from './mechanical-edit.js'
 import type { ApiDumpFormat, ExportLanguage } from './ports-and-adapters.js'
 
 /**
@@ -1055,6 +1056,76 @@ export function withTelemetryFastPath(
   }
   Object.defineProperty(wrapped, 'name', {
     value: `telemetryFastPath(${rule.name || 'rule'})`,
+  })
+  return wrapped
+}
+
+/** A file name that reads as test code, wherever it sits. */
+const TEST_LIKE_FILE_NAME = /(?:Tests?|Spec|Fakes?|Fixtures?)\.kts?$/
+
+/**
+ * Only a path in a production source set (`src/main`, `src/<target>Main`)
+ * that no test pattern matches counts as production: a path the rule
+ * can't place is treated as test code.
+ */
+function isKotlinProductionPath(path: string): boolean {
+  return (
+    KOTLIN_PRODUCTION_SOURCE_PATTERN.test(path) &&
+    !KOTLIN_TEST_SOURCE_PATTERN.test(path) &&
+    !KOTLIN_TEST_FILE_PATTERN.test(path) &&
+    !TEST_LIKE_FILE_NAME.test(path)
+  )
+}
+
+/** Whether the TDD judge has nothing to decide about this write. */
+function tddNeedsNoJudge(path: string, facts: KotlinEditFacts): boolean {
+  // A marker turns a deliberate break or a born-green test on or off;
+  // its round-trip wrappers and the judge must see that.
+  if (facts.probityMarkersChanged || !facts.importsUnchanged) return false
+  if (facts.unchanged || facts.codeUnchanged) return true
+  // Deleting code never needs a failing test, but deleting from a test
+  // can weaken a red test, which the judge must see.
+  return (facts.removedCodeLines ?? 0) > 0 && isKotlinProductionPath(path)
+}
+
+/**
+ * Deterministic pass for a Kotlin write that cannot add behaviour,
+ * decided on the whole file before and after with the Kotlin parser
+ * ({@link kotlinEditFacts}): a write that leaves the file as it is,
+ * changes only comments or whitespace, or only removes whole code lines
+ * from a production source file. It passes with a `mechanical-edit`
+ * note and no judge call. Anything else, a new file, an unreadable or
+ * oversized one, source the parser can't read cleanly, or an error in
+ * the check itself, goes to the wrapped rule.
+ *
+ * Wrap it inside the characterization and mutation-probe wrappers:
+ * they read their markers first, and this pass leaves any write that
+ * touches a `probity:` marker to them and the judge.
+ */
+export function withMechanicalEditFastPath(rule: Rule): Rule {
+  const wrapped = async function mechanicalEditFastPath(
+    action: Action,
+    ctx?: RuleContext,
+  ): Promise<RuleResult> {
+    if (action.kind !== 'write' || !/\.kts?$/.test(action.path)) {
+      return rule(action, ctx)
+    }
+    let skip = false
+    try {
+      const before = await ctx?.readFile?.(action.path)
+      if (before?.kind === 'present') {
+        const facts = kotlinEditFacts(before.content, action.content)
+        skip = facts !== null && tddNeedsNoJudge(action.path, facts)
+      }
+    } catch {
+      // Fail closed: a check that breaks must never pass a write.
+      skip = false
+    }
+    if (skip) return { kind: 'pass', notes: [{ kind: 'mechanical-edit' }] }
+    return rule(action, ctx)
+  }
+  Object.defineProperty(wrapped, 'name', {
+    value: `mechanicalEditFastPath(${rule.name || 'rule'})`,
   })
   return wrapped
 }

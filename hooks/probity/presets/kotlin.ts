@@ -45,6 +45,7 @@ import {
   requireGreenTestRun,
   withCharacterizationTest,
   withKotlinFastPath,
+  withMechanicalEditFastPath,
   withMutationProbe,
   withTelemetryFastPath,
   KOTLIN_FIXED_WAIT_PATTERNS,
@@ -314,18 +315,23 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
     {
       files: tddFiles,
       // Telemetry-only additions pass deterministically — see the
-      // KMP preset's note on the TDD/observability tension.
+      // KMP preset's note on the TDD/observability tension. So does a
+      // write that cannot add behaviour (comments or whitespace only,
+      // or whole lines removed from production code), inside the
+      // marker wrappers, which must see a marker change first.
       rules: [
         withCharacterizationTest(
           withMutationProbe(
             withTelemetryFastPath(
-              withKotlinFastPath(
-                withExtractionUnderGreen(enforceKotlinTdd(), {
-                  ...kotlinGreenRunOptions(options.commitCommand ?? GRADLE_TEST_COMMAND),
-                  unresolvedReferences: kotlinUnresolvedReferences,
-                  productionPattern: KOTLIN_PRODUCTION_SOURCE_PATTERN,
-                  testPattern: KOTLIN_TEST_SOURCE_PATTERN,
-                }),
+              withMechanicalEditFastPath(
+                withKotlinFastPath(
+                  withExtractionUnderGreen(enforceKotlinTdd(), {
+                    ...kotlinGreenRunOptions(options.commitCommand ?? GRADLE_TEST_COMMAND),
+                    unresolvedReferences: kotlinUnresolvedReferences,
+                    productionPattern: KOTLIN_PRODUCTION_SOURCE_PATTERN,
+                    testPattern: KOTLIN_TEST_SOURCE_PATTERN,
+                  }),
+                ),
               ),
             ),
           ),
