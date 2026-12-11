@@ -1046,3 +1046,27 @@ test('runAsHook leaves no exit listener behind once the entry finishes (#289)', 
   await runAsHook(async () => {})
   assert.equal(process.listenerCount('exit'), before)
 })
+
+// Issue #289, review: reading noisy stdout must stay linear, or a long
+// enough log holds the wrapper past the host's timeout.
+const UNCLOSED = '{"hookSpecificOutput":['.repeat(20_000)
+
+test('hookVerdict reads hundreds of KiB of unclosed response starts quickly, on one line or many (#289)', async () => {
+  const { hookVerdict } = await import('./probity-claude.mjs')
+  const deny = NOISY_DENY('after the starts')
+  for (const noise of [UNCLOSED, UNCLOSED.replaceAll('[', '[\n'), '{"hookSpecificOutput":'.repeat(20_000)]) {
+    const started = performance.now()
+    assert.deepEqual(hookVerdict(noise), { stdout: noise, noise: '' })
+    assert.equal(hookVerdict(`${noise}${deny}`).stdout, deny)
+    assert.equal(hookVerdict(`${noise}\n${deny}`).stdout, deny)
+    assert.ok(performance.now() - started < 1000, `took ${Math.round(performance.now() - started)} ms`)
+  }
+})
+
+test('the wrapper reads hundreds of KiB of unclosed response starts well within its deadline (#289)', (t) => {
+  const dir = ruleProject(t, `await new Promise((done) => process.stdout.write(${JSON.stringify(UNCLOSED)}, done)); return { kind: 'pass' }`)
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, UNCLOSED)
+  assert.ok(res.ms < 4000, `took ${res.ms} ms`)
+})
