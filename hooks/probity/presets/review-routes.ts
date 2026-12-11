@@ -7,29 +7,32 @@
  *
  *   export const review = reviewConfig({
  *     routes: [...presetReviewRoutes('kotlin', OPTIONS), ...own],
- *     fallback: ['agent-skills:code-reviewer'],
+ *     always: ['agent-skills:code-reviewer'],
  *   })
  *
- * `code-reviewer` is not routed here: it belongs in `fallback`.
+ * `code-reviewer` is not routed here.
  */
-import type { JsPresetOptions } from '../presets/js.js'
-import type { KmpPresetOptions } from '../presets/kmp.js'
-import type { KotlinPresetOptions } from '../presets/kotlin.js'
-import type { SwiftPresetOptions } from '../presets/swift.js'
-import {
-  JS_DRIVING_ADAPTER_GLOBS,
-  KMP_ADAPTER_GLOBS,
-  KOTLIN_ADAPTER_GLOBS,
-  SWIFT_ADAPTER_GLOBS,
-} from '../presets/default-globs.js'
-import type { ReviewRoute } from './review-config.js'
+import type { ReviewRoute } from '../rules/review-config.js'
+import type { Globs } from '../rules/scoping.js'
+import { JS_DRIVING_ADAPTER_GLOBS, KMP_ADAPTER_GLOBS, KOTLIN_ADAPTER_GLOBS, SWIFT_ADAPTER_GLOBS } from './default-globs.js'
+import type { JsPresetOptions } from './js.js'
+import type { KmpPresetOptions } from './kmp.js'
+import type { KotlinPresetOptions } from './kotlin.js'
+import type { SwiftPresetOptions } from './swift.js'
 
-export type ReviewRoutesPreset = 'js' | 'kotlin' | 'kmp' | 'swift'
+/** Each preset's options type, by the name `presetReviewRoutes` takes. */
+export type PresetOptions = {
+  js: JsPresetOptions
+  kotlin: KotlinPresetOptions
+  kmp: KmpPresetOptions
+  swift: SwiftPresetOptions
+}
+export type ReviewRoutesPreset = keyof PresetOptions
 
-export const DESIGN_REVIEWER = 'agent-skills:design-conformance-reviewer'
-export const OBSERVABILITY_REVIEWER = 'agent-skills:observability-coverage-auditor'
+const DESIGN_REVIEWER = 'agent-skills:design-conformance-reviewer'
+const OBSERVABILITY_REVIEWER = 'agent-skills:observability-coverage-auditor'
 /** The skips the design route accepts: nothing visible changed, or there is no design to check against. */
-export const DESIGN_SKIP_KEYS = ['no-visual-change', 'no-design-source']
+const DESIGN_SKIP_KEYS = ['no-visual-change', 'no-design-source']
 
 /** Stylesheets and static assets under `src/`. */
 const JS_UI_RESOURCES = ['src/**/*.{css,scss,sass,less}', 'src/assets/**']
@@ -42,10 +45,13 @@ const ANDROID_UI_RESOURCES = [
 const COMPOSE_UI_RESOURCES = ['**/src/*Main/composeResources/{drawable,font}*/**']
 const APPLE_UI_RESOURCES = ['**/*.xcassets/**', '**/*.storyboard', '**/*.xib']
 
-export function presetReviewRoutes(preset: 'js', options?: JsPresetOptions): ReviewRoute[]
-export function presetReviewRoutes(preset: 'kotlin', options?: KotlinPresetOptions): ReviewRoute[]
-export function presetReviewRoutes(preset: 'kmp', options?: KmpPresetOptions): ReviewRoute[]
-export function presetReviewRoutes(preset: 'swift', options?: SwiftPresetOptions): ReviewRoute[]
+/** The fields read, whichever preset's options type they come from. */
+type RoutedOptions = {
+  drivingAdapterGlobs?: readonly string[]
+  adapterGlobs?: Globs
+  vendorAdapterGlobs?: readonly string[]
+}
+
 /**
  * Routes for `preset`, read from the same options the preset takes:
  * `design-conformance-reviewer` on the UI (the `drivingAdapterGlobs`,
@@ -54,32 +60,32 @@ export function presetReviewRoutes(preset: 'swift', options?: SwiftPresetOptions
  * `observability-coverage-auditor` on the integration points
  * (`adapterGlobs`, or the KMP adapter packages, plus
  * `vendorAdapterGlobs`). JS names no adapters, so it gets no
- * observability route.
+ * observability route. Options are matched structurally: only
+ * `drivingAdapterGlobs`, `adapterGlobs` and `vendorAdapterGlobs` are
+ * read, and `adapterGlobs` only for Kotlin and Swift.
  */
-export function presetReviewRoutes(
-  preset: ReviewRoutesPreset,
-  options: JsPresetOptions & KotlinPresetOptions & KmpPresetOptions & SwiftPresetOptions = {},
-): ReviewRoute[] {
-  const vendor = options.vendorAdapterGlobs ?? []
+export function presetReviewRoutes<P extends ReviewRoutesPreset>(preset: P, options?: PresetOptions[P]): ReviewRoute[] {
+  const { drivingAdapterGlobs, adapterGlobs, vendorAdapterGlobs = [] } = (options ?? {}) as RoutedOptions
   switch (preset) {
     case 'js':
-      return [designRoute(options.drivingAdapterGlobs ?? JS_DRIVING_ADAPTER_GLOBS, JS_UI_RESOURCES)]
+      return [designRoute(drivingAdapterGlobs ?? JS_DRIVING_ADAPTER_GLOBS, JS_UI_RESOURCES)]
     case 'kotlin':
       return [
-        designRoute(options.drivingAdapterGlobs ?? [], ANDROID_UI_RESOURCES),
-        ...observabilityRoute([...(options.adapterGlobs ?? KOTLIN_ADAPTER_GLOBS), ...vendor]),
+        designRoute(drivingAdapterGlobs ?? [], ANDROID_UI_RESOURCES),
+        ...observabilityRoute([...(adapterGlobs ?? KOTLIN_ADAPTER_GLOBS), ...vendorAdapterGlobs]),
       ]
     case 'kmp':
       return [
-        designRoute(options.drivingAdapterGlobs ?? [], [...COMPOSE_UI_RESOURCES, ...ANDROID_UI_RESOURCES]),
-        ...observabilityRoute([...KMP_ADAPTER_GLOBS, ...vendor]),
+        designRoute(drivingAdapterGlobs ?? [], [...COMPOSE_UI_RESOURCES, ...ANDROID_UI_RESOURCES]),
+        ...observabilityRoute([...KMP_ADAPTER_GLOBS, ...vendorAdapterGlobs]),
       ]
     case 'swift':
       return [
-        designRoute(options.drivingAdapterGlobs ?? [], APPLE_UI_RESOURCES),
-        ...observabilityRoute([...(options.adapterGlobs ?? SWIFT_ADAPTER_GLOBS), ...vendor]),
+        designRoute(drivingAdapterGlobs ?? [], APPLE_UI_RESOURCES),
+        ...observabilityRoute([...(adapterGlobs ?? SWIFT_ADAPTER_GLOBS), ...vendorAdapterGlobs]),
       ]
   }
+  throw new Error(`presetReviewRoutes: unknown preset ${JSON.stringify(preset)}; use 'js', 'kotlin', 'kmp' or 'swift'`)
 }
 
 /** Always has an include glob: the resources. A `!` glob from the
