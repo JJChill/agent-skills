@@ -59,6 +59,7 @@ const malformed: [string, string][] = [
   ['uppercase agent name', 'Reviewed-by-agent: Code-Reviewer (ran, 1 finding)'],
   ['obligation without an agent', 'Review-obligation: thin-rendering (addressed)'],
   ['visual check with neither form', 'Visual-check: yes'],
+  ['fixed after a semicolon with no tallies', 'Reviewed-by-agent: code-reviewer (ran, 3 findings; 1 fixed)'],
 ]
 for (const [name, line] of malformed) {
   test(`should reject a malformed record line: ${name}`, () => {
@@ -718,6 +719,11 @@ test('should parse each Review-finding line by its bare agent name', () => {
 const badTallies: [string, string, RegExp][] = [
   ['tallies that do not sum to the finding count', 'Reviewed-by-agent: code-reviewer (ran, 4 findings: 1 required, 1 nit)', /code-reviewer.*sum to 2.*4 findings/],
   ['a tally with an unknown severity', 'Reviewed-by-agent: code-reviewer (ran, 2 findings: 1 major, 1 nit)', /unknown severity `major`/],
+  ['a severity tallied twice', 'Reviewed-by-agent: code-reviewer (ran, 3 findings: 1 nit, 2 nit)', /severity `nit` is tallied twice for `code-reviewer`/],
+  ['a malformed tally', 'Reviewed-by-agent: code-reviewer (ran, 2 findings: 1 nit,1 fyi)', /malformed severity tally `1 nit,1 fyi`/],
+  ['a fixed count after a comma instead of a semicolon',
+    'Reviewed-by-agent: code-reviewer (ran, 3 findings: 3 nit, 1 fixed)',
+    /with severity tallies the fixed count follows `; `.*`\(ran, 3 findings: 3 nit; 1 fixed\)`/],
 ]
 for (const [name, line, error] of badTallies) {
   test(`should reject ${name}, with or without the opt-in`, () => {
@@ -802,7 +808,7 @@ for (const [name, message, reason, refusedByDefault] of refused) {
 
 test('should show the disposition template when the opt-in refuses', async () => {
   const result = await judgeStrict('Merge b\n\nReviewed-by-agent: code-reviewer (ran, 1 finding: 1 nit)')
-  assert.match(result.reason ?? '', /Review-finding: <agent> <severity> deferred <#issue or URL>/)
+  assert.match(result.reason ?? '', /Review-finding: <agent> <severity> deferred <#123, group\/repo#123, group\/repo!123, PROJ-123 or a URL>/)
   assert.match(result.reason ?? '', /Review-finding: <agent> <severity> rejected: <reason>/)
 })
 
@@ -812,4 +818,84 @@ test('should be read as trailers by git interpret-trailers', () => {
     'Reviewed-by-agent', 'Reviewed-by-agent', 'Review-finding', 'Review-finding', 'Co-Authored-By',
   ])
   assert.match(out, /^Review-finding: code-reviewer nit rejected: matches/m)
+})
+
+// --- #263 review follow-up ------------------------------------------------------
+
+const UNFIXED_NIT = 'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 1 finding: 1 nit)'
+
+test('should report missing dispositions alongside the routed-agent checks', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'review-finding-'))
+  writeFileSync(join(dir, 'msg.txt'), UNFIXED_NIT)
+  const rule = requireReviewRecord(
+    { record: { requireFindingDispositions: true, requireRoutedAgents: true } },
+    { git: fakeGit(), routeMerge: () => ({ agents: [{ agent: 'code-reviewer', why: ['always'] }] }) },
+  )
+  const result = await rule(action(`git merge --no-ff b -F ${join(dir, 'msg.txt')}`))
+  assert.equal(result.kind, 'violation')
+  assert.match(result.reason ?? '', /`code-reviewer` has 1 unfixed finding/)
+})
+
+test('should report missing dispositions alongside the obligationsFrom config error', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'review-finding-'))
+  writeFileSync(join(dir, 'msg.txt'), UNFIXED_NIT)
+  const rule = requireReviewRecord(
+    { record: { requireFindingDispositions: true, requireObligations: true } },
+    { git: fakeGit(), routeMerge: () => INCURRED },
+  )
+  const result = await rule(action(`git merge --no-ff b -F ${join(dir, 'msg.txt')}`))
+  assert.match(result.reason ?? '', /obligationsFrom/)
+  assert.match(result.reason ?? '', /`code-reviewer` has 1 unfixed finding/)
+})
+
+const finding = (rest: string) => parseReviewRecord(`Merge\n\nReviewed-by-agent: code-reviewer (ran, 1 finding: 1 nit)\nReview-finding: code-reviewer nit ${rest}`)
+
+for (const issue of ['#12', 'org/repo#12', 'group/sub/repo#12', 'group/repo!12', 'PROJ-123', 'A1-7', 'https://tracker.example/i/12']) {
+  test(`should accept a deferral to ${issue}`, () => {
+    const record = finding(`deferred ${issue}`)
+    assert.deepEqual(record.findingErrors, [])
+    assert.deepEqual(record.findings, [{ agent: 'code-reviewer', severity: 'nit', disposition: 'deferred', issue }])
+  })
+}
+
+for (const issue of ['proj-123', 'PROJ-', '!12', 'repo#', '#12 later', 'PROJ-123 (retry policy)']) {
+  test(`should refuse a deferral to \`${issue}\``, () => {
+    assert.match(finding(`deferred ${issue}`).findingErrors.map((e) => e.error).join('\n'), /must name an issue \(#123, group\/repo#123, group\/repo!123, PROJ-123 or a URL\)/)
+  })
+}
+
+test('should treat rejected: with no space before the reason as malformed', () => {
+  const record = finding('rejected:nospace')
+  assert.deepEqual(record.findings, [])
+  assert.match(record.findingErrors[0]?.error ?? '', /malformed finding line.*`rejected: <reason>`/)
+})
+
+const FYI = 'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 4 findings: 1 required, 1 nit, 2 fyi; 1 fixed)\nReview-finding: code-reviewer nit rejected: house style'
+
+test('should need no disposition for FYI notes', async () => {
+  assert.equal((await judgeStrict(FYI)).kind, 'pass')
+})
+
+const settled: [string, string, RegExp][] = [
+  ['a disposition for an FYI note', `${FYI}\nReview-finding: code-reviewer fyi rejected: context only`, /`Review-finding: code-reviewer fyi rejected: context only`: FYI notes need no disposition/],
+  ['an unfixed finding counted without its FYI notes', FYI.replace(/\nReview-finding[^\n]*/, ''), /`code-reviewer` has 1 unfixed finding \(4 found, 2 fyi, 1 fixed\) but 0 Review-finding lines/],
+  ['more fixed than findings that are not FYI', 'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 2 findings: 1 nit, 1 fyi; 2 fixed)', /`code-reviewer` records 2 fixed of 2 findings, 1 of them FYI; FYI notes are not fixed/],
+  ['a deferred critical finding',
+    'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 1 finding: 1 critical)\nReview-finding: code-reviewer critical deferred #7',
+    /`Review-finding: code-reviewer critical deferred #7`: a critical finding blocks the merge; fix it, or reject it with a reason if the reviewer was wrong/],
+]
+for (const [name, message, reason] of settled) {
+  test(`should refuse, with requireFindingDispositions on, ${name}`, async () => {
+    const result = await judgeStrict(message)
+    assert.equal(result.kind, 'violation')
+    assert.match(result.reason ?? '', reason)
+  })
+  test(`should still pass by default: ${name}`, async () => {
+    assert.equal((await judgeMessage(message)).kind, 'pass')
+  })
+}
+
+test('should accept a rejected critical finding', async () => {
+  const message = 'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 1 finding: 1 critical)\nReview-finding: code-reviewer critical rejected: the caller already holds the lock'
+  assert.equal((await judgeStrict(message)).kind, 'pass')
 })
