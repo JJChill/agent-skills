@@ -105,6 +105,14 @@ export const DISPOSITION_TEMPLATE = [
     'an optional kebab-case class may follow any severity, `optional/error-handling`; a fixed line is optional and needs a class)',
 ].join('\n')
 
+/** The only error of a message with no review trailers at all. */
+export const NO_RECORD = 'no Reviewed-by-agent trailer in the last paragraph of the message'
+
+/** True when the message carries no review record, as opposed to a malformed one. */
+export function hasNoRecord(record: ReviewRecord): boolean {
+  return record.agents.length === 0 && record.errors.length === 1 && record.errors[0] === NO_RECORD
+}
+
 const isSeverity = (word: string): word is Severity => (SEVERITIES as readonly string[]).includes(word)
 
 /** `1 required, 3 optional` as counts by severity, or the problem with it. */
@@ -224,7 +232,7 @@ export function parseReviewRecord(message: string): ReviewRecord {
       earlier
         ? 'the Reviewed-by-agent trailers are not in the last paragraph; put them in one final block with ' +
             'any other trailers (Co-Authored-By, Signed-off-by), with no blank line between'
-        : 'no Reviewed-by-agent trailer in the last paragraph of the message',
+        : NO_RECORD,
     )
   }
   return record
