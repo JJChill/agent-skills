@@ -14,7 +14,7 @@
  */
 import type { ReviewRoute } from '../rules/review-config.js'
 import type { Globs } from '../rules/scoping.js'
-import { JS_DRIVING_ADAPTER_GLOBS, KMP_ADAPTER_GLOBS, KOTLIN_ADAPTER_GLOBS, SWIFT_ADAPTER_GLOBS } from './default-globs.js'
+import { KMP_ADAPTER_GLOBS, KOTLIN_ADAPTER_GLOBS, SWIFT_ADAPTER_GLOBS } from './default-globs.js'
 import type { JsPresetOptions } from './js.js'
 import type { KmpPresetOptions } from './kmp.js'
 import type { KotlinPresetOptions } from './kotlin.js'
@@ -34,16 +34,23 @@ const OBSERVABILITY_REVIEWER = 'agent-skills:observability-coverage-auditor'
 /** The skips the design route accepts: nothing visible changed, or there is no design to check against. */
 const DESIGN_SKIP_KEYS = ['no-visual-change', 'no-design-source']
 
-/** Stylesheets and static assets under `src/`. */
-const JS_UI_RESOURCES = ['src/**/*.{css,scss,sass,less}', 'src/assets/**']
+/** JS UI sources for the design route, narrower than the thinness rules'
+ *  default (every `.tsx`), which would route nearly every React change. */
+const JS_DESIGN_SOURCES = ['src/ui/**', 'src/components/**', '!**/*.test.*', '!**/*.spec.*', '!**/*.stories.*']
+/** Stylesheets, and images and fonts under `src/assets` (not its data files). */
+const JS_UI_RESOURCES = [
+  'src/**/*.{css,scss,sass,less}',
+  'src/assets/**/*.{svg,png,jpg,jpeg,gif,webp,avif,ico,woff,woff2,ttf,otf}',
+]
 /** Android resources that change how a screen looks; strings and other values are left out. */
 const ANDROID_UI_RESOURCES = [
   '**/src/*/res/{layout,drawable,mipmap,color,font,anim,animator}*/**',
-  '**/src/*/res/values*/{colors,dimens,styles,themes}*.xml',
+  '**/src/*/res/values*/{color,dimens,styles,themes}*.xml',
 ]
 /** Compose Multiplatform images and fonts. */
 const COMPOSE_UI_RESOURCES = ['**/src/*Main/composeResources/{drawable,font}*/**']
-const APPLE_UI_RESOURCES = ['**/*.xcassets/**', '**/*.storyboard', '**/*.xib']
+/** Asset catalogues, storyboards and XIBs, minus Xcode's preview-only content. */
+const APPLE_UI_RESOURCES = ['**/*.xcassets/**', '**/*.storyboard', '**/*.xib', '!**/Preview Content/**']
 
 /** The fields read, whichever preset's options type they come from. */
 type RoutedOptions = {
@@ -54,8 +61,9 @@ type RoutedOptions = {
 
 /**
  * Routes for `preset`, read from the same options the preset takes:
- * `design-conformance-reviewer` on the UI (the `drivingAdapterGlobs`,
- * the preset's default for JS, plus the platform's visual resources),
+ * `design-conformance-reviewer` on the UI (the `drivingAdapterGlobs`;
+ * for JS, unless they are set, `src/ui/**` and `src/components/**`;
+ * plus the platform's visual resources),
  * skippable only as `no-visual-change` or `no-design-source`; and
  * `observability-coverage-auditor` on the integration points
  * (`adapterGlobs`, or the KMP adapter packages, plus
@@ -68,7 +76,7 @@ export function presetReviewRoutes<P extends ReviewRoutesPreset>(preset: P, opti
   const { drivingAdapterGlobs, adapterGlobs, vendorAdapterGlobs = [] } = (options ?? {}) as RoutedOptions
   switch (preset) {
     case 'js':
-      return [designRoute(drivingAdapterGlobs ?? JS_DRIVING_ADAPTER_GLOBS, JS_UI_RESOURCES)]
+      return [designRoute(drivingAdapterGlobs ?? JS_DESIGN_SOURCES, JS_UI_RESOURCES)]
     case 'kotlin':
       return [
         designRoute(drivingAdapterGlobs ?? [], ANDROID_UI_RESOURCES),
@@ -88,8 +96,8 @@ export function presetReviewRoutes<P extends ReviewRoutesPreset>(preset: P, opti
   throw new Error(`presetReviewRoutes: unknown preset ${JSON.stringify(preset)}; use 'js', 'kotlin', 'kmp' or 'swift'`)
 }
 
-/** Always has an include glob: the resources. A `!` glob from the
- *  driving adapters (tests, previews) excludes files from the whole route. */
+/** Always has an include glob: the resources. A `!` glob, from the
+ *  sources or the resources, excludes files from the whole route. */
 function designRoute(drivingAdapterGlobs: readonly string[], resources: readonly string[]): ReviewRoute {
   return {
     agent: DESIGN_REVIEWER,
