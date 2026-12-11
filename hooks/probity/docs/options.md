@@ -89,6 +89,24 @@ export default probityConfig({
 })
 ```
 
+**In the templates ([#264](https://github.com/JJChill/agent-skills/issues/264)).** Every shipped template adds `requireReviewRecord(review)` after its preset's entries, so a new project's merges need a record from the start. Its `review` export sets:
+
+```ts
+const NOT_DOCS = /^(?!docs\/)(?!.*\.(md|mdx|txt|rst|adoc)$)/
+
+export const review = reviewConfig({
+  routes: [...presetReviewRoutes('<preset>', OPTIONS)],
+  always: ['agent-skills:code-reviewer'],
+  record: { enforceForPaths: NOT_DOCS },
+})
+```
+
+- **`enforceForPaths: NOT_DOCS`:** a merge that changes only Markdown, plain text or files under `docs/` needs no record; any other file needs one. The presets' own source globs differ by layout (the Swift preset's name app folders), so a docs-only exclusion is the one default that holds for every project. A project that wants records only for source changes can set its own regex.
+- **`protectedBranches` unset:** the default, `main` and `master`, covers the usual default branches. A project that merges into another branch sets it.
+- **`requireRoutedAgents` unset:** on, because the export has routes, so the record must name every routed reviewer, ran or skipped with a reason its route accepts ([Review routing](#review-routing-probity-review-route)).
+- **`obligationsFrom` not passed:** the templates leave `requireObligations` off, which is the only option that reads it.
+- **To loosen it:** add `requireRoutedAgents: false` to `record` to keep the record without the routed check, or drop `requireReviewRecord(review)` from the rules to turn the gate off (the `review` export still powers `probity-review-route`, and the [CI job](../../PROBITY.md#ci) still checks records unless it is removed too).
+
 **The gate (PreToolUse)** denies `git merge` into a protected branch when the merge brings in a file matching `enforceForPaths` and its `-m`/`-F` message has no valid record.
 
 - **Finding the merge.** It finds the merge after a `cd` and with `git -C`. It judges the merge against the branch that a `git switch` or `git checkout` earlier in the same command moves to (`git switch main && git merge …`), not the branch the session was on. It reads a `-m "$(cat <<'EOF' … EOF)"` heredoc.
@@ -234,7 +252,7 @@ It returns up to two routes. `code-reviewer` is not one of them: put it in `alwa
 - **Resources only, until you name your screens.** The Kotlin, KMP and Swift presets have no default `drivingAdapterGlobs`, so their design route fires only on resource changes until you set it. Strings (`values/strings.xml`) are left out: a copy change is rarely a design change.
 - **To drop a route,** filter it out: `presetReviewRoutes('kotlin', OPTIONS).filter((route) => route.agent !== 'agent-skills:observability-coverage-auditor')`. **To change one,** map over the list and replace its `paths`, `why` or `skip`. **To add one,** list it after the preset's.
 - **Nothing is implicit.** `reviewConfig` adds no routes; a config that doesn't call the helper gets none of these.
-- **Enforcement.** Two checks each require the routed reviewers in every merge's record, skip keys included: the merge gate, once `requireReviewRecord(review)` is in the rules (no template adds it), and the [CI job](../../PROBITY.md#ci)'s `probity-review-record --routed-range`, which judges every pushed merge. Both follow `record.requireRoutedAgents`, which is on by default for a config with `routes`, `fallback` or `always` (see below). To keep routing advisory, set `record: { requireRoutedAgents: false }`.
+- **Enforcement.** Two checks each require the routed reviewers in every merge's record, skip keys included: the merge gate, `requireReviewRecord(review)` in the rules (every template adds it), and the [CI job](../../PROBITY.md#ci)'s `probity-review-record --routed-range`, which judges every pushed merge. Both follow `record.requireRoutedAgents`, which is on by default for a config with `routes`, `fallback` or `always` (see below). To keep routing advisory, set `record: { requireRoutedAgents: false }`.
 
 **Requiring the routed agents (`record.requireRoutedAgents`).** With it on, the merge gate routes what the merge brings in and denies a record that doesn't list each selected agent (ran, or skipped with a reason). A routing error denies (fail safe); the denial names the cause, suggests `git fetch --unshallow` for a shallow clone, and names the opt-out. `probity-review-record` likewise fails a commit in `--routed-range` it can't route (a root commit, say), with one line naming the cause. In CI, pass `--routed-range <before>..HEAD` (in GitHub Actions, `${{ github.event.before }}..HEAD`) to `probity-review-record`, so only newly pushed merges are judged against today's routes; re-routing old merges would fail every merge made before a route existed. An all-zero start (a new branch or a force push) skips the routed checks.
 

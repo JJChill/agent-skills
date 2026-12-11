@@ -108,6 +108,8 @@ Probity lives in the **consuming project** (the codebase you're building), not i
 
 6. **Choose the judge.** The templates judge on Claude Opus through the installed Claude Code. To use kiro-cli, a fallback chain or another model, see [Choosing the AI judge](probity/docs/options.md#choosing-the-ai-judge-ai).
 
+7. **Expect the review record at merge time.** The templates turn on `requireReviewRecord`: an agent's merge into `main` or `master` that changes anything other than Markdown, plain text or `docs/` needs a review record (`Reviewed-by-agent:` lines) naming every reviewer the template's routes select, which is `code-reviewer` on every change plus the design and observability reviewers where the preset's routes fire. The [options reference](probity/docs/options.md#review-record-requirereviewrecord) says how to change the protected branches, keep the record without the routed check, or turn the gate off.
+
 **Updating:** once this is set up, run `/probity-update` to bring it forward instead of repeating these steps. It upgrades the package, proposes config migrations from the [CHANGELOG](probity/CHANGELOG.md), refreshes the Kiro shim and re-checks scoping.
 
 ## CI
