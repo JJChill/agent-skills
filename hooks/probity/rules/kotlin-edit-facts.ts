@@ -52,6 +52,11 @@ export type KotlinImport = {
   /** The simple name it binds in the file: the alias, else the last
    *  segment. Absent for a star import, whose names can't be known. */
   boundName?: string
+  /** For an alias import, the last segment it renames. Kotlin leaves
+   *  that name out of the file's star and default imports, so it is
+   *  bound as well, in the sense that adding the import changes what it
+   *  resolves to. */
+  hiddenName?: string
 }
 
 /** Probity's `readFile` serves files up to 1 MiB; anything larger is judged. */
@@ -112,7 +117,9 @@ export function kotlinEditFacts(
     importsAdded,
     importsRemoved,
     importChangeIsInert: [...importsAdded, ...importsRemoved].every(
-      ({ boundName }) => boundName !== undefined && !bindsByConvention(boundName) && !usesName(boundName),
+      ({ boundName, hiddenName }) =>
+        boundName !== undefined &&
+        [boundName, ...(hiddenName ? [hiddenName] : [])].every((name) => !bindsByConvention(name) && !usesName(name)),
     ),
     probityMarkersChanged:
       !sameList(a.markerComments, b.markerComments) || !sameList(markerLines(before), markerLines(after)),
@@ -297,6 +304,7 @@ function importOf(node: AstGrepNode): KotlinImport | null {
   return {
     text: path + (star ? '.*' : '') + (alias ? ` as ${alias}` : ''),
     ...(boundName ? { boundName } : {}),
+    ...(alias && last ? { hiddenName: last } : {}),
   }
 }
 
