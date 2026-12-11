@@ -834,7 +834,7 @@ test('the children get the wrapper\'s deadline as PROBITY_HOOK_DEADLINE_MS, or a
 })
 
 test('timeoutSeconds takes a positive number of seconds, else the 540-second default (#289)', async () => {
-  const { timeoutSeconds } = await import('./probity-claude.mjs')
+  const { timeoutSeconds } = await import('./probity-claude-runs.mjs')
   for (const raw of [undefined, '', ' ', '0', '-5', 'abc', 'Infinity', 'NaN', '1s', '0x10', '1e-6', '1e3', '+5', '.5', '5.', '0.5', '2147484', '99999999999']) {
     assert.equal(timeoutSeconds(raw), 540, String(raw))
   }
@@ -858,7 +858,7 @@ test('a timeout above 595 seconds warns once on stderr and still lets a quick al
 })
 
 test('runDeadline counts from the wrapper\'s start and keeps an earlier host deadline as it is (#289)', async () => {
-  const { runDeadline } = await import('./probity-claude.mjs')
+  const { runDeadline } = await import('./probity-claude-runs.mjs')
   const now = 1_700_000_000_000
   const own = runDeadline({ PROBITY_CLAUDE_TIMEOUT_S: '10' }, now, 2)
   assert.equal(own.deadline, now - 2000 + 10_000)
