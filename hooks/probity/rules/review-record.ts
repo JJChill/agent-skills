@@ -5,7 +5,7 @@ import { basename, isAbsolute, resolve } from 'node:path'
 import type { Rule, RuleEntry, RuleResult } from '@nizos/probity'
 
 import { gitSubcommand } from './commit-target.js'
-import { DEFAULT_PROTECTED_BRANCHES, type ReviewConfig, validateReviewConfig } from './review-config.js'
+import { DEFAULT_PROTECTED_BRANCHES, type ReviewConfig, routedAgentsRequired, validateReviewConfig } from './review-config.js'
 import { obligationsOf, type ReviewedExemption } from './review-obligations.js'
 import { bareAgent, collectDiff, gitTop, parsePatch, routeReview, type DiffInput, type RoutedAgent, type Routing } from './review-router.js'
 import { COMMAND_PREFIXES, parseShell, type SimpleCommand } from './shell-writes.js'
@@ -822,11 +822,12 @@ export function requireReviewRecord(
   }
   const options = review.record ?? {}
   const protectedBranches = options.protectedBranches ?? DEFAULT_PROTECTED_BRANCHES
+  const requireRouted = routedAgentsRequired(review)
   /** Record errors, plus routed agents it misses when requireRoutedAgents is on. */
   const problems = (record: ReviewRecord, route: () => Routing): string[] => {
     if (record.errors.length > 0) return record.errors
     const dispositions = options.requireFindingDispositions ? findingDispositionProblems(record) : []
-    if (!(options.requireRoutedAgents || options.requireObligations)) return dispositions
+    if (!(requireRouted || options.requireObligations)) return dispositions
     if (options.requireObligations && !deps.obligationsFrom) {
       return [
         ...dispositions,
@@ -837,7 +838,7 @@ export function requireReviewRecord(
       const routing = route()
       return [
         ...dispositions,
-        ...(options.requireRoutedAgents ? routedAgentProblems(record, routing) : []),
+        ...(requireRouted ? routedAgentProblems(record, routing) : []),
         ...(options.requireObligations ? missingObligations(record, routing) : []),
       ]
     } catch (error) {
