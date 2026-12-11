@@ -63,7 +63,7 @@ Categorize every finding, using the same severity labels as the `code-review-and
 
 **FYI** — Context only; no action needed
 
-Every finding carries exactly one of these labels, and a short kebab-case class naming its kind (`missing-test`, `error-handling`, `naming`) for the review record. No findings is an acceptable and expected result for a clean change: report only problems you can point to in the code, and say so when there are none. Padding the list to look thorough is a review failure, as is missing a real issue.
+Every finding carries exactly one of these labels, and a short kebab-case class naming its kind for the review record. Pick the closest class from the list in code-review-and-quality Step 6: `missing-test`, `weak-test`, `edge-case`, `error-handling`, `input-validation`, `naming`, `dead-code`, `duplication`, `complexity`, `boundary-violation`, `dependency`, `docs-mismatch`, `security`, `performance`, `concurrency`. Coin a new one only when none fits, and name the kind of problem, not the specific bug (`error-handling`, not `retry-loop-swallows-timeout`). No findings is an acceptable and expected result for a clean change: report only problems you can point to in the code, and say so when there are none. Padding the list to look thorough is a review failure, as is missing a real issue.
 
 ## Review Output Template
 
