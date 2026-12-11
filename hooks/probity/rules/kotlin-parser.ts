@@ -26,11 +26,13 @@ const MAX_STRING_DEPTH = 1000
 /**
  * The fallback limits, for text the lexical scanner can't follow: a
  * string can only be 1,024 deep if the text holds more than 1,023 `${`,
- * and unclosed `/*` openers cost the parser about their number times the
- * text's length (2,000 before 1 MiB of code took over 30 seconds).
+ * and `/*` openers cost the parser about their number times the text's
+ * length when they are left open (2,000 in 1 MiB of code took over 30
+ * seconds). 25 million keeps one parse near 0.2 seconds, and the
+ * single-test fast path parses a file several times in one hook call.
  */
 const MAX_TEMPLATE_OPENERS = 1000
-const MAX_COMMENT_OPENER_COST = 200_000_000
+const MAX_COMMENT_OPENER_COST = 25_000_000
 
 function count(text: string, token: string, limit: number): number {
   let found = 0

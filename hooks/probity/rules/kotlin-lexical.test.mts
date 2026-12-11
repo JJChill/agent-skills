@@ -51,6 +51,31 @@ test('raw strings have no escapes, so a backslash before the closing quotes ends
   assert.equal(text('val s = """open'), null)
 })
 
+test('character literals are read as strictly as Kotlin reads them', () => {
+  // One character or one escape: anything longer, and the grammar reads
+  // what follows as code, opening strings the scanner would not count.
+  for (const literal of ["'a'", "'/'", "'\"'", "'$'", "'\\t'", "'\\b'", "'\\n'", "'\\r'", "'\\''", "'\\\"'", "'\\\\'", "'\\$'", "'\\u00e9'", "'\\uABCD'"]) {
+    assert.equal(text(`val c = ${literal}`), `val c = ${literal}`, literal)
+  }
+  for (const literal of ["''", "'ab'", "'#/'", "'\\q'", "'\\u12'", "'\\u12G4'", "'\\'"]) {
+    assert.equal(text(`val c = ${literal}`), null, literal)
+  }
+  assert.equal(text(`val s = "\${ '${'"${'.repeat(3)}1${'}"'.repeat(3)}' }"`), null)
+})
+
+test('regular strings accept only Kotlin escapes and no line break', () => {
+  assert.equal(text('val s = "a\\tb\\n\\u0041\\$\\"\\\\"'), 'val s = "a\\tb\\n\\u0041\\$\\"\\\\"')
+  assert.equal(text('val s = "a\\\nb"'), null)
+  assert.equal(text('val s = "a\\\r\nb"'), null)
+  assert.equal(text('val s = "a\\qb"'), null)
+  assert.equal(text('val s = "a\\u00"'), null)
+})
+
+test('a backticked name is not empty', () => {
+  assert.equal(text('val `` = 1'), null)
+  assert.equal(text('val `a b` = 1'), 'val `a b` = 1')
+})
+
 test('character literals and backticked names are literals', () => {
   assert.equal(text("val c = '/' // c\nval d = '\\''"), "val c = '/'\nval d = '\\''")
   assert.equal(text('fun `a // b`() = 1'), 'fun `a // b`() = 1')
