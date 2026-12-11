@@ -452,6 +452,20 @@ test('a backticked import binds the name between its backticks', async () => {
   assert.deepEqual(facts?.importsAdded, [{ text: 'com.example.other.`never named`', boundName: 'never named' }])
 })
 
+test('an alias import also hides its original name, so that name counts as bound', async () => {
+  // Kotlin leaves an aliased import's original name out of the file's
+  // star and default imports: `println` here stops resolving through
+  // the star import once the alias import is added.
+  const before = 'package com.example\n\nimport com.example.logging.*\n\nfun report() {\n    println("closed")\n}\n'
+  const after = before.replace('import com.example.logging.*\n', 'import com.example.logging.*\nimport com.example.logging.println as logLine\n')
+  assert.equal(await judged(PRODUCTION, before, after), true)
+  assert.equal(await judged(PRODUCTION, after, before), true)
+  assert.equal(kotlinEditFacts(before, after)?.importChangeIsInert, false)
+  // Neither name used: still inert.
+  const unused = before.replace('import com.example.logging.*\n', 'import com.example.logging.*\nimport com.example.other.render as draw\n')
+  assertMechanicalPass(await skipped(PRODUCTION, before, unused))
+})
+
 test('an alias import is judged by the name it binds', async () => {
   const unusedAlias = STORE.replace('import kotlin.math.max\n', 'import kotlin.math.max\nimport kotlin.math.min as smallest\n')
   assertMechanicalPass(await skipped(PRODUCTION, STORE, unusedAlias))
