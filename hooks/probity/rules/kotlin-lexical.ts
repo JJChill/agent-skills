@@ -1,0 +1,200 @@
+/**
+ * A small scanner for Kotlin's lexical rules, written from the language
+ * specification and sharing nothing with the tree-sitter grammar. The
+ * mechanical-edit facts use it as a second, independent reading of a
+ * file, so that a bug in either one alone cannot pass a write: both must
+ * agree that only comments, whitespace or inert imports changed.
+ *
+ * It is deliberately simple and conservative. Literals (strings, raw
+ * strings, character literals, backticked names) are kept whole, string
+ * templates included, and anything it does not fully understand, such
+ * as an unterminated literal or comment, makes it give up.
+ */
+
+/** Kotlin's whitespace: space, tab, form feed; and its line breaks. */
+const isSpace = (c: string) => c === ' ' || c === '\t' || c === '\f'
+const isLineBreak = (c: string) => c === '\n' || c === '\r'
+
+/**
+ * `src` with every comment removed and each run of whitespace and
+ * comments outside literals reduced to one line break, when the run
+ * holds a line break outside its comments, or else one space. Runs at
+ * the start and end are dropped. Literals are kept exactly. Null when
+ * the scanner meets something it does not fully understand.
+ */
+export function kotlinCommentFreeText(src: string): string | null {
+  const out: string[] = []
+  let separator = ''
+  const emit = (text: string) => {
+    if (out.length > 0 && separator) out.push(separator)
+    separator = ''
+    out.push(text)
+  }
+  let i = 0
+  while (i < src.length) {
+    const c = src[i]!
+    if (isLineBreak(c)) {
+      separator = '\n'
+      i++
+    } else if (isSpace(c)) {
+      if (separator !== '\n') separator = ' '
+      i++
+    } else if (src.startsWith('//', i)) {
+      i = lineCommentEnd(src, i)
+      if (separator !== '\n') separator = ' '
+    } else if (src.startsWith('/*', i)) {
+      const end = blockCommentEnd(src, i)
+      if (end < 0) return null
+      i = end
+      if (separator !== '\n') separator = ' '
+    } else if (c === '"' || c === "'" || c === '`') {
+      const end = literalEnd(src, i)
+      if (end < 0) return null
+      emit(src.slice(i, end))
+      i = end
+    } else {
+      emit(c)
+      i++
+    }
+  }
+  return out.join('')
+}
+
+/** A line comment runs to the next CR or LF, which it leaves in place. */
+function lineCommentEnd(src: string, from: number): number {
+  let i = from
+  while (i < src.length && !isLineBreak(src[i]!)) i++
+  return i
+}
+
+/** Block comments nest. -1 when one is left open. */
+function blockCommentEnd(src: string, from: number): number {
+  let depth = 0
+  let i = from
+  while (i < src.length) {
+    if (src.startsWith('/*', i)) {
+      depth++
+      i += 2
+    } else if (src.startsWith('*/', i)) {
+      depth--
+      i += 2
+      if (depth === 0) return i
+    } else {
+      i++
+    }
+  }
+  return -1
+}
+
+/** The end of the literal that opens at `from`, or -1. */
+function literalEnd(src: string, from: number): number {
+  const c = src[from]
+  if (c === '`') {
+    for (let i = from + 1; i < src.length; i++) {
+      if (src[i] === '`') return i + 1
+      if (isLineBreak(src[i]!)) return -1
+    }
+    return -1
+  }
+  if (c === "'") {
+    for (let i = from + 1; i < src.length; i++) {
+      if (src[i] === '\\') i++
+      else if (src[i] === "'") return i + 1
+      else if (isLineBreak(src[i]!)) return -1
+    }
+    return -1
+  }
+  // A multi-dollar string (`$$"..."`) changes what a template is; give up.
+  if (from > 0 && src[from - 1] === '$') return -1
+  return src.startsWith('"""', from) ? rawStringEnd(src, from + 3) : stringEnd(src, from + 1)
+}
+
+/** A regular string: `\` escapes, `${ }` templates, no line breaks. */
+function stringEnd(src: string, from: number): number {
+  let i = from
+  while (i < src.length) {
+    const c = src[i]!
+    if (c === '\\') {
+      i += 2
+    } else if (c === '"') {
+      return i + 1
+    } else if (isLineBreak(c)) {
+      return -1
+    } else if (src.startsWith('${', i)) {
+      i = templateEnd(src, i + 2)
+      if (i < 0) return -1
+    } else {
+      i++
+    }
+  }
+  return -1
+}
+
+/** A raw string: no escapes, `${ }` templates; it ends at the end of the
+ *  first run of three or more quotes, the extra ones being content. */
+function rawStringEnd(src: string, from: number): number {
+  let i = from
+  while (i < src.length) {
+    if (src.startsWith('"""', i)) {
+      let end = i + 3
+      while (src[end] === '"') end++
+      return end
+    }
+    if (src.startsWith('${', i)) {
+      i = templateEnd(src, i + 2)
+      if (i < 0) return -1
+    } else {
+      i++
+    }
+  }
+  return -1
+}
+
+/** The code of a `${ }` template up to its matching brace, or -1. */
+function templateEnd(src: string, from: number): number {
+  let depth = 1
+  let i = from
+  while (i < src.length) {
+    const c = src[i]!
+    if (c === '{') {
+      depth++
+      i++
+    } else if (c === '}') {
+      depth--
+      i++
+      if (depth === 0) return i
+    } else if (c === '"' || c === "'" || c === '`') {
+      i = literalEnd(src, i)
+      if (i < 0) return -1
+    } else if (src.startsWith('//', i)) {
+      i = lineCommentEnd(src, i)
+    } else if (src.startsWith('/*', i)) {
+      i = blockCommentEnd(src, i)
+      if (i < 0) return -1
+    } else {
+      i++
+    }
+  }
+  return -1
+}
+
+const SEGMENT = '(?:`[^`\\n]+`|[\\p{L}\\p{N}_]+)'
+/** One whole import directive on its own line of the comment-free text. */
+const IMPORT_LINE = new RegExp(String.raw`^import ${SEGMENT}(?:\.${SEGMENT})*(?:\.\*| as ${SEGMENT})?;?$`, 'u')
+
+/**
+ * The comment-free text's import directives and the rest of it, as
+ * lines. A line that holds anything besides one directive stays code.
+ */
+export function splitImportLines(text: string): { imports: string[]; rest: string[] } {
+  const imports: string[] = []
+  const rest: string[] = []
+  for (const line of text.split('\n')) (IMPORT_LINE.test(line) ? imports : rest).push(line)
+  return { imports, rest }
+}
+
+/** Whether `name` occurs in `text` as a whole identifier, wherever it is. */
+export function mentionsIdentifier(text: string, name: string): boolean {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(String.raw`(?<![\p{L}\p{N}_])${escaped}(?![\p{L}\p{N}_])`, 'u').test(text)
+}
