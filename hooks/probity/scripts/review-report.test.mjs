@@ -85,7 +85,7 @@ test('should print the documented JSON shape', (t) => {
   assert.equal(status, 0, err)
   const json = JSON.parse(out)
   assert.deepEqual(Object.keys(json), [
-    'version', 'range', 'commits', 'malformedCommits', 'malformedFindingLines', 'reviewers', 'total', 'minClassCount', 'classes', 'recurringClasses', 'padding',
+    'version', 'range', 'shallow', 'commits', 'malformedCommits', 'malformedFindingLines', 'reviewers', 'total', 'minClassCount', 'classes', 'recurringClasses', 'padding',
   ])
   assert.equal(json.version, 1)
   assert.equal(json.range, null)
@@ -93,7 +93,7 @@ test('should print the documented JSON shape', (t) => {
   assert.deepEqual(json.malformedCommits, [{ commit: git('rev-parse', 'HEAD~1'), subject: 'Merge c' }])
   assert.deepEqual(json.recurringClasses, ['naming'])
   assert.deepEqual(json.classes[0].deferredTo, ['#7'])
-  assert.deepEqual(json.total.notFixed, { total: 2, deferred: 1, rejected: 1, fyi: 0, noDisposition: 0 })
+  assert.deepEqual(json.total.notFixed, { total: 2, deferred: 1, rejected: 1, fyi: 0, noDisposition: 0, extraLines: 0 })
   assert.deepEqual(json.total.bySeverity, { critical: 0, required: 1, optional: 0, nit: 2, fyi: 0, unrecorded: 2 })
 })
 

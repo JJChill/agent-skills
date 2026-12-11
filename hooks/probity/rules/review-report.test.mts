@@ -50,7 +50,8 @@ test('should give runs, skips, findings, fix rate and clean runs per reviewer an
     [codeReviewer!.runs, codeReviewer!.skips, codeReviewer!.findings, codeReviewer!.fixed, codeReviewer!.cleanRuns],
     [4, 0, 13, 4, 0],
   )
-  assert.equal(codeReviewer!.fixRate, 4 / 13)
+  // 13 findings, 2 of them FYI notes, which are never fixed
+  assert.equal(codeReviewer!.fixRate, 4 / 11)
   assert.equal(codeReviewer!.cleanRunShare, 0)
   assert.deepEqual(
     [securityAuditor!.agent, securityAuditor!.runs, securityAuditor!.skips, securityAuditor!.cleanRuns, securityAuditor!.fixRate],
@@ -68,7 +69,7 @@ test('should count findings by severity, with a bucket for lines without tallies
 test('should account for every finding not fixed, leaving the remainder as no disposition recorded', () => {
   const { notFixed } = summarizeReviewRecords(HISTORY).reviewers[0]!
   // 13 found, 4 fixed: 1 deferred, 2 rejected, 2 fyi; 3 + 1 (malformed line) left
-  assert.deepEqual(notFixed, { total: 9, deferred: 1, rejected: 2, fyi: 2, noDisposition: 4 })
+  assert.deepEqual(notFixed, { total: 9, deferred: 1, rejected: 2, fyi: 2, noDisposition: 4, extraLines: 0 })
   assert.deepEqual(summarizeReviewRecords(HISTORY).total.notFixed, notFixed)
 })
 
@@ -113,6 +114,8 @@ test('should carry the range, threshold and a format version for JSON readers', 
   assert.equal(report.version, 1)
   assert.equal(report.range, 'a..b')
   assert.equal(report.minClassCount, 5)
+  assert.equal(report.shallow, false)
+  assert.equal(summarizeReviewRecords(HISTORY, { shallow: true }).shallow, true)
   assert.equal(summarizeReviewRecords(HISTORY).range, null)
   assert.equal(summarizeReviewRecords(HISTORY).minClassCount, 3)
 })
@@ -128,7 +131,7 @@ test('should print the reviewer table aligned, with a total row', () => {
   const total = text.split('\n').find((line) => line.startsWith('total'))!
   assert.equal(row.length, header.length)
   assert.equal(total.length, header.length)
-  assert.match(row, /\b4\s+0\s+13\s+4\s+30\.8%\s+0 \(0\.0%\)$/)
+  assert.match(row, /\b4\s+0\s+13\s+4\s+36\.4%\s+0 \(0\.0%\)$/)
 })
 
 test('should make the findings with no disposition recorded obvious', () => {
@@ -153,4 +156,77 @@ test('should say how to record a class when none is recorded', () => {
 test('should state the numbers for a reviewer with no clean run in one sentence', () => {
   const text = reviewReportText(summarizeReviewRecords(runs(PADDING_MIN_RUNS, 'Reviewed-by-agent: code-reviewer (ran, 2 findings, 1 fixed)')))
   assert.match(text, new RegExp(`code-reviewer ran ${PADDING_MIN_RUNS} times and reported at least one finding every time: no run recorded a clean change\\.`))
+})
+
+// --- review follow-up ------------------------------------------------------------
+
+const notFixedOf = (...lines: string[]) => summarizeReviewRecords([commit(...lines)]).reviewers[0]!.notFixed
+
+test('should cap deferred and rejected lines at the findings left unfixed, and count the rest as extra lines', () => {
+  const lines = [
+    'Reviewed-by-agent: code-reviewer (ran, 1 finding: 1 nit)',
+    'Review-finding: code-reviewer nit/a deferred #1',
+    'Review-finding: code-reviewer nit/a deferred #2',
+    'Review-finding: code-reviewer nit/a rejected: x',
+  ]
+  assert.deepEqual(notFixedOf(...lines), { total: 1, deferred: 1, rejected: 0, fyi: 0, noDisposition: 0, extraLines: 2 })
+  const text = reviewReportText(summarizeReviewRecords([commit(...lines)]))
+  assert.match(text, /2 deferred or rejected Review-finding lines went beyond the findings left unfixed and are not counted above/)
+  assert.doesNotMatch(reviewReportText(summarizeReviewRecords(HISTORY)), /went beyond/)
+})
+
+test('should take deferred lines before rejected ones when capping', () => {
+  assert.deepEqual(
+    notFixedOf('Reviewed-by-agent: code-reviewer (ran, 2 findings: 2 nit)', 'Review-finding: code-reviewer nit rejected: x', 'Review-finding: code-reviewer nit deferred #1', 'Review-finding: code-reviewer nit deferred #2'),
+    { total: 2, deferred: 2, rejected: 0, fyi: 0, noDisposition: 0, extraLines: 1 },
+  )
+})
+
+test('should count no more FYI notes than findings left unfixed', () => {
+  // valid without the option: 2 fixed of 3, though 2 are FYI
+  assert.deepEqual(notFixedOf('Reviewed-by-agent: code-reviewer (ran, 3 findings: 1 nit, 2 fyi; 2 fixed)'), {
+    total: 1, deferred: 0, rejected: 0, fyi: 1, noDisposition: 0, extraLines: 0,
+  })
+})
+
+test('should not count a line for an agent with no reviewer line, a skipped reviewer, or an FYI note', () => {
+  const report = summarizeReviewRecords([
+    commit(
+      'Reviewed-by-agent: code-reviewer (ran, 1 finding: 1 nit)',
+      'Reviewed-by-agent: security-auditor (skipped: no auth paths)',
+      'Review-finding: test-engineer nit/orphan deferred #3',
+      'Review-finding: security-auditor nit/skipped deferred #4',
+      'Review-finding: code-reviewer fyi/context rejected: context only',
+    ),
+  ])
+  assert.deepEqual(report.reviewers.map((stats) => stats.agent), ['code-reviewer', 'security-auditor'])
+  assert.deepEqual(report.reviewers[0]!.notFixed, { total: 1, deferred: 0, rejected: 0, fyi: 0, noDisposition: 1, extraLines: 0 })
+  assert.deepEqual(report.classes, [])
+})
+
+test('should keep class counts for an agent named like an Object property', () => {
+  const report = summarizeReviewRecords([
+    commit('Reviewed-by-agent: constructor (ran, 1 finding: 1 nit; 1 fixed)', 'Review-finding: constructor nit/naming fixed'),
+  ])
+  assert.deepEqual(report.classes[0]!.byReviewer, { constructor: { fixed: 1, notFixed: 0 } })
+  assert.equal(JSON.parse(JSON.stringify(report)).classes[0].byReviewer.constructor.fixed, 1)
+})
+
+test('should leave FYI notes out of the fix rate, and give none when every finding is FYI', () => {
+  assert.equal(summarizeReviewRecords([commit('Reviewed-by-agent: code-reviewer (ran, 3 findings: 1 optional, 2 fyi; 1 fixed)')]).total.fixRate, 1)
+  assert.equal(summarizeReviewRecords([commit('Reviewed-by-agent: code-reviewer (ran, 2 findings: 2 fyi)')]).total.fixRate, null)
+  assert.match(reviewReportText(summarizeReviewRecords(HISTORY)), /fix rate: fixed out of findings other than FYI notes/)
+})
+
+test('should name malformed commits under the summary, up to ten', () => {
+  const malformed = Array.from({ length: 12 }, () => commit('Reviewed-by-agent: code-reviewer (ran, lots)'))
+  const text = reviewReportText(summarizeReviewRecords(malformed))
+  assert.match(text, new RegExp(`^  ${malformed[0]!.commit} ${malformed[0]!.subject}$`, 'm'))
+  assert.equal(text.split('\n').filter((line) => /^  c\d+ Merge \d+$/.test(line)).length, 10)
+  assert.match(text, /^  and 2 more$/m)
+})
+
+test('should warn in the text when the history is a shallow clone', () => {
+  assert.match(reviewReportText(summarizeReviewRecords([], { shallow: true })), /shallow clone/)
+  assert.doesNotMatch(reviewReportText(summarizeReviewRecords([])), /shallow/)
 })
