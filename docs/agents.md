@@ -16,7 +16,7 @@ Specialist personas that play a single role with a single perspective. Each pers
 
 ## Reviewers and stand-ins
 
-Seven personas are reviewers: `code-reviewer`, `security-auditor`, `test-engineer`, `design-conformance-reviewer`, `observability-coverage-auditor`, `web-performance-auditor` and `accessibility-auditor`. They examine a change before merge, and each one appears in the review record (`code-review-and-quality`, Step 6) as ran or skipped with a reason. When a project has no review router, the **Invoke directly when** line in each reviewer's Composition block says which diffs should consider it.
+Seven personas are reviewers: `code-reviewer`, `security-auditor`, `test-engineer`, `design-conformance-reviewer`, `observability-coverage-auditor`, `web-performance-auditor` and `accessibility-auditor`. They examine a change before merge, and each one appears in the review record (`code-review-and-quality`, Step 6) as ran or skipped with a reason. When a project has no review router, whoever writes the record decides from the diff which of them to consider; the **Invoke directly when** line in each reviewer's Composition block says when it runs.
 
 The two proxies, `domain-expert-proxy` and `product-owner-proxy`, are not reviewers. They stand in for people who are absent during discovery and specification, mostly before code exists:
 
