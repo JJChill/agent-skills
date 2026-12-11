@@ -30,6 +30,10 @@ export type ReviewRecordOptions = {
    *  The gate needs `requireReviewRecord(review, { obligationsFrom })`.
    *  Default false. */
   requireObligations?: boolean
+  /** Also require a severity tally on every reviewer line with findings,
+   *  and one `Review-finding:` line, deferred to an issue or rejected
+   *  with a reason, for every finding not fixed (#263). Default false. */
+  requireFindingDispositions?: boolean
 }
 
 /**
