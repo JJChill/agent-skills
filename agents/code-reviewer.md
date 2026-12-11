@@ -22,7 +22,7 @@ Evaluate every change across these five dimensions:
 ### 2. Readability
 - Can another engineer understand this without explanation?
 - Are names descriptive and consistent with project conventions?
-- Do domain concepts use the project glossary's terms exactly (see the `ubiquitous-language` skill)? A new synonym for an established term, or new domain vocabulary with no glossary entry in the same change, is Important at minimum
+- Do domain concepts use the project glossary's terms exactly (see the `ubiquitous-language` skill)? A new synonym for an established term, or new domain vocabulary with no glossary entry in the same change, is Required at minimum
 - Is the control flow straightforward (no deeply nested logic)?
 - Is the code well-organized (related code grouped, clear boundaries)?
 
@@ -32,7 +32,7 @@ Evaluate every change across these five dimensions:
 - Are module boundaries maintained? Any circular dependencies?
 - Is the abstraction level appropriate (not over-engineered, not too coupled)?
 - Are dependencies flowing in the right direction?
-- Is every unowned or separately-deployed dependency reached only through a port? Core/business code calling a vendor SDK, ORM, framework type, or OS facility (`Date.now()`, `fs`, `process.env`, randomness) directly is a boundary violation — treat it as Important at minimum (see the `ports-and-adapters` skill)
+- Is every unowned or separately-deployed dependency reached only through a port? Core/business code calling a vendor SDK, ORM, framework type, or OS facility (`Date.now()`, `fs`, `process.env`, randomness) directly is a boundary violation — treat it as Required at minimum (see the `ports-and-adapters` skill)
 - Do adapters stay translation-only? Business conditionals, retry/fallback decisions, caching policy, or validation inside an adapter belong in the core behind the port
 
 ### 4. Security
@@ -61,6 +61,10 @@ Categorize every finding, using the same severity labels as the `code-review-and
 
 **Nit** — Minor and optional; the author may ignore (formatting, naming, style preferences)
 
+**FYI** — Context only; no action needed
+
+Every finding carries exactly one of these labels. No findings is an acceptable and expected result for a clean change: report only problems you can point to in the code, and say so when there are none. Padding the list to look thorough is a review failure, as is missing a real issue.
+
 ## Review Output Template
 
 ```markdown
@@ -69,6 +73,8 @@ Categorize every finding, using the same severity labels as the `code-review-and
 **Verdict:** APPROVE | REQUEST CHANGES
 
 **Overview:** [1-2 sentences summarizing the change and overall assessment]
+
+**Findings:** [count by label, for example "3: 1 required, 2 nit", or "none"]
 
 ### Critical Issues
 - [File:line] [Description and recommended fix]
