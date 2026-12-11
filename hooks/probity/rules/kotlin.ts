@@ -1,5 +1,3 @@
-import { createRequire } from 'node:module'
-
 import type { Action, Rule, RuleContext, RuleResult } from '@nizos/probity'
 
 import {
@@ -10,6 +8,7 @@ import {
   type NamedPattern,
 } from './gates.js'
 import { splitTopLevelCommands } from './commit-target.js'
+import { loadKotlinAstGrep, type AstGrepModule, type AstGrepNode } from './kotlin-parser.js'
 import type { ApiDumpFormat, ExportLanguage } from './ports-and-adapters.js'
 
 /**
@@ -168,19 +167,6 @@ export const KOTLIN_FIXED_WAIT_PATTERNS: NamedPattern[] = [
   { label: 'delay()', pattern: /\bdelay\s*\(/g },
 ]
 
-type AstGrepNode = {
-  ancestors(): AstGrepNode[]
-  children(): AstGrepNode[]
-  findAll(rule: unknown): AstGrepNode[]
-  kind(): string
-  range(): { start: { index: number }; end: { index: number } }
-  text(): string
-}
-type AstGrepModule = {
-  registerDynamicLanguage: (langs: Record<string, unknown>) => void
-  parse: (lang: string, code: string) => { root(): AstGrepNode }
-}
-
 /**
  * ast-grep rules matching a JUnit-style test function. Kotest
  * string-invocation specs (`"does a thing" { }`) would need an
@@ -214,23 +200,6 @@ const KOTLIN_TEST_FILE_PATTERN =
  */
 export const KOTLIN_TEST_SOURCE_PATTERN =
   /(?:^|[/\\])src[/\\](?:test|[A-Za-z0-9]+Test)[/\\]/
-
-let astGrep: AstGrepModule | null | undefined
-
-function loadKotlinAstGrep(): AstGrepModule | null {
-  if (astGrep !== undefined) return astGrep
-  try {
-    const require = createRequire(import.meta.url)
-    const napi = require('@ast-grep/napi') as AstGrepModule
-    const lang = require('@ast-grep/lang-kotlin') as { default?: unknown }
-    napi.registerDynamicLanguage({ kotlin: lang.default ?? lang })
-    astGrep = napi
-  } catch {
-    // Optional dependencies unavailable on this install or platform.
-    astGrep = null
-  }
-  return astGrep
-}
 
 function findKotlinTestNodes(
   napi: AstGrepModule,
