@@ -57,7 +57,7 @@ The preset ships `withKotlinFastPath(enforceKotlinTdd())`, because Probity's bui
 - **Always judged instead:**
   - a new file, a file it can't read or over 1 MiB, and source either reading can't follow (for example a multi-dollar string, or an unterminated literal);
   - a file holding a lone carriage return, which Kotlin reads as a line break but the grammar runs a line comment past, or a raw string with a backslash before a quote or dollar sign, where the grammar reads an escape Kotlin doesn't;
-  - text that isn't safe to hand to the parser (`isSafeToParseKotlin`): more than 1,000 `${`, which can abort the parser's process, or a `/*` count times length over 200 million, which makes parsing slow. The single-test fast path uses the same guard;
+  - text that isn't safe to hand to the parser (`isSafeToParseKotlin`): strings nested more than 1,000 deep inside templates, which can abort the parser's process, or a block comment left open, which makes parsing slow. The guard asks the lexical scanner, so templates side by side and closed comments, however many, still parse; where the scanner can't follow a file it falls back to count limits. The single-test fast path uses the same guard;
   - any write that adds, removes or edits a `probity:` marker, which the round-trip wrappers outside it check first;
   - any deletion, since removing a line can regroup the code that is left (an `else` line gone, a continuation line joined to another statement);
   - any added or changed code line, however small.
