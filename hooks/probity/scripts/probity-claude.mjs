@@ -492,11 +492,11 @@ export function hookVerdict(stdout) {
  * a deny when a rule blocks, when a rule throws, when the config fails
  * to load, or when the payload is bad), or 2 with a reason on stderr
  * for a bad command line, which Claude Code blocks on. Anything else is
- * a crash: a signal, a start that failed, or another exit status
- * without a deny, all of which Claude Code would let through.
+ * a crash: a signal, a start that failed and a timeout all settle with
+ * status 1, and Claude Code would let any other status without a deny
+ * through.
  */
 function hasNoAnswer(run) {
-  if (run.error || run.signal) return true
   return run.status !== 0 && run.status !== 2 && !isDeny(run.stdout)
 }
 
@@ -1020,7 +1020,7 @@ async function main(timing) {
   // exit 2 (Claude Code blocks on it). Otherwise a run in any tree that
   // timed out or ended without an answer blocks the call: Claude Code
   // would let it through.
-  const answer = runs.find((candidate) => isDeny(candidate.stdout) && !candidate.timedOut) ?? runs.find((candidate) => candidate.status === 2 && !candidate.signal && !candidate.error && !candidate.timedOut)
+  const answer = runs.find((candidate) => isDeny(candidate.stdout) && !candidate.timedOut) ?? runs.find((candidate) => candidate.status === 2)
   const late = answer ? [] : runs.filter((candidate) => candidate.timedOut)
   if (late.length > 0) {
     process.stdout.write(denyResponse(timeoutReason(late.map((candidate) => candidate.dir), (deadline - started) / 1000, fromHost)))
