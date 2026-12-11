@@ -181,7 +181,7 @@ test('should refuse an unfixed finding with no disposition when requireFindingDi
   const missing = check(dir, `${base}..HEAD`)
   assert.equal(missing.status, 1, missing.out)
   assert.match(missing.out, /Merge a/)
-  assert.match(missing.out, /`code-reviewer` has 1 unfixed finding .* but 0 Review-finding lines/)
+  assert.match(missing.out, /`code-reviewer` has 1 unfixed finding .* but 0 deferred or rejected Review-finding lines/)
   merge('b', 'src/b.kt', `Merge b\n\n${UNFIXED}\nReview-finding: code-reviewer nit rejected: house style allows it`)
   const last = git('rev-parse', 'HEAD~1')
   const complete = check(dir, `${last}..HEAD`)
