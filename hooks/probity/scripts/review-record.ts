@@ -124,10 +124,16 @@ for (const commit of firstParentCommits(args.range!)) {
   const problems = [...record.errors]
   if (problems.length === 0 && review.record?.requireFindingDispositions) problems.push(...findingDispositionProblems(record))
   if (problems.length === 0 && routed.has(commit)) {
-    const input = collectDiff(top, { base: `${commit}^1`, head: commit })
-    const routing = routeReview(review, input, top, obligations)
-    if (requireRouted) problems.push(...routedAgentProblems(record, routing))
-    if (review.record?.requireObligations) problems.push(...missingObligations(record, routing))
+    try {
+      const input = collectDiff(top, { base: `${commit}^1`, head: commit })
+      const routing = routeReview(review, input, top, obligations)
+      if (requireRouted) problems.push(...routedAgentProblems(record, routing))
+      if (review.record?.requireObligations) problems.push(...missingObligations(record, routing))
+    } catch (error) {
+      // Fail closed, on one line: a commit with no parent, say, can't be diffed.
+      const cause = (error instanceof Error ? error.message : String(error)).split('\n')[0]
+      problems.push(`could not route this commit to check its reviewers (${cause})`)
+    }
   }
   if (problems.length > 0) {
     const subject = git('log', '-1', '--format=%h %s', commit)

@@ -339,7 +339,8 @@ export type ReviewRecordGit = {
 }
 
 function run(command: string, args: string[], cwd: string): string {
-  return execFileSync(command, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+  // A PR or MR diff can pass the 1 MiB default and fail with ENOBUFS; collectDiff allows the same.
+  return execFileSync(command, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 256 * 1024 * 1024 }).trim()
 }
 const lines = (text: string) => text.split('\n').map((line) => line.trim()).filter(Boolean)
 
@@ -842,7 +843,11 @@ export function requireReviewRecord(
         ...(options.requireObligations ? missingObligations(record, routing) : []),
       ]
     } catch (error) {
-      return [`could not route the merge to check its reviewers (${error instanceof Error ? error.message : String(error)})`]
+      const cause = error instanceof Error ? error.message : String(error)
+      const optOut = requireRouted ? '; or set `review.record.requireRoutedAgents: false` to stop checking routed reviewers' : ''
+      return [
+        `could not route the merge to check its reviewers (${cause}). If this is a shallow clone, fetch full history (\`git fetch --unshallow\`)${optOut}`,
+      ]
     }
   }
   const touchesEnforced = (list: () => string[]): boolean => {
