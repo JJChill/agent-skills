@@ -760,7 +760,7 @@ test('should match plugin-prefixed names on both lines as the bare persona', asy
 const refused: [string, string, RegExp, boolean][] = [
   ['a missing disposition, naming the reviewer and the count',
     COMPLETE.replace(/\nReview-finding: code-reviewer nit[^\n]*/, ''),
-    /`code-reviewer` has 2 unfixed findings \(5 found, 3 fixed\) but 1 Review-finding line/, false],
+    /`code-reviewer` has 2 unfixed findings \(5 found, 3 fixed\) but 1 deferred or rejected Review-finding line/, false],
   ['a deferred finding with no issue reference',
     COMPLETE.replace('deferred #412', 'deferred later'),
     /Review-finding: code-reviewer optional deferred later`.*deferred finding must name an issue/, false],
@@ -772,7 +772,7 @@ const refused: [string, string, RegExp, boolean][] = [
     /unknown severity `minor`/, false],
   ['a malformed disposition, counted as malformed',
     COMPLETE.replace('code-reviewer nit rejected:', 'code-reviewer nit ignored:'),
-    /`deferred <issue>` or `rejected: <reason>`[\s\S]*1 Review-finding line, 1 malformed/, false],
+    /`deferred <issue>` or `rejected: <reason>`[\s\S]*1 deferred or rejected Review-finding line, 1 malformed/, false],
   ['tallies that do not sum',
     COMPLETE.replace('3 optional', '2 optional'),
     /sum to 4/, true],
@@ -784,7 +784,7 @@ const refused: [string, string, RegExp, boolean][] = [
     /`security-auditor`.*recorded as skipped/, false],
   ['a disposition for a reviewer with no unfixed findings',
     `${CLEAN}\nReview-finding: code-reviewer nit rejected: style`,
-    /`code-reviewer` has 0 unfixed findings \(0 found, 0 fixed\) but 1 Review-finding line/, false],
+    /`code-reviewer` has 0 unfixed findings \(0 found, 0 fixed\) but 1 deferred or rejected Review-finding line/, false],
   ['findings with no severity tallies',
     'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 1 finding, 1 fixed)',
     /`code-reviewer` ran with 1 finding but gives no severity tallies/, false],
@@ -808,8 +808,8 @@ for (const [name, message, reason, refusedByDefault] of refused) {
 
 test('should show the disposition template when the opt-in refuses', async () => {
   const result = await judgeStrict('Merge b\n\nReviewed-by-agent: code-reviewer (ran, 1 finding: 1 nit)')
-  assert.match(result.reason ?? '', /Review-finding: <agent> <severity> deferred <#123, group\/repo#123, group\/repo!123, PROJ-123 or a URL>/)
-  assert.match(result.reason ?? '', /Review-finding: <agent> <severity> rejected: <reason>/)
+  assert.match(result.reason ?? '', /Review-finding: <agent> <severity>\[\/<class>\] deferred <#123, group\/repo#123, group\/repo!123, PROJ-123 or a URL>/)
+  assert.match(result.reason ?? '', /Review-finding: <agent> <severity>\[\/<class>\] rejected: <reason>/)
 })
 
 test('should be read as trailers by git interpret-trailers', () => {
@@ -878,7 +878,7 @@ test('should need no disposition for FYI notes', async () => {
 
 const settled: [string, string, RegExp][] = [
   ['a disposition for an FYI note', `${FYI}\nReview-finding: code-reviewer fyi rejected: context only`, /`Review-finding: code-reviewer fyi rejected: context only`: FYI notes need no disposition/],
-  ['an unfixed finding counted without its FYI notes', FYI.replace(/\nReview-finding[^\n]*/, ''), /`code-reviewer` has 1 unfixed finding \(4 found, 2 fyi, 1 fixed\) but 0 Review-finding lines/],
+  ['an unfixed finding counted without its FYI notes', FYI.replace(/\nReview-finding[^\n]*/, ''), /`code-reviewer` has 1 unfixed finding \(4 found, 2 fyi, 1 fixed\) but 0 deferred or rejected Review-finding lines/],
   ['more fixed than findings that are not FYI', 'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 2 findings: 1 nit, 1 fyi; 2 fixed)', /`code-reviewer` records 2 fixed of 2 findings, 1 of them FYI; FYI notes are not fixed/],
   ['a deferred critical finding',
     'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 1 finding: 1 critical)\nReview-finding: code-reviewer critical deferred #7',
@@ -898,4 +898,93 @@ for (const [name, message, reason] of settled) {
 test('should accept a rejected critical finding', async () => {
   const message = 'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 1 finding: 1 critical)\nReview-finding: code-reviewer critical rejected: the caller already holds the lock'
   assert.equal((await judgeStrict(message)).kind, 'pass')
+})
+
+// --- #263: a class per finding, and classed lines for fixed findings ------------
+
+const CLASSED = [
+  'Merge b',
+  '',
+  'Reviewed-by-agent: code-reviewer (ran, 5 findings: 1 required, 3 optional, 1 nit; 3 fixed)',
+  'Review-finding: code-reviewer required/missing-test fixed',
+  'Review-finding: code-reviewer optional/error-handling fixed',
+  'Review-finding: code-reviewer optional/error-handling deferred #412',
+  'Review-finding: code-reviewer nit/naming rejected: matches the formatter the project already runs',
+].join('\n')
+
+test('should parse a class after the severity and a fixed line that names one', () => {
+  const record = parseReviewRecord(CLASSED)
+  assert.deepEqual(record.findingErrors, [])
+  assert.deepEqual(record.findings, [
+    { agent: 'code-reviewer', severity: 'required', class: 'missing-test', disposition: 'fixed' },
+    { agent: 'code-reviewer', severity: 'optional', class: 'error-handling', disposition: 'fixed' },
+    { agent: 'code-reviewer', severity: 'optional', class: 'error-handling', disposition: 'deferred', issue: '#412' },
+    { agent: 'code-reviewer', severity: 'nit', class: 'naming', disposition: 'rejected', reason: 'matches the formatter the project already runs' },
+  ])
+})
+
+test('should read a line without a class exactly as before, with no class key', () => {
+  assert.deepEqual(parseReviewRecord(COMPLETE).findings[0], { agent: 'code-reviewer', severity: 'optional', disposition: 'deferred', issue: '#412' })
+})
+
+const badClassedLines: [string, string, RegExp][] = [
+  ['an uppercase class', 'optional/Error-handling deferred #4', /finding class `Error-handling`/],
+  ['an empty class', 'optional/ deferred #4', /finding class ``/],
+  ['a class with a trailing slash', 'optional/error-handling/ deferred #4', /finding class `error-handling\/`/],
+  ['a class with two slashes', 'optional//error-handling deferred #4', /finding class `\/error-handling`/],
+  ['two classes', 'optional/a/b deferred #4', /finding class `a\/b`/],
+  ['a fixed line without a class', 'required fixed', /a fixed line must name a class/],
+  ['text after fixed', 'required/missing-test fixed in 3f2a1c', /nothing follows `fixed`/],
+]
+for (const [name, rest, error] of badClassedLines) {
+  test(`should treat ${name} as a malformed finding line`, () => {
+    const record = parseReviewRecord(`Merge\n\nReviewed-by-agent: code-reviewer (ran, 1 finding: 1 required)\nReview-finding: code-reviewer ${rest}`)
+    assert.deepEqual(record.findings, [])
+    assert.deepEqual(record.errors, [])
+    assert.match(record.findingErrors.map((e) => e.error).join('\n'), error)
+  })
+}
+
+test('should pass classed and fixed lines with requireFindingDispositions on', async () => {
+  assert.equal((await judgeStrict(CLASSED)).kind, 'pass')
+  // fixed lines are optional: the same record without them still passes
+  assert.equal((await judgeStrict(CLASSED.replace(/\nReview-finding: [^\n]* fixed/g, ''))).kind, 'pass')
+})
+
+const classedRefusals: [string, string, RegExp][] = [
+  ['more fixed lines than the fixed count',
+    `${CLASSED}\nReview-finding: code-reviewer optional/naming fixed\nReview-finding: code-reviewer nit/naming fixed`,
+    /`code-reviewer` has 4 fixed Review-finding lines but records 3 fixed/],
+  ['fixed and unfixed lines of a severity beyond its tally',
+    CLASSED.replace('nit/naming rejected', 'required/naming rejected'),
+    /`code-reviewer` has 2 `required` Review-finding lines \(1 fixed, 1 unfixed\) but its tallies count 1/],
+  ['a fixed line for an FYI note',
+    'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 2 findings: 1 nit, 1 fyi; 1 fixed)\nReview-finding: code-reviewer fyi/context fixed',
+    /`Review-finding: code-reviewer fyi\/context fixed`: FYI notes need no disposition/],
+  ['a fixed line that does not stand in for an unfixed one',
+    CLASSED.replace(/\nReview-finding: code-reviewer nit\/naming rejected[^\n]*/, '\nReview-finding: code-reviewer nit/naming fixed'),
+    /`code-reviewer` has 2 unfixed findings \(5 found, 3 fixed\) but 1 deferred or rejected Review-finding line/],
+  ['a malformed class',
+    CLASSED.replace('optional/error-handling deferred', 'optional/Error deferred'),
+    /finding class `Error`/],
+]
+for (const [name, message, reason] of classedRefusals) {
+  test(`should refuse, with requireFindingDispositions on, ${name}`, async () => {
+    const result = await judgeStrict(message)
+    assert.equal(result.kind, 'violation')
+    assert.match(result.reason ?? '', reason)
+  })
+  test(`should still pass by default: ${name}`, async () => {
+    assert.equal((await judgeMessage(message)).kind, 'pass')
+  })
+}
+
+test('should show the class and the fixed line in the disposition template', async () => {
+  const result = await judgeStrict('Merge b\n\nReviewed-by-agent: code-reviewer (ran, 1 finding: 1 nit)')
+  assert.match(result.reason ?? '', /Review-finding: <agent> <severity>\/<class> fixed\n/)
+})
+
+test('should read classed lines as trailers in git interpret-trailers', () => {
+  const out = execFileSync('git', ['interpret-trailers', '--parse'], { input: CLASSED, encoding: 'utf8' })
+  assert.equal(out.trim().split('\n').filter((line) => line.startsWith('Review-finding: ')).length, 4)
 })

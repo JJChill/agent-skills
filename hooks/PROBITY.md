@@ -7,7 +7,7 @@ Probity is the second, required half of this distribution's install, not an add-
 | Page | What's there |
 |---|---|
 | [Rule catalogue](probity/docs/rules.md) | Every rule, the skill it enforces, and how |
-| [Options reference](probity/docs/options.md) | Every option beyond the layout globs: exclusions, harness and vendor adapters, review record and routing, the shell-write screen, layered imports, spec↔test traceability, the glossary, choosing the AI judge |
+| [Options reference](probity/docs/options.md) | Every option beyond the layout globs: exclusions, harness and vendor adapters, review record, report and routing, the shell-write screen, layered imports, spec↔test traceability, the glossary, choosing the AI judge |
 | [JS/TS preset](probity/docs/presets/js.md) | What the default enforces and doesn't, and turning on spec-first |
 | [Kotlin and KMP presets](probity/docs/presets/kotlin.md) | The Kotlin screens, the Kotlin TDD gate, KMP options |
 | [Swift preset](probity/docs/presets/swift.md) | The Xcode-specific screens, brownfield seam-gap rules, SwiftUI views |
@@ -58,7 +58,7 @@ Each skill's discipline maps to rules; the [rule catalogue](probity/docs/rules.m
   - an acceptance test cites an existing scenario, written spec first;
   - every scenario has a covering test before commit, and the test says what the scenario says.
 - **ubiquitous-language:** specs and code use the glossary's terms, and a term still in use can't be renamed away.
-- **code-review-and-quality:** a merge into a protected branch carries a review record, optionally listing the reviewers a router selected and, per reviewer, the severity of its findings and what happened to each one not fixed.
+- **code-review-and-quality:** a merge into a protected branch carries a review record, optionally listing the reviewers a router selected and, per reviewer, the severity and class of its findings and what happened to each one not fixed. `probity-review-report` sums those records over a branch's history: findings by severity, fix rate, unaccounted findings and recurring finding classes ([options reference](probity/docs/options.md#review-report-probity-review-report)).
 
 ## Presets
 
