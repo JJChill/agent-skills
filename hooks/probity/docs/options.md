@@ -127,7 +127,7 @@ Review-finding: code-reviewer nit rejected: matches the formatter the project al
   ```
 - **With the option on,** the gate and `probity-review-record` refuse a record when:
   - a reviewer that ran with findings has no tallies;
-  - a reviewer with N findings, M fixed and F tallied as `fyi` doesn't have exactly N − M − F well-formed `Review-finding:` lines, or M is more than N − F;
+  - a reviewer with N findings, M fixed and F tallied as `fyi` doesn't have exactly N − M − F well-formed deferred or rejected `Review-finding:` lines (`fixed` lines don't count), or M is more than N − F;
   - more lines of a severity, fixed and unfixed together, are listed than its tally counts;
   - a reviewer has more `fixed` lines than its fixed count M;
   - a `Review-finding:` line is malformed (a class that isn't kebab-case, a `fixed` line with no class or with text after it), names a reviewer that has no line or was skipped, has severity `fyi` (FYI notes need no disposition, and are never fixed), or defers a `critical` finding (a critical finding blocks the merge: fix it, or reject it with a reason if the reviewer was wrong).
