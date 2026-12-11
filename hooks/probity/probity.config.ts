@@ -77,14 +77,18 @@ const OPTIONS: JsPresetOptions = {
 
 // Review routing (hooks/probity/docs/options.md, "Review routing"):
 // `npx probity-review-route` lists the reviewers a diff needs. The
-// preset's routes send UI changes to design-conformance-reviewer; a source
-// change no route picks up gets code-reviewer. Add your own routes after
-// the preset's. This export only routes: to require the routed reviewers
-// in each merge's record, also add requireReviewRecord(review) to the
-// rules (options.md, "Review record").
+// preset's routes send UI changes to design-conformance-reviewer.
+// code-reviewer runs on every change: it is in `always`, not `fallback`,
+// because `fallback` runs only when no route fired anywhere in the merge,
+// so a merge that also touched one UI file would lose it. Add your own
+// routes after the preset's. The merge gate (add
+// requireReviewRecord(review) to the rules) and the CI job's
+// `probity-review-record --routed-range` (ci/ templates) each require the
+// routed reviewers in every merge's record. To keep routing advisory, add
+// `record: { requireRoutedAgents: false }`.
 export const review = reviewConfig({
   routes: [...presetReviewRoutes('js', OPTIONS)],
-  fallback: ['agent-skills:code-reviewer'],
+  always: ['agent-skills:code-reviewer'],
 })
 
 // probityConfig is defineConfig plus a judging-task label on every rule,
