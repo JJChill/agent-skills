@@ -7,6 +7,7 @@ import { kmpRuleEntries } from '../presets/kmp.ts'
 import { kotlinRuleEntries } from '../presets/kotlin.ts'
 import { withMechanicalEditFastPath } from './kotlin.ts'
 import { kotlinEditFacts } from './kotlin-edit-facts.ts'
+import type { AstGrepModule, AstGrepNode } from './kotlin-parser.ts'
 
 const PRODUCTION = '/repo/app/src/main/kotlin/com/example/Store.kt'
 const KMP_PRODUCTION = '/repo/sdk/core/src/commonMain/kotlin/com/example/Store.kt'
@@ -219,6 +220,57 @@ test('whitespace inside a string literal is code', async () => {
 test('joining two lines is judged, since Kotlin ends statements at line breaks', async () => {
   const before = STORE.replace('fun size(): Int = items.size', 'fun size(): Int = items\n        .size')
   assert.equal(await judged(PRODUCTION, before, STORE), true)
+})
+
+test('a token changed in place is judged', async () => {
+  const body = (expression: string) =>
+    STORE.replace('fun largest(a: Int, b: Int): Int = max(a, b)', `fun largest(a: Int, b: Int): Any? = ${expression}`)
+  const pairs: [string, string][] = [
+    ['a + b', 'a - b'],
+    ['a > 0 && b > 0', 'a > 0 || b > 0'],
+    ['(a as Any) as Int', '(a as Any) as? Int'],
+    ['max(a, 0)', 'max(a, 1)'],
+    ['a == b', 'a != b'],
+    ['(a as Any) is Int', '(a as Any) !is Int'],
+    ['a.coerceAtLeast(b)', 'b.coerceAtLeast(a)'],
+  ]
+  for (const [before, after] of pairs) {
+    assert.equal(await judged(PRODUCTION, body(before), body(after)), true, `${before} | ${after}`)
+  }
+})
+
+// The two parse guards, driven by a stand-in parser. No hand-written
+// input made this grammar version produce either shape (one file in a
+// consuming project did produce a zero-width token), and a later
+// version might produce both.
+function node(kind: string, text: string, start: number, children: AstGrepNode[] = []): AstGrepNode {
+  return {
+    kind: () => kind,
+    text: () => text,
+    range: () => ({ start: { index: start }, end: { index: start + text.length } }),
+    children: () => children,
+    ancestors: () => [],
+    findAll: () => [],
+  }
+}
+
+function standIn(children: (src: string) => AstGrepNode[]): AstGrepModule {
+  return {
+    registerDynamicLanguage: () => {},
+    parse: (_lang, src) => ({ root: () => node('source_file', src, 0, children(src)) }),
+  }
+}
+
+test('a comment node that is not a well-formed comment makes the facts unusable', () => {
+  const parser = standIn((src) => [node('simple_identifier', 'x', 0), node('multiline_comment', src.slice(2), 2)])
+  assert.equal(kotlinEditFacts('x /* open', 'x /* open', parser), null)
+  const closed = standIn((src) => [node('simple_identifier', 'x', 0), node('multiline_comment', src.slice(2), 2)])
+  assert.ok(kotlinEditFacts('x /* shut */', 'x /* shut */', closed))
+})
+
+test('a zero-width token makes the facts unusable', () => {
+  const parser = standIn(() => [node('simple_identifier', 'x', 0), node(')', '', 1)])
+  assert.equal(kotlinEditFacts('x', 'x', parser), null)
 })
 
 test('a code line added beside a comment change is judged', async () => {
