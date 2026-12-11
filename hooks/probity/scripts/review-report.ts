@@ -14,11 +14,13 @@
  * HEAD. `--all-first-parent` reads every first-parent commit, for
  * squash-merge workflows. Commits with no record, or a malformed one,
  * are counted and skipped. --min-class-count (default 3): a finding
- * class seen this often is listed as recurring. It needs no config file
- * and makes no model calls.
+ * class seen this often is listed as recurring. In a shallow clone it
+ * warns, since the history it reads may be cut short. It needs no config
+ * file and makes no model calls.
  *
  * Exit codes: 0 the report printed, 2 usage or git error.
  */
+import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 import { parseReviewRecord } from '../rules/review-record.js'
@@ -41,7 +43,7 @@ function parseArgs(argv: string[]): Args {
     const arg = argv[i]
     if (arg === '--range') {
       out.range = argv[++i]
-      if (!out.range || out.range.startsWith('--')) usage('--range needs <base>..<head>')
+      if (!out.range || out.range.startsWith('-')) usage(`--range needs <base>..<head>, not ${out.range ?? 'nothing'}`)
     } else if (arg === '--format') {
       const format = argv[++i]
       if (format !== 'text' && format !== 'json') usage(`--format takes text or json, not ${format ?? 'nothing'}`)
@@ -51,23 +53,42 @@ function parseArgs(argv: string[]): Args {
       if (!/^\d+$/.test(value) || Number(value) < 1) usage(`--min-class-count takes a whole number of 1 or more, not ${value || 'nothing'}`)
       out.minClassCount = Number(value)
     } else if (arg === '--all-first-parent') out.allFirstParent = true
-    else if (arg === '--root') out.root = resolve(argv[++i] ?? '.')
+    else if (arg === '--root') out.root = resolve(argv[++i] ?? usage('--root needs a directory'))
     else usage(`Unknown argument: ${arg}`)
   }
   return out
 }
 
+/** git's own stderr, or the error's message when git never ran. */
+function gitError(error: unknown): string {
+  const stderr = (error as { stderr?: unknown })?.stderr
+  const text = stderr ? String(stderr) : error instanceof Error ? error.message : String(error)
+  return text.trim().replace(/\s*\n\s*/g, '; ')
+}
+
 const args = parseArgs(process.argv.slice(2))
+if (!existsSync(args.root)) usage(`--root ${args.root} does not exist`)
+const git = gitIn(args.root)
 const range = args.range ?? 'HEAD'
+let shallow
+try {
+  shallow = git('rev-parse', '--is-shallow-repository') === 'true'
+} catch (error) {
+  usage(`git could not read ${args.root}: ${gitError(error)}`)
+}
 let messages
 try {
-  messages = firstParentMessages(gitIn(args.root), range, args.allFirstParent)
-} catch {
-  usage(`git could not list the range ${range} (in CI, check out full history: fetch-depth: 0)`)
+  messages = firstParentMessages(git, range, args.allFirstParent)
+} catch (error) {
+  usage(
+    `git could not list the range ${range}: ${gitError(error)}` +
+      (shallow ? ' (this is a shallow clone; fetch full history, in CI fetch-depth: 0)' : ''),
+  )
 }
+if (shallow) console.error('warning: this is a shallow clone, so the report may miss history; fetch full history (in CI, fetch-depth: 0)')
 const report = summarizeReviewRecords(
   messages.map(({ commit, subject, message }) => ({ commit, subject, record: parseReviewRecord(message) })),
-  { range: args.range, minClassCount: args.minClassCount },
+  { range: args.range, minClassCount: args.minClassCount, shallow },
 )
 process.stdout.write(
   args.format === 'json' ? `${JSON.stringify(report, null, 2)}\n` : `${reviewReportText(report, { allFirstParent: args.allFirstParent })}\n`,

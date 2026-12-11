@@ -119,3 +119,61 @@ for (const [name, args, message] of usageErrors) {
     assert.match(err, /Usage: probity-review-report/)
   })
 }
+
+// --- review follow-up ------------------------------------------------------------
+
+test('should read commits whose messages hold the control characters a field split might use', (t) => {
+  const { dir, merge } = repo(t)
+  merge('a', 'Merge a\n\nbody with \x1e and \x1f in it\n\nReviewed-by-agent: code-reviewer (ran, 0 findings)')
+  merge('b', 'Merge b \x1f\x1e\n\nReviewed-by-agent: code-reviewer (ran, 0 findings)')
+  merge('c', 'Merge c\n\nReviewed-by-agent: code-reviewer (ran, 0 findings)')
+  const { status, out, err } = report(dir)
+  assert.equal(status, 0, err)
+  assert.match(out, /3 merges read: 3 with a review record, 0 without one, 0 malformed/)
+})
+
+test('should warn on stderr, in the text and in the JSON when the clone is shallow', (t) => {
+  const { dir } = history(t)
+  const clone = mkdtempSync(join(tmpdir(), 'review-report-shallow-'))
+  t.after(() => rmSync(clone, { recursive: true, force: true }))
+  execFileSync('git', ['clone', '-q', '--depth', '1', `file://${dir}`, clone])
+  const text = report(clone)
+  assert.equal(text.status, 0, text.err)
+  assert.match(text.err, /shallow clone/)
+  assert.match(text.out, /Warning: this is a shallow clone/)
+  assert.equal(JSON.parse(report(clone, ['--format', 'json']).out).shallow, true)
+  assert.equal(JSON.parse(report(dir, ['--format', 'json']).out).shallow, false)
+  const cut = report(clone, ['--range', 'HEAD~3..HEAD'])
+  assert.equal(cut.status, 2)
+  assert.match(cut.err, /fetch-depth: 0/)
+})
+
+test('should pass on git\'s own message, without the fetch-depth hint, for other git errors', (t) => {
+  const plain = mkdtempSync(join(tmpdir(), 'review-report-plain-'))
+  t.after(() => rmSync(plain, { recursive: true, force: true }))
+  const notRepo = report(plain)
+  assert.equal(notRepo.status, 2)
+  assert.match(notRepo.err, /not a git repository/i)
+  execFileSync('git', ['init', '-q', plain])
+  const empty = report(plain)
+  assert.equal(empty.status, 2)
+  assert.match(empty.err, /git could not list the range HEAD: .+/)
+  const missing = report(join(plain, 'nowhere'))
+  assert.equal(missing.status, 2)
+  assert.match(missing.err, /--root .*nowhere does not exist/)
+  const { dir } = repo(t)
+  const zero = report(dir, ['--range', `${'0'.repeat(40)}..HEAD`])
+  assert.equal(zero.status, 2)
+  assert.match(zero.err, /git could not list the range 0+\.\.HEAD: .+/)
+  for (const res of [notRepo, empty, missing, zero]) assert.doesNotMatch(res.err, /fetch-depth/)
+})
+
+test('should refuse a --range that git would read as an option, and a --root with no directory', (t) => {
+  const { dir } = repo(t)
+  const option = report(dir, ['--range', '-n1'])
+  assert.equal(option.status, 2)
+  assert.match(option.err, /--range needs <base>\.\.<head>/)
+  const res = spawnSync(TSX, [SCRIPT, '--root'], { encoding: 'utf8' })
+  assert.equal(res.status, 2)
+  assert.match(res.stderr, /--root needs a directory/)
+})
