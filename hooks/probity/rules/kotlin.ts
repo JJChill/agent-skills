@@ -9,7 +9,7 @@ import {
 } from './gates.js'
 import { splitTopLevelCommands } from './commit-target.js'
 import { loadKotlinAstGrep, type AstGrepModule, type AstGrepNode } from './kotlin-parser.js'
-import { kotlinEditFacts, type KotlinEditFacts } from './mechanical-edit.js'
+import { kotlinEditFacts, type KotlinEditFacts } from './kotlin-edit-facts.js'
 import type { ApiDumpFormat, ExportLanguage } from './ports-and-adapters.js'
 
 /**

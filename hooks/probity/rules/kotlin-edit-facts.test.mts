@@ -6,7 +6,7 @@ import type { Rule, RuleContext, RuleEntry, RuleResult } from '@nizos/probity'
 import { kmpRuleEntries } from '../presets/kmp.ts'
 import { kotlinRuleEntries } from '../presets/kotlin.ts'
 import { withMechanicalEditFastPath } from './kotlin.ts'
-import { kotlinEditFacts } from './mechanical-edit.ts'
+import { kotlinEditFacts } from './kotlin-edit-facts.ts'
 
 const PRODUCTION = '/repo/app/src/main/kotlin/com/example/Store.kt'
 const KMP_PRODUCTION = '/repo/sdk/core/src/commonMain/kotlin/com/example/Store.kt'
