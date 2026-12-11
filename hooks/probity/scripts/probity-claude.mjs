@@ -518,10 +518,41 @@ export function noAnswerReason(run, command) {
 /** The runs' default deadline: below Claude Code's 600-second hook timeout. */
 export const DEFAULT_TIMEOUT_S = 540
 
-/** `PROBITY_CLAUDE_TIMEOUT_S` as seconds: a positive number, else {@link DEFAULT_TIMEOUT_S}. */
+/** The largest timeout: a timer can wait at most 2^31-1 ms. */
+const MAX_TIMEOUT_S = 2_147_483
+
+/**
+ * Above this, the runs can only be stopped in time under a hook
+ * `timeout` raised to at least 5 seconds more: up to a second to stop
+ * the trees, and the 3-second backstop.
+ */
+const WARN_ABOVE_S = 595
+
+/** `ms` as a timer delay: Node runs a delay over 2^31-1 ms at once. */
+function timerDelay(ms) {
+  return Math.min(Math.max(0, ms), 2 ** 31 - 1)
+}
+
+/**
+ * `PROBITY_CLAUDE_TIMEOUT_S` as seconds: a plain decimal number from 1
+ * to {@link MAX_TIMEOUT_S}, else {@link DEFAULT_TIMEOUT_S}. Hex,
+ * exponents and signs are not taken, so a typo can't block every call.
+ */
 export function timeoutSeconds(raw) {
-  const seconds = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : Number.NaN
-  return Number.isFinite(seconds) && seconds > 0 ? seconds : DEFAULT_TIMEOUT_S
+  const text = typeof raw === 'string' ? raw.trim() : ''
+  if (!/^\d+(\.\d+)?$/.test(text)) return DEFAULT_TIMEOUT_S
+  const seconds = Number(text)
+  return seconds >= 1 && seconds <= MAX_TIMEOUT_S ? seconds : DEFAULT_TIMEOUT_S
+}
+
+/** The stderr line for a timeout too long for Claude Code's default hook timeout, or null. */
+export function timeoutWarning(env) {
+  const seconds = timeoutSeconds(env.PROBITY_CLAUDE_TIMEOUT_S)
+  if (seconds <= WARN_ABOVE_S) return null
+  return (
+    `probity-claude: PROBITY_CLAUDE_TIMEOUT_S is ${seconds} seconds, so a run that hangs is only blocked in time ` +
+    "if the hook's timeout is at least 5 seconds above it (Claude Code's default is 600).\n"
+  )
 }
 
 /**
@@ -673,7 +704,7 @@ async function runUntil(handles, deadline) {
   const late = await Promise.race([
     Promise.all(handles.map((handle) => handle.done)).then(() => false),
     new Promise((resolveLate) => {
-      timer = setTimeout(() => resolveLate(true), Math.max(0, deadline - Date.now()))
+      timer = setTimeout(() => resolveLate(true), timerDelay(deadline - Date.now()))
     }),
   ])
   clearTimeout(timer)
@@ -1009,6 +1040,8 @@ function writeNow(response) {
  */
 export async function runAsHook(entry) {
   const timing = runDeadline(process.env)
+  const warning = timeoutWarning(process.env)
+  if (warning) process.stderr.write(warning)
   const onExit = (code) => {
     if (code === 0 || code === 2) return
     const cause = code === 13 ? ' (a top-level await never settled: a config that never finishes loading, for example)' : ''
@@ -1025,7 +1058,7 @@ export async function runAsHook(entry) {
     }
     writeNow(denyResponse(timeoutReason([dir], (timing.deadline - timing.started) / 1000, timing.fromHost)))
     process.exit(0)
-  }, Math.max(0, timing.deadline + BACKSTOP_MS - Date.now()))
+  }, timerDelay(timing.deadline + BACKSTOP_MS - Date.now()))
   backstop.unref()
   try {
     await entry(timing)
