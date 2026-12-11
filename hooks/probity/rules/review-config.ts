@@ -56,7 +56,15 @@ export type ReviewRoute = {
    *  files outside `testPaths`; 'code' adds test sources. Non-code and
    *  binary files are never grepped. */
   lines?: 'prod' | 'code'
+  /** Whether `agent` may be recorded as skipped when this route fires,
+   *  judged only with `record.requireRoutedAgents` (#264). 'reason'
+   *  (default): any reason. 'never': it must run. A list of kebab-case
+   *  keys: the skip reason must be one key, alone or followed by
+   *  `: <explanation>`. */
+  skip?: SkipPolicy
 }
+
+export type SkipPolicy = 'reason' | 'never' | string[]
 
 export type ReviewConfig = {
   /** The branch reviews are measured against. Default 'main'. */
@@ -92,3 +100,24 @@ export function reviewConfig(config: ReviewConfig): ReviewConfig {
 }
 
 export const DEFAULT_PROTECTED_BRANCHES = ['main', 'master']
+
+const SKIP_KEY = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+
+/** Throws on a route field the router cannot use; the message names the route's agent. */
+export function validateReviewConfig(config: ReviewConfig): void {
+  for (const route of config.routes ?? []) {
+    const fail = (what: string): never => {
+      throw new Error(`Invalid review route for ${route.agent}: ${what}`)
+    }
+    const { skip } = route
+    if (skip === undefined || skip === 'reason' || skip === 'never') continue
+    if (!Array.isArray(skip)) fail(`skip must be 'reason', 'never' or a list of kebab-case keys, not ${JSON.stringify(skip)}`)
+    if (skip.length === 0) fail("an empty list would refuse every skip; write skip: 'never'")
+    const seen = new Set<string>()
+    for (const key of skip as unknown[]) {
+      if (typeof key !== 'string' || !SKIP_KEY.test(key)) fail(`skip key ${JSON.stringify(key)} is not kebab-case (e.g. 'no-visual-change')`)
+      if (seen.has(key as string)) fail(`skip key ${JSON.stringify(key)} is listed twice`)
+      seen.add(key as string)
+    }
+  }
+}

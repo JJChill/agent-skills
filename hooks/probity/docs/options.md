@@ -199,13 +199,38 @@ export const review = reviewConfig({
 - **Agent names** keep their configured spelling (`agent-skills:security-auditor`). An agent is listed once, with every reason it fired.
 - **Globs** in `paths` and `ignore` are relative to `root` (default: the repository root). Regex options are tested against repo-relative paths. Don't point `root` at an absolute path in one checkout: run from another worktree, nothing would match. The CLIs warn when `root` lies outside the repository they route.
 
-**The CLI.** `npx probity-review-route [--base <ref>] [--format text|json]` prints one `agent|why` line per agent, so it can replace a hand-written router hook.
+**The CLI.** `npx probity-review-route [--base <ref>] [--format text|json]` prints one `agent|why` line per agent, so it can replace a hand-written router hook. An agent whose routes set a [skip policy](#skip-policy) gets a third field, `agent|why|skip: never` or `agent|why|skip: no-visual-change, no-design-source`; in JSON it gets `skip` (`"never"` or the accepted keys, an empty list when the routes' lists share none), `skipWhy` (the reasons of the routes with a policy) and `triggers` (the files that fired those routes, with `(an added line)` after a file fired by an added line; the line itself is never printed, since a content route may match a secret). Agents without a policy print as before.
 
 - The base defaults to the merge-base with `origin/<mainBranch>`.
 - The diff runs from the base to the working tree, plus the index and any untracked files that aren't gitignored.
 - It reads only added lines, never the `+++ b/<path>` header, so a file name can't fire a content route.
 
 **Requiring the routed agents.** With `record.requireRoutedAgents`, the merge gate routes what the merge brings in and denies a record that doesn't list each selected agent (ran, or skipped with a reason). A routing error denies (fail safe). In CI, pass `--routed-range <before>..HEAD` (in GitHub Actions, `${{ github.event.before }}..HEAD`) to `probity-review-record`, so only newly pushed merges are judged against today's routes; re-routing old merges would fail every merge made before a route existed. An all-zero start (a new branch or a force push) skips the routed checks.
+
+<a id="skip-policy"></a>**Skip policy (`skip` on a route, [#264](https://github.com/JJChill/agent-skills/issues/264)).** By default a routed reviewer may be recorded as `(skipped: <reason>)` with any reason. A route can make that stricter for the reviewer it selects:
+
+| `skip` | When the route fires, the reviewer… |
+|---|---|
+| `'reason'` (default) | may be skipped with any reason |
+| `'never'` | must run; any skip is refused |
+| `['key', …]` | may be skipped only with a reason that is one of the keys, alone or followed by `: <explanation>` |
+
+```ts
+export const review = reviewConfig({
+  routes: [
+    { agent: 'agent-skills:design-conformance-reviewer', why: 'UI sources changed',
+      paths: ['ui/**', '**/*Screen.kt'], skip: ['no-visual-change', 'no-design-source'] },
+  ],
+  record: { enforceForPaths: CODE, requireRoutedAgents: true },
+})
+```
+
+With that route fired, `Reviewed-by-agent: design-conformance-reviewer (skipped: no-visual-change: strings moved to resources)` and `(skipped: no-design-source)` pass. `(skipped: looked fine)`, `(skipped: no-visual-changes)`, `(skipped: No-visual-change)`, `(skipped: no-visual-change:)` and `(skipped: no-visual-change because …)` are refused: the key must match exactly, in lower case, and an explanation needs a colon, exactly one space and some text (two spaces or a tab are refused). Trailing spaces after the reason are ignored. The refusal names the reviewer, the reasons of the routes with a policy that selected it (not the reasons of other routes, `always` or an obligation that also selected it), the files that fired those routes, and the accepted keys.
+
+- **Keys** are kebab-case, each listed once. A policy that is not `'reason'`, `'never'` or a non-empty list of distinct kebab-case keys is a config error, raised when `requireReviewRecord` is built and when either CLI loads the config (exit 2).
+- **Several routes selecting one reviewer** combine to the strictest policy: `'never'` wins over any list and over `'reason'`; `'reason'` adds nothing; with several lists the reason must satisfy each, so only keys in every list are accepted. Lists that share no key leave nothing to accept, so only a run passes, and the refusal says so.
+- **`always` and `fallback`** agents are plain names and take no policy: they stay at `'reason'`, unless a route with a policy also selects them.
+- **Only with `record.requireRoutedAgents`.** The gate, and `probity-review-record` inside `--routed-range`, judge the policy; with the option off, or for a route without `skip`, nothing changes. The record grammar is unchanged: the reason after `skipped: ` is still free text.
 
 ## Review obligations (TDD exemptions that name a reviewer)
 
