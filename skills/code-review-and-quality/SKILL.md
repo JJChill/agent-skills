@@ -267,6 +267,7 @@ Visual-check: ran (390w webkit, 1280w chromium; states: loading, empty, error, p
 
   Coin a new kebab-case class only when none fits, and name the kind of problem, not the specific bug: `error-handling`, not `retry-loop-swallows-timeout`. A project can keep its own additions in its agent instructions. A class not on the list is still valid.
 - `Review-obligation: <id> (addressed by <agent>)`: one line for each review obligation the diff incurred (a TDD exemption that requires a reviewer).
+- When `probity-review-route` prints a third field for a reviewer, it is that route's skip policy. `|skip: never`: run the reviewer. `|skip: <key>, …`: run it, or record `(skipped: <key>)` or `(skipped: <key>: <explanation>)` with one of those keys and one space after the colon; any other reason is refused at the merge.
 - `Visual-check:` records what the visual verification checkpoint captured, or `skipped: <reason>`.
 - Keep the record and any other trailers (`Co-Authored-By`, `Signed-off-by`) in **one** final block, with no blank line between them. A trailer paragraph after the record hides it from git and from the gate.
 - Merge with `git merge --no-ff <branch> -m "…"`. A fast-forward merge creates no commit to hold the record.
