@@ -15,6 +15,23 @@
 const isSpace = (c: string) => c === ' ' || c === '\t' || c === '\f'
 const isLineBreak = (c: string) => c === '\n' || c === '\r'
 
+/** What the scanner learned about a text besides its comment-free form. */
+export type KotlinLexicalReport = {
+  /** The comment-free text (see {@link kotlinCommentFreeText}), or null
+   *  when the scanner gave up before the end. */
+  text: string | null
+  /** A block comment was left open. */
+  unclosedComment: boolean
+  /** The most strings open at once, a string inside another string's
+   *  `${ }` counting one deeper. 0 when there is no string. */
+  maxStringDepth: number
+  /** A raw string holds a backslash right before `"` or `$`, where the
+   *  tree-sitter grammar reads an escape and Kotlin does not. */
+  rawStringBackslash: boolean
+}
+
+type State = { maxStringDepth: number; unclosedComment: boolean; rawStringBackslash: boolean }
+
 /**
  * `src` with every comment removed and each run of whitespace and
  * comments outside literals reduced to one line break, when the run
@@ -23,6 +40,23 @@ const isLineBreak = (c: string) => c === '\n' || c === '\r'
  * the scanner meets something it does not fully understand.
  */
 export function kotlinCommentFreeText(src: string): string | null {
+  return kotlinLexicalReport(src).text
+}
+
+/** The scanner's full reading of `src`: see {@link KotlinLexicalReport}. */
+export function kotlinLexicalReport(src: string): KotlinLexicalReport {
+  const state: State = { maxStringDepth: 0, unclosedComment: false, rawStringBackslash: false }
+  let text: string | null
+  try {
+    text = scan(src, state)
+  } catch {
+    // Nesting deep enough to exhaust the stack: not understood.
+    text = null
+  }
+  return { text, ...state }
+}
+
+function scan(src: string, state: State): string | null {
   const out: string[] = []
   let separator = ''
   const emit = (text: string) => {
@@ -30,7 +64,8 @@ export function kotlinCommentFreeText(src: string): string | null {
     separator = ''
     out.push(text)
   }
-  let i = 0
+  // Kotlin reads a first line starting with `#!` as a comment.
+  let i = src.startsWith('#!') ? lineCommentEnd(src, 0) : 0
   while (i < src.length) {
     const c = src[i]!
     if (isLineBreak(c)) {
@@ -43,12 +78,12 @@ export function kotlinCommentFreeText(src: string): string | null {
       i = lineCommentEnd(src, i)
       if (separator !== '\n') separator = ' '
     } else if (src.startsWith('/*', i)) {
-      const end = blockCommentEnd(src, i)
+      const end = blockCommentEnd(src, i, state)
       if (end < 0) return null
       i = end
       if (separator !== '\n') separator = ' '
     } else if (c === '"' || c === "'" || c === '`') {
-      const end = literalEnd(src, i)
+      const end = literalEnd(src, i, state, 0)
       if (end < 0) return null
       emit(src.slice(i, end))
       i = end
@@ -68,7 +103,7 @@ function lineCommentEnd(src: string, from: number): number {
 }
 
 /** Block comments nest. -1 when one is left open. */
-function blockCommentEnd(src: string, from: number): number {
+function blockCommentEnd(src: string, from: number, state: State): number {
   let depth = 0
   let i = from
   while (i < src.length) {
@@ -83,11 +118,13 @@ function blockCommentEnd(src: string, from: number): number {
       i++
     }
   }
+  state.unclosedComment = true
   return -1
 }
 
-/** The end of the literal that opens at `from`, or -1. */
-function literalEnd(src: string, from: number): number {
+/** The end of the literal that opens at `from`, inside `open` strings,
+ *  or -1. */
+function literalEnd(src: string, from: number, state: State, open: number): number {
   const c = src[from]
   if (c === '`') {
     for (let i = from + 1; i < src.length; i++) {
@@ -106,11 +143,15 @@ function literalEnd(src: string, from: number): number {
   }
   // A multi-dollar string (`$$"..."`) changes what a template is; give up.
   if (from > 0 && src[from - 1] === '$') return -1
-  return src.startsWith('"""', from) ? rawStringEnd(src, from + 3) : stringEnd(src, from + 1)
+  const depth = open + 1
+  if (depth > state.maxStringDepth) state.maxStringDepth = depth
+  return src.startsWith('"""', from)
+    ? rawStringEnd(src, from + 3, state, depth)
+    : stringEnd(src, from + 1, state, depth)
 }
 
 /** A regular string: `\` escapes, `${ }` templates, no line breaks. */
-function stringEnd(src: string, from: number): number {
+function stringEnd(src: string, from: number, state: State, depth: number): number {
   let i = from
   while (i < src.length) {
     const c = src[i]!
@@ -121,7 +162,7 @@ function stringEnd(src: string, from: number): number {
     } else if (isLineBreak(c)) {
       return -1
     } else if (src.startsWith('${', i)) {
-      i = templateEnd(src, i + 2)
+      i = templateEnd(src, i + 2, state, depth)
       if (i < 0) return -1
     } else {
       i++
@@ -132,7 +173,7 @@ function stringEnd(src: string, from: number): number {
 
 /** A raw string: no escapes, `${ }` templates; it ends at the end of the
  *  first run of three or more quotes, the extra ones being content. */
-function rawStringEnd(src: string, from: number): number {
+function rawStringEnd(src: string, from: number, state: State, depth: number): number {
   let i = from
   while (i < src.length) {
     if (src.startsWith('"""', i)) {
@@ -140,8 +181,9 @@ function rawStringEnd(src: string, from: number): number {
       while (src[end] === '"') end++
       return end
     }
+    if (src[i] === '\\' && (src[i + 1] === '"' || src[i + 1] === '$')) state.rawStringBackslash = true
     if (src.startsWith('${', i)) {
-      i = templateEnd(src, i + 2)
+      i = templateEnd(src, i + 2, state, depth)
       if (i < 0) return -1
     } else {
       i++
@@ -151,7 +193,7 @@ function rawStringEnd(src: string, from: number): number {
 }
 
 /** The code of a `${ }` template up to its matching brace, or -1. */
-function templateEnd(src: string, from: number): number {
+function templateEnd(src: string, from: number, state: State, open: number): number {
   let depth = 1
   let i = from
   while (i < src.length) {
@@ -164,12 +206,12 @@ function templateEnd(src: string, from: number): number {
       i++
       if (depth === 0) return i
     } else if (c === '"' || c === "'" || c === '`') {
-      i = literalEnd(src, i)
+      i = literalEnd(src, i, state, open)
       if (i < 0) return -1
     } else if (src.startsWith('//', i)) {
       i = lineCommentEnd(src, i)
     } else if (src.startsWith('/*', i)) {
-      i = blockCommentEnd(src, i)
+      i = blockCommentEnd(src, i, state)
       if (i < 0) return -1
     } else {
       i++

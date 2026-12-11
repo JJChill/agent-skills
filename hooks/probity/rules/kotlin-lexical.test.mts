@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { importLineNames, kotlinCommentFreeText, mentionsIdentifier, splitImportLines } from './kotlin-lexical.ts'
+import {
+  importLineNames,
+  kotlinCommentFreeText,
+  kotlinLexicalReport,
+  mentionsIdentifier,
+  splitImportLines,
+} from './kotlin-lexical.ts'
 
 const text = kotlinCommentFreeText
 
@@ -54,6 +60,45 @@ test('character literals and backticked names are literals', () => {
 
 test('a multi-dollar string is not understood, so it is reported as such', () => {
   assert.equal(text('val s = $$"""a ${b} $$c"""'), null)
+})
+
+test('a first line starting with #! is a comment, as in Kotlin', () => {
+  // A `/*` in the shebang must not hide the code under it.
+  const before = '#!/usr/bin/env kotlin /*\nprintln(1)\n// */\n'
+  assert.equal(text(before), 'println(1)')
+  assert.notEqual(text(before), text(before.replace('println(1)', 'println(2)')))
+  // Only on the first line.
+  assert.equal(text('val a = 1\n#!x'), 'val a = 1\n#!x')
+})
+
+test('the report gives the deepest nesting of strings inside templates', () => {
+  assert.equal(kotlinLexicalReport('val s = "a"').maxStringDepth, 1)
+  assert.equal(kotlinLexicalReport(`val s = "${'${a}'.repeat(3000)}"`).maxStringDepth, 1)
+  assert.equal(kotlinLexicalReport('val s = "a${"b${"""c${"d"}"""}"}"').maxStringDepth, 4)
+  assert.equal(kotlinLexicalReport(`val s = ${'"${'.repeat(1025)}1${'}"'.repeat(1025)}`).maxStringDepth, 1025)
+  assert.equal(kotlinLexicalReport('val x = 1').maxStringDepth, 0)
+})
+
+test('the report flags a comment left open, inside a template too', () => {
+  for (const src of ['val a = 1 /* open\nval b = 2', 'val s = "${ 1 /* open }"']) {
+    const report = kotlinLexicalReport(src)
+    assert.equal(report.text, null, src)
+    assert.equal(report.unclosedComment, true, src)
+  }
+  assert.equal(kotlinLexicalReport('val a = 1 /* shut */').unclosedComment, false)
+  assert.equal(kotlinLexicalReport('val s = "/* not a comment"').unclosedComment, false)
+})
+
+test('the report flags a raw string holding a backslash before a quote or dollar sign', () => {
+  assert.equal(kotlinLexicalReport('val a = """x\\"""').rawStringBackslash, true)
+  assert.equal(kotlinLexicalReport('val a = """x\\$y"""').rawStringBackslash, true)
+  assert.equal(kotlinLexicalReport('val a = """x\\n"""').rawStringBackslash, false)
+  assert.equal(kotlinLexicalReport('val a = "x\\""').rawStringBackslash, false)
+})
+
+test('nesting deep enough to overflow the scanner is reported as unread, not thrown', () => {
+  const report = kotlinLexicalReport(`val s = ${'"${'.repeat(100000)}1${'}"'.repeat(100000)}`)
+  assert.equal(report.text, null)
 })
 
 test('import lines are told apart from code', () => {
