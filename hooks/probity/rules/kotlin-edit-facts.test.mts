@@ -284,6 +284,36 @@ test('a zero-width token makes the facts unusable', () => {
   assert.equal(kotlinEditFacts('x', 'x', parser), null)
 })
 
+// Two independent readings must agree. A stand-in that reads every file
+// the same way plays a reading with a bug in it.
+const blindParser = standIn((src) => [
+  { ...node('string_literal', 'same', 0), range: () => ({ start: { index: 0 }, end: { index: src.length } }) },
+])
+const blindScanner = () => 'same'
+
+test('the lexical scanner alone stops a pass the tree wrongly allows', () => {
+  const changed = STORE.replace('items.size', 'items.size + 1')
+  assert.equal(kotlinEditFacts(STORE, changed, blindParser)?.codeUnchanged, false)
+  const rebound = STORE.replace('import kotlin.math.max\n', 'import kotlin.math.max\nimport com.example.fakes.println\n')
+  assert.equal(kotlinEditFacts(STORE, rebound, blindParser)?.importChangeIsInert, false)
+  // Both readings blind: the stand-ins really do say "unchanged".
+  assert.equal(kotlinEditFacts(STORE, changed, blindParser, blindScanner)?.codeUnchanged, true)
+})
+
+test('the tree alone stops a pass the lexical scanner wrongly allows', () => {
+  const changed = STORE.replace('items.size', 'items.size + 1')
+  assert.equal(kotlinEditFacts(STORE, changed, undefined, blindScanner)?.codeUnchanged, false)
+  const rebound = STORE.replace('import kotlin.math.max\n', 'import kotlin.math.max\nimport com.example.fakes.println\n')
+  assert.equal(kotlinEditFacts(STORE, rebound, undefined, blindScanner)?.importChangeIsInert, false)
+})
+
+test('a file the lexical scanner does not understand reaches the judge', async () => {
+  assert.equal(kotlinEditFacts(STORE, STORE, undefined, () => null), null)
+  // A multi-dollar string, which the scanner gives up on.
+  const multiDollar = STORE.replace('"added $item"', '$$"added $$item"')
+  assert.equal(await judged(PRODUCTION, multiDollar, multiDollar.replace('Keeps items', 'Holds items')), true)
+})
+
 test('a code line added beside a comment change is judged', async () => {
   const after = STORE.replace('Keeps items in memory.', 'Keeps items.').replace(
     '        items.add(item)',

@@ -4,6 +4,12 @@ import {
   type AstGrepModule,
   type AstGrepNode,
 } from './kotlin-parser.js'
+import {
+  importLineNames,
+  kotlinCommentFreeText,
+  mentionsIdentifier,
+  splitImportLines,
+} from './kotlin-lexical.js'
 
 /**
  * What a Kotlin write changes, decided on the whole file before and
@@ -88,39 +94,66 @@ type Scan = {
 /**
  * The facts for a write that turns `before` into `after`, or null when
  * they can't be trusted: no parser, a file over the size the rules read,
- * a lone carriage return, too many comment openers, or source the parser
- * could not read cleanly. Null means "ask the judge".
+ * a lone carriage return, text not safe to parse, or source the parser
+ * or the lexical scanner could not read cleanly. Null means "ask the
+ * judge".
+ *
+ * Two independent readings decide every "unchanged": the tree-sitter
+ * parse and a lexical scanner written from the Kotlin specification
+ * ({@link kotlinCommentFreeText}). Each has been wrong where the grammar
+ * and the compiler disagree, so a fact that lets a write through holds
+ * only when both readings say so, and a bug in one alone sends the
+ * write to the judge.
  */
 export function kotlinEditFacts(
   before: string,
   after: string,
   parser: AstGrepModule | null = loadKotlinAstGrep(),
+  scanner: (src: string) => string | null = kotlinCommentFreeText,
 ): KotlinEditFacts | null {
   if (!parser || before.length > MAX_CHARS || after.length > MAX_CHARS) return null
   if (LONE_CARRIAGE_RETURN.test(before) || LONE_CARRIAGE_RETURN.test(after)) return null
   // Checked here too, so a stand-in parser gets the same inputs.
   if (!isSafeToParseKotlin(before) || !isSafeToParseKotlin(after)) return null
+  const lexicalBefore = scanner(before)
+  const lexicalAfter = scanner(after)
+  if (lexicalBefore === null || lexicalAfter === null) return null
   const a = scan(parser, before)
   const b = scan(parser, after)
   if (!a || !b) return null
-  const outsideUnchanged = sameList(a.lines, b.lines)
+  const linesBefore = splitImportLines(lexicalBefore)
+  const linesAfter = splitImportLines(lexicalAfter)
+  const lexicallySame = lexicalBefore === lexicalAfter
+  const lexicallySameOutsideImports = sameList(linesBefore.rest, linesAfter.rest)
+  const lexicallyUses = (name: string) =>
+    mentionsIdentifier(linesBefore.rest.join('\n'), name) || mentionsIdentifier(linesAfter.rest.join('\n'), name)
+  const outsideUnchanged = sameList(a.lines, b.lines) && lexicallySameOutsideImports
   const importTexts = (s: Scan) => s.imports.map((i) => i.text)
-  const importsUnchanged = sameList(importTexts(a), importTexts(b))
+  const importsUnchanged = sameList(importTexts(a), importTexts(b)) && sameList(linesBefore.imports, linesAfter.imports)
   const importsAdded = multisetMinus(b.imports, a.imports)
   const importsRemoved = multisetMinus(a.imports, b.imports)
-  const usesName = (name: string) => uses(a, name) || uses(b, name)
+  const usesName = (name: string) => uses(a, name) || uses(b, name) || lexicallyUses(name)
+  const inert = (names: string[] | null) =>
+    names !== null && names.every((name) => !bindsByConvention(name) && !usesName(name))
+  // The scanner's own reading of which import lines changed, so a
+  // directive the tree missed is still checked.
+  const changedImportLines = [
+    ...multisetMinusText(linesAfter.imports, linesBefore.imports),
+    ...multisetMinusText(linesBefore.imports, linesAfter.imports),
+  ]
   return {
     unchanged: before === after,
     importsUnchanged,
-    codeUnchanged: outsideUnchanged && importsUnchanged,
+    codeUnchanged: outsideUnchanged && importsUnchanged && lexicallySame,
     codeOutsideImportsUnchanged: outsideUnchanged,
     importsAdded,
     importsRemoved,
-    importChangeIsInert: [...importsAdded, ...importsRemoved].every(
-      ({ boundName, hiddenName }) =>
-        boundName !== undefined &&
-        [boundName, ...(hiddenName ? [hiddenName] : [])].every((name) => !bindsByConvention(name) && !usesName(name)),
-    ),
+    importChangeIsInert:
+      outsideUnchanged &&
+      [...importsAdded, ...importsRemoved].every(({ boundName, hiddenName }) =>
+        inert(boundName === undefined ? null : [boundName, ...(hiddenName ? [hiddenName] : [])]),
+      ) &&
+      changedImportLines.every((line) => inert(importLineNames(line))),
     probityMarkersChanged:
       !sameList(a.markerComments, b.markerComments) || !sameList(markerLines(before), markerLines(after)),
     usesName,
@@ -336,6 +369,17 @@ function multisetMinus(x: KotlinImport[], y: KotlinImport[]): KotlinImport[] {
     const n = left.get(directive.text) ?? 0
     if (n === 0) return true
     left.set(directive.text, n - 1)
+    return false
+  })
+}
+
+function multisetMinusText(x: string[], y: string[]): string[] {
+  const left = new Map<string, number>()
+  for (const line of y) left.set(line, (left.get(line) ?? 0) + 1)
+  return x.filter((line) => {
+    const n = left.get(line) ?? 0
+    if (n === 0) return true
+    left.set(line, n - 1)
     return false
   })
 }
