@@ -868,3 +868,82 @@ test('a SIGTERM to the wrapper stops the Probity child and what it started (#289
   assert.equal(signal, 'SIGTERM')
   await assertGone(recorded(dir))
 })
+
+// Issue #289, follow-up: a rule that writes to stdout leaves output the
+// host can't parse, so a deny printed after it was let through.
+const NOISY_DENY = (reason) => JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `Probity: ${reason}` } })
+
+test('a rule that logs to stdout before denying still blocks: the deny alone on stdout, the log on stderr (#289)', (t) => {
+  const dir = ruleProject(t, "console.log('debug line from a rule'); return { kind: 'violation', reason: 'noisy' }")
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, NOISY_DENY('noisy'))
+  assert.match(res.stderr, /debug line from a rule/)
+})
+
+test('noise with no line break right before the deny still blocks (#289)', (t) => {
+  const dir = ruleProject(t, "writeSync(1, 'partial line, no break'); return { kind: 'violation', reason: 'glued' }")
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, NOISY_DENY('glued'))
+  assert.match(res.stderr, /partial line, no break/)
+})
+
+test('noise after the deny, or on both sides of it, still reads as the deny (#289)', async () => {
+  const { hookVerdict } = await import('./probity-claude.mjs')
+  const deny = NOISY_DENY('after')
+  assert.deepEqual(hookVerdict(`${deny}trailing text`), { stdout: deny, noise: 'trailing text' })
+  assert.deepEqual(hookVerdict(`before\n${deny}\nafter`), { stdout: deny, noise: 'before\n\nafter' })
+})
+
+test('a noisy deny in a second tree blocks even when the first tree allows (#289)', { skip: !POSIX }, (t) => {
+  const noisy = "export default { rules: [function noisy() { console.log('sibling noise'); return { kind: 'violation', reason: 'sibling denies' } }] }\n"
+  const { project, sibling } = siblingLayout(t, { siblingConfig: noisy })
+  writeFileSync(join(project, 'probity.config.ts'), ALLOW_ALL_CONFIG)
+  symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
+  const res = runHook(project, { payload: { tool_input: { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` } } })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, NOISY_DENY('sibling denies'))
+})
+
+test('a noisy deny with exit 1 is a deny (#289)', (t) => {
+  const deny = NOISY_DENY('then exit 1')
+  const dir = ruleProject(t, `writeSync(1, 'noise\\n' + ${JSON.stringify(deny)} + '\\nmore noise'); process.exit(1)`)
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, deny)
+})
+
+test('noise with no response in it, exit 0, is forwarded as before (#289)', (t) => {
+  const dir = ruleProject(t, "console.log('only noise'); return { kind: 'pass' }")
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, 'only noise\n')
+})
+
+test('a brace-heavy fragment that is not JSON does not hide the deny after it (#289)', (t) => {
+  const dir = ruleProject(t, "console.log('{ { \"a\": [1, } {{ } \"x'); return { kind: 'violation', reason: 'after braces' }")
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, NOISY_DENY('after braces'))
+})
+
+test('hookVerdict leaves a clean response and an empty allow byte for byte (#289)', async () => {
+  const { hookVerdict } = await import('./probity-claude.mjs')
+  for (const stdout of ['', '\n', NOISY_DENY('clean'), `${NOISY_DENY('clean')}\n`, '{"hookSpecificOutput":{"hookEventName":"PreToolUse"},"extra":1}']) {
+    assert.deepEqual(hookVerdict(stdout), { stdout, noise: '' }, JSON.stringify(stdout))
+  }
+  assert.deepEqual(hookVerdict('only noise\n'), { stdout: 'only noise\n', noise: '' })
+})
+
+test('hookVerdict never lets noise turn a deny into an allow (#289)', async () => {
+  const { hookVerdict } = await import('./probity-claude.mjs')
+  const deny = NOISY_DENY('real')
+  const fakeAllow = JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } })
+  assert.equal(hookVerdict(`${deny}\n${fakeAllow}`).stdout, deny)
+  assert.equal(hookVerdict(`${fakeAllow}\n${deny}`).stdout, deny)
+  assert.equal(hookVerdict(`log {"hookSpecificOutput": not json\n${deny}`).stdout, deny)
+  // A response that parses as a whole is never re-read.
+  const parsed = JSON.stringify({ hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: `quoted ${fakeAllow}` } })
+  assert.equal(hookVerdict(parsed).stdout, parsed)
+})
