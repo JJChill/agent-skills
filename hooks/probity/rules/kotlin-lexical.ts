@@ -22,15 +22,12 @@ export type KotlinLexicalReport = {
   text: string | null
   /** A block comment was left open. */
   unclosedComment: boolean
-  /** The most strings open at once, a string inside another string's
-   *  `${ }` counting one deeper. 0 when there is no string. */
-  maxStringDepth: number
   /** A raw string holds a backslash right before `"` or `$`, where the
    *  tree-sitter grammar reads an escape and Kotlin does not. */
   rawStringBackslash: boolean
 }
 
-type State = { maxStringDepth: number; unclosedComment: boolean; rawStringBackslash: boolean }
+type State = { unclosedComment: boolean; rawStringBackslash: boolean }
 
 /**
  * `src` with every comment removed and each run of whitespace and
@@ -45,7 +42,7 @@ export function kotlinCommentFreeText(src: string): string | null {
 
 /** The scanner's full reading of `src`: see {@link KotlinLexicalReport}. */
 export function kotlinLexicalReport(src: string): KotlinLexicalReport {
-  const state: State = { maxStringDepth: 0, unclosedComment: false, rawStringBackslash: false }
+  const state: State = { unclosedComment: false, rawStringBackslash: false }
   let text: string | null
   try {
     text = scan(src, state)
@@ -83,7 +80,7 @@ function scan(src: string, state: State): string | null {
       i = end
       if (separator !== '\n') separator = ' '
     } else if (c === '"' || c === "'" || c === '`') {
-      const end = literalEnd(src, i, state, 0)
+      const end = literalEnd(src, i, state)
       if (end < 0) return null
       emit(src.slice(i, end))
       i = end
@@ -122,9 +119,8 @@ function blockCommentEnd(src: string, from: number, state: State): number {
   return -1
 }
 
-/** The end of the literal that opens at `from`, inside `open` strings,
- *  or -1. */
-function literalEnd(src: string, from: number, state: State, open: number): number {
+/** The end of the literal that opens at `from`, or -1. */
+function literalEnd(src: string, from: number, state: State): number {
   const c = src[from]
   if (c === '`') {
     // A backticked name holds one or more characters, none a line break.
@@ -144,11 +140,7 @@ function literalEnd(src: string, from: number, state: State, open: number): numb
   }
   // A multi-dollar string (`$$"..."`) changes what a template is; give up.
   if (from > 0 && src[from - 1] === '$') return -1
-  const depth = open + 1
-  if (depth > state.maxStringDepth) state.maxStringDepth = depth
-  return src.startsWith('"""', from)
-    ? rawStringEnd(src, from + 3, state, depth)
-    : stringEnd(src, from + 1, state, depth)
+  return src.startsWith('"""', from) ? rawStringEnd(src, from + 3, state) : stringEnd(src, from + 1, state)
 }
 
 const SIMPLE_ESCAPES = new Set(['t', 'b', 'n', 'r', "'", '"', '\\', '$'])
@@ -166,7 +158,7 @@ function escapeEnd(src: string, from: number): number {
 }
 
 /** A regular string: Kotlin's escapes, `${ }` templates, no line breaks. */
-function stringEnd(src: string, from: number, state: State, depth: number): number {
+function stringEnd(src: string, from: number, state: State): number {
   let i = from
   while (i < src.length) {
     const c = src[i]!
@@ -178,7 +170,7 @@ function stringEnd(src: string, from: number, state: State, depth: number): numb
     } else if (isLineBreak(c)) {
       return -1
     } else if (src.startsWith('${', i)) {
-      i = templateEnd(src, i + 2, state, depth)
+      i = templateEnd(src, i + 2, state)
       if (i < 0) return -1
     } else {
       i++
@@ -189,7 +181,7 @@ function stringEnd(src: string, from: number, state: State, depth: number): numb
 
 /** A raw string: no escapes, `${ }` templates; it ends at the end of the
  *  first run of three or more quotes, the extra ones being content. */
-function rawStringEnd(src: string, from: number, state: State, depth: number): number {
+function rawStringEnd(src: string, from: number, state: State): number {
   let i = from
   while (i < src.length) {
     if (src.startsWith('"""', i)) {
@@ -199,7 +191,7 @@ function rawStringEnd(src: string, from: number, state: State, depth: number): n
     }
     if (src[i] === '\\' && (src[i + 1] === '"' || src[i + 1] === '$')) state.rawStringBackslash = true
     if (src.startsWith('${', i)) {
-      i = templateEnd(src, i + 2, state, depth)
+      i = templateEnd(src, i + 2, state)
       if (i < 0) return -1
     } else {
       i++
@@ -209,7 +201,7 @@ function rawStringEnd(src: string, from: number, state: State, depth: number): n
 }
 
 /** The code of a `${ }` template up to its matching brace, or -1. */
-function templateEnd(src: string, from: number, state: State, open: number): number {
+function templateEnd(src: string, from: number, state: State): number {
   let depth = 1
   let i = from
   while (i < src.length) {
@@ -222,7 +214,7 @@ function templateEnd(src: string, from: number, state: State, open: number): num
       i++
       if (depth === 0) return i
     } else if (c === '"' || c === "'" || c === '`') {
-      i = literalEnd(src, i, state, open)
+      i = literalEnd(src, i, state)
       if (i < 0) return -1
     } else if (src.startsWith('//', i)) {
       i = lineCommentEnd(src, i)
