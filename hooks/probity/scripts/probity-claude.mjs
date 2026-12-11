@@ -423,11 +423,11 @@ function isDeny(response) {
   }
 }
 
-/** The end (exclusive) of the JSON object that opens at `from`, or -1. */
-function objectEnd(text, from) {
+/** The end (exclusive) of the JSON object that opens at `from`, before `limit`, or -1. */
+function objectEnd(text, from, limit) {
   let depth = 0
   let inString = false
-  for (let i = from; i < text.length; i++) {
+  for (let i = from; i < limit; i++) {
     const c = text[i]
     if (inString) {
       if (c === '\\') i++
@@ -446,12 +446,17 @@ const RESPONSE_START = '{"hookSpecificOutput"'
  * parses as JSON as a whole, stay exactly as they are. Otherwise
  * something else wrote to stdout (a rule's `console.log`, say) around
  * Probity's response, which the host could not parse: a deny is found
- * inside it (Probity writes it as one `JSON.stringify` line, so it
- * starts with `{"hookSpecificOutput"`), the last one winning, and the
- * rest becomes `noise`. Output with no deny in it stays as it is, even
- * when it holds another response: read out of noise, an allow would
- * skip the host's permission prompt. A response that parsed as a whole
- * is never re-read.
+ * inside it, the last one winning, and the rest becomes `noise`.
+ * Output with no deny in it stays as it is, even when it holds another
+ * response: read out of noise, an allow would skip the host's
+ * permission prompt. A response that parsed as a whole is never
+ * re-read.
+ *
+ * Probity writes its response as one `JSON.stringify` line starting
+ * with `{"hookSpecificOutput"`, and no such text can occur inside it
+ * (its quotes in strings are escaped). So each candidate is scanned
+ * only up to the end of its line or the next candidate, and the whole
+ * read stays linear in the output's length.
  */
 export function hookVerdict(stdout) {
   const unchanged = { stdout, noise: '' }
@@ -462,13 +467,21 @@ export function hookVerdict(stdout) {
   } catch {
     // Not one response: look inside it.
   }
-  const found = []
-  for (let at = stdout.indexOf(RESPONSE_START); at !== -1; at = stdout.indexOf(RESPONSE_START, at + 1)) {
-    const end = objectEnd(stdout, at)
-    if (end !== -1 && isDeny(stdout.slice(at, end))) found.push({ at, end })
+  const starts = []
+  for (let at = stdout.indexOf(RESPONSE_START); at !== -1; at = stdout.indexOf(RESPONSE_START, at + RESPONSE_START.length)) {
+    starts.push(at)
   }
-  // Only a deny is read out of noise; any other response stays in it.
-  const chosen = found.at(-1)
+  let chosen = null
+  let lineEnd = -1
+  starts.forEach((at, index) => {
+    if (lineEnd < at) {
+      lineEnd = stdout.indexOf('\n', at)
+      if (lineEnd === -1) lineEnd = stdout.length
+    }
+    const end = objectEnd(stdout, at, Math.min(lineEnd, starts[index + 1] ?? stdout.length))
+    // Only a deny is read out of noise; any other response stays in it.
+    if (end !== -1 && isDeny(stdout.slice(at, end))) chosen = { at, end }
+  })
   if (!chosen) return unchanged
   return { stdout: stdout.slice(chosen.at, chosen.end), noise: stdout.slice(0, chosen.at) + stdout.slice(chosen.end) }
 }
