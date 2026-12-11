@@ -8,9 +8,9 @@ import { fileURLToPath } from 'node:url'
 
 import { createJiti } from 'jiti'
 
-import { presetReviewRoutes, type ReviewRoutesPreset } from './review-defaults.ts'
-import { validateReviewConfig, type ReviewConfig, type ReviewRoute } from './review-config.ts'
-import { routeReview } from './review-router.ts'
+import { presetReviewRoutes, type PresetOptions, type ReviewRoutesPreset } from '../index.ts'
+import { validateReviewConfig, type ReviewConfig, type ReviewRoute } from '../rules/review-config.ts'
+import { routeReview } from '../rules/review-router.ts'
 
 const DESIGN = 'agent-skills:design-conformance-reviewer'
 const OBSERVABILITY = 'agent-skills:observability-coverage-auditor'
@@ -22,7 +22,7 @@ function routed(routes: ReviewRoute[], files: string[]): Record<string, unknown>
   return Object.fromEntries(agents.map(({ agent, skip }) => [agent, skip ?? 'reason']))
 }
 
-const cases: [string, ReviewRoutesPreset, Record<string, unknown>, string, Record<string, unknown>][] = [
+const cases: [string, ReviewRoutesPreset, PresetOptions[ReviewRoutesPreset], string, Record<string, unknown>][] = [
   // [label, preset, options, changed file, expected agents]
   ['a JS component', 'js', {}, 'src/components/Button.tsx', { [DESIGN]: DESIGN_KEYS }],
   ['a JS stylesheet', 'js', {}, 'src/styles/app.scss', { [DESIGN]: DESIGN_KEYS }],
@@ -52,7 +52,7 @@ const cases: [string, ReviewRoutesPreset, Record<string, unknown>, string, Recor
 
 for (const [label, preset, options, file, expected] of cases) {
   test(`should route ${label} (${file}) to ${Object.keys(expected).join(' and ') || 'no reviewer'}`, () => {
-    assert.deepEqual(routed(presetReviewRoutes(preset as 'js', options), [file]), expected)
+    assert.deepEqual(routed(presetReviewRoutes(preset, options), [file]), expected)
   })
 }
 
@@ -102,7 +102,7 @@ for (const [file, preset] of templates) {
     const module = await jiti.import<{ review?: ReviewConfig }>(join(PACKAGE, file))
     assert.ok(module.review, `${file} exports review`)
     validateReviewConfig(module.review)
-    assert.deepEqual(module.review.routes, presetReviewRoutes(preset as 'js'))
+    assert.deepEqual(module.review.routes, presetReviewRoutes(preset))
     assert.deepEqual(module.review.fallback, ['agent-skills:code-reviewer'])
   })
 }
