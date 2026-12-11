@@ -159,7 +159,6 @@ This page used to hold the whole reference. Each former section is linked below 
 - <a id="adapters-only-an-app-can-exercise-harnessglobs"></a>Adapters only an app can exercise (`harnessGlobs`) → [options reference](probity/docs/options.md#adapters-only-an-app-can-exercise-harnessglobs)
 - <a id="vendor-adapters-only-a-live-session-can-exercise-vendoradapterglobs"></a>Vendor adapters only a live session can exercise (`vendorAdapterGlobs`) → [options reference](probity/docs/options.md#vendor-adapters-only-a-live-session-can-exercise-vendoradapterglobs)
 - <a id="review-record-requirereviewrecord"></a>Review record (`requireReviewRecord`) → [options reference](probity/docs/options.md#review-record-requirereviewrecord)
-- <a id="severities-and-dispositions"></a>Severities and dispositions of review findings (`record.requireFindingDispositions`) → [options reference](probity/docs/options.md#severities-and-dispositions)
 - <a id="review-routing-probity-review-route"></a>Review routing (`probity-review-route`) → [options reference](probity/docs/options.md#review-routing-probity-review-route)
 - <a id="review-obligations-tdd-exemptions-that-name-a-reviewer"></a>Review obligations → [options reference](probity/docs/options.md#review-obligations-tdd-exemptions-that-name-a-reviewer)
 - <a id="shell-writes-to-scoped-files-shellwritescreen"></a>Shell writes to scoped files (`shellWriteScreen`) → [options reference](probity/docs/options.md#shell-writes-to-scoped-files-shellwritescreen)
