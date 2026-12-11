@@ -134,6 +134,45 @@ test('a file with CRLF line endings throughout still passes a comment edit', asy
   assertMechanicalPass(await skipped(PRODUCTION, STORE, crlf))
 })
 
+test('tokens the grammar keeps out of the tree are still compared', async () => {
+  // The `?` of a nullable type, a semicolon and an unsigned suffix are
+  // in no visible node; dropping one changes behaviour.
+  const body = (line: string) => STORE.replace('        println("added $item")', line)
+  const pairs: [string, string][] = [
+    ['        val t = item as String?', '        val t = item as String'],
+    ['        val t = if (item is String? ) 1 else 2', '        val t = if (item is String ) 1 else 2'],
+    ['        val t = when (item) {\n            is String? -> 1\n            else -> 2\n        }', '        val t = when (item) {\n            is String -> 1\n            else -> 2\n        }'],
+    ['        val t: String? = item', '        val t: String = item'],
+    ['        val t = 1u', '        val t = 1'],
+    ['        val t = 1u', '        val t = 1uL'],
+    ['        val t = items.size; -1', '        val t = items.size -1'],
+    ['        val t = items.size - 1', '        val t = items.size; - 1'],
+  ]
+  for (const [before, after] of pairs) {
+    const facts = kotlinEditFacts(body(before), body(after))
+    assert.ok(facts, before)
+    assert.equal(facts.codeUnchanged, false, `${before} | ${after}`)
+    assert.equal(await judged(PRODUCTION, body(before), body(after)), true, before)
+  }
+  const nullable = STORE.replace('fun size(): Int', 'fun size(): Int?')
+  assert.equal(await judged(PRODUCTION, nullable, STORE), true)
+})
+
+test('a line break inside a block comment is not a statement end', async () => {
+  // Kotlin ignores comments when it looks for line breaks, so these two
+  // read differently: one subtraction, against a value and a negation.
+  const body = (line: string) => STORE.replace('fun largest(a: Int, b: Int): Int = max(a, b)', line)
+  const inComment = body('fun largest(a: Int, b: Int): Int {\n        val x = a /*\n        */ - b\n        return x\n    }')
+  const broken = body('fun largest(a: Int, b: Int): Int {\n        val x = a\n        - b\n        return x\n    }')
+  assert.equal(await judged(PRODUCTION, inComment, broken), true)
+  assert.equal(await judged(PRODUCTION, broken, inComment), true)
+  // A call and its lambda: a comment with a line break in it is not a
+  // line break, so only a real one is judged.
+  const lambda = STORE.replace('        items.add(item)', '        items.forEach /* each */ { println(it) }')
+  assertMechanicalPass(await skipped(PRODUCTION, lambda, lambda.replace('/* each */', '/* each\n         one */')))
+  assert.equal(await judged(PRODUCTION, lambda, lambda.replace(' /* each */ {', '\n        { ')), true)
+})
+
 test('a nested block comment is one comment', async () => {
   const before = STORE.replace('    // How many items it holds.', '    /* How many /* nested */ items */')
   const edited = before.replace('/* nested */', '/* still nested */')
