@@ -58,7 +58,7 @@ Each skill's discipline maps to rules; the [rule catalogue](probity/docs/rules.m
   - an acceptance test cites an existing scenario, written spec first;
   - every scenario has a covering test before commit, and the test says what the scenario says.
 - **ubiquitous-language:** specs and code use the glossary's terms, and a term still in use can't be renamed away.
-- **code-review-and-quality:** a merge into a protected branch carries a review record, optionally listing the reviewers a router selected.
+- **code-review-and-quality:** a merge into a protected branch carries a review record, optionally listing the reviewers a router selected and, per reviewer, the severity of its findings and what happened to each one not fixed.
 
 ## Presets
 
@@ -159,6 +159,7 @@ This page used to hold the whole reference. Each former section is linked below 
 - <a id="adapters-only-an-app-can-exercise-harnessglobs"></a>Adapters only an app can exercise (`harnessGlobs`) → [options reference](probity/docs/options.md#adapters-only-an-app-can-exercise-harnessglobs)
 - <a id="vendor-adapters-only-a-live-session-can-exercise-vendoradapterglobs"></a>Vendor adapters only a live session can exercise (`vendorAdapterGlobs`) → [options reference](probity/docs/options.md#vendor-adapters-only-a-live-session-can-exercise-vendoradapterglobs)
 - <a id="review-record-requirereviewrecord"></a>Review record (`requireReviewRecord`) → [options reference](probity/docs/options.md#review-record-requirereviewrecord)
+- <a id="severities-and-dispositions"></a>Severities and dispositions of review findings (`record.requireFindingDispositions`) → [options reference](probity/docs/options.md#severities-and-dispositions)
 - <a id="review-routing-probity-review-route"></a>Review routing (`probity-review-route`) → [options reference](probity/docs/options.md#review-routing-probity-review-route)
 - <a id="review-obligations-tdd-exemptions-that-name-a-reviewer"></a>Review obligations → [options reference](probity/docs/options.md#review-obligations-tdd-exemptions-that-name-a-reviewer)
 - <a id="shell-writes-to-scoped-files-shellwritescreen"></a>Shell writes to scoped files (`shellWriteScreen`) → [options reference](probity/docs/options.md#shell-writes-to-scoped-files-shellwritescreen)
