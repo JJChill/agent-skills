@@ -164,8 +164,8 @@ jobs:
       fail-fast: false
       matrix:
         # macOS runners are scarce, so the macOS leg runs only for a push to
-        # main; pull requests and manual runs get the Ubuntu leg.
-        os: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+        # main or a manually started run; pull requests get the Ubuntu leg.
+        os: ${{ fromJSON((github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     # The hooks run under whatever bash the host has, and versions disagree:
     # bash 5.2 corrupted protected blocks on Linux while macOS stayed clean
     # (7b31a90). On macOS, put /bin first so the suites run under the stock
