@@ -1058,7 +1058,11 @@ test('an edit whose config never finishes loading is denied, not let through on 
   assert.equal(res.status, 0, res.stderr)
   assert.match(res.reason ?? '', /^Probity: probity-claude failed before any rule judged this call/)
   assert.match(res.reason, /status 13/)
+  assert.deepEqual(checkCopies(dir), [])
 })
+
+/** The config check's scratch copies left in `dir`. */
+const checkCopies = (dir) => readdirSync(dir).filter((name) => name.startsWith('.probity-config-check-'))
 
 test('an edit whose config keeps loading forever is denied by the backstop after the deadline (#289)', (t) => {
   const dir = ruleProject(t, "return { kind: 'pass' }")
@@ -1068,6 +1072,20 @@ test('an edit whose config keeps loading forever is denied by the backstop after
   assert.equal(res.status, 0, res.stderr)
   assert.match(res.reason ?? '', /^Probity: Probity took longer than 2 seconds/)
   assert.ok(res.ms < 10_000, `took ${res.ms} ms`)
+  assert.deepEqual(checkCopies(dir), [])
+})
+
+test('a signal while a config edit is checked leaves no scratch copy behind (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const config = join(dir, 'probity.config.mjs')
+  const content = 'setInterval(() => {}, 1000)\nawait new Promise(() => {})\nexport default { rules: [] }\n'
+  const wrapper = spawn(process.execPath, [WRAPPER], { cwd: dir, env: hookEnv(), stdio: ['pipe', 'ignore', 'ignore'] })
+  wrapper.stdin.end(JSON.stringify({ session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: dir, tool_name: 'Write', tool_input: { file_path: config, content } }))
+  assert.ok(await waitFor(() => checkCopies(dir).length > 0, 15_000), 'the check never started')
+  wrapper.kill('SIGTERM')
+  const [, signal] = await once(wrapper, 'exit')
+  assert.equal(signal, 'SIGTERM')
+  assert.deepEqual(checkCopies(dir), [])
 })
 
 test('a throw from an event callback, an unhandled rejection and an unsettled await each end as a deny (#289)', () => {

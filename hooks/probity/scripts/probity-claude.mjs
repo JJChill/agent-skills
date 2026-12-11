@@ -817,6 +817,27 @@ export function afterState(payload, path) {
 }
 
 /**
+ * The config check's scratch copy while it exists, so that every way
+ * the wrapper ends (exit 13 from a config that never loads, the
+ * backstop, a signal) can remove it from the user's working tree.
+ */
+let checkCopy = null
+
+/** Removes the config check's scratch copy, if there is one. */
+function removeCheckCopy() {
+  if (checkCopy === null) return
+  rmSync(checkCopy, { force: true })
+  checkCopy = null
+}
+
+/** While the copy exists, a signal removes it, then ends the wrapper with that signal. */
+function onSignalDuringCheck(signal) {
+  removeCheckCopy()
+  for (const name of FORWARDED_SIGNALS) process.off(name, onSignalDuringCheck)
+  process.kill(process.pid, signal)
+}
+
+/**
  * Loads `config` with Probity's own loader and returns the error
  * message, or null when it loads. With `content`, loads that text
  * instead, from a scratch file beside the config so its relative and
@@ -830,6 +851,8 @@ export async function configLoadError(probityRoot, config, content) {
   let target = config
   if (content !== undefined) {
     target = join(dirname(config), `.probity-config-check-${process.pid}${extname(config)}`)
+    checkCopy = target
+    if (POSIX) for (const name of FORWARDED_SIGNALS) process.on(name, onSignalDuringCheck)
     writeFileSync(target, content)
   }
   try {
@@ -838,7 +861,10 @@ export async function configLoadError(probityRoot, config, content) {
   } catch (error) {
     return error instanceof Error ? error.message : String(error)
   } finally {
-    if (target !== config) rmSync(target, { force: true })
+    if (target !== config) {
+      for (const name of FORWARDED_SIGNALS) process.off(name, onSignalDuringCheck)
+      removeCheckCopy()
+    }
   }
 }
 
@@ -1063,6 +1089,8 @@ export async function runAsHook(entry) {
   const warning = timeoutWarning(process.env)
   if (warning) process.stderr.write(warning)
   const onExit = (code) => {
+    // Whatever the ending, the config check's copy leaves with the wrapper.
+    removeCheckCopy()
     if (code === 0 || code === 2) return
     const cause = code === 13 ? ' (a top-level await never settled: a config that never finishes loading, for example)' : ''
     writeNow(denyResponse(wrapperFailureReason(`it ended with status ${code} before giving a verdict${cause}`)))
