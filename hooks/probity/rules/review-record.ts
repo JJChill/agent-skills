@@ -98,9 +98,9 @@ export const RECORD_TEMPLATE = [
 
 export const DISPOSITION_TEMPLATE = [
   'Reviewed-by-agent: <agent> (ran, <N> findings: <count> <severity>, …; <M> fixed)',
-  `Review-finding: <agent> <severity> deferred <${ISSUE_FORMS}>`,
-  'Review-finding: <agent> <severity> rejected: <reason>',
-  'Review-finding: <agent> <severity>[/<class>] fixed',
+  `Review-finding: <agent> <severity>[/<class>] deferred <${ISSUE_FORMS}>`,
+  'Review-finding: <agent> <severity>[/<class>] rejected: <reason>',
+  'Review-finding: <agent> <severity>/<class> fixed',
   `(severity: ${SEVERITIES.join(', ')}; one Review-finding line per finding not fixed, except fyi; a critical one cannot be deferred; ` +
     'an optional kebab-case class may follow any severity, `optional/error-handling`; a fixed line is optional and needs a class)',
 ].join('\n')
@@ -598,8 +598,9 @@ export function findingLine(finding: FindingDisposition): string {
 
 /**
  * With `record.requireFindingDispositions` (#263): every reviewer line
- * with findings carries severity tallies, and every finding not fixed has
- * one well-formed `Review-finding:` line, so a later report can say what
+ * with findings carries severity tallies, and every finding not fixed,
+ * other than FYI notes, has one well-formed deferred or rejected
+ * `Review-finding:` line, so a later report can say what
  * happened to each finding, not only how many were fixed. `fixed` lines
  * are optional; they may not outnumber the fixed count, and with the
  * unfixed lines may not outnumber a severity's tally.
@@ -652,7 +653,7 @@ export function findingDispositionProblems(record: ReviewRecord): string[] {
     if (lines.length !== unfixed) {
       problems.push(
         `\`${agent}\` has ${unfixed} unfixed ${noun(unfixed)} (${findings} found, ${fyi > 0 ? `${fyi} fyi, ` : ''}${fixed} fixed) but ` +
-          `${lines.length} Review-finding ${lines.length === 1 ? 'line' : 'lines'}${malformed > 0 ? `, ${malformed} malformed` : ''}; ` +
+          `${lines.length} deferred or rejected Review-finding ${lines.length === 1 ? 'line' : 'lines'}${malformed > 0 ? `, ${malformed} malformed` : ''}; ` +
           'give each finding not fixed, other than FYI notes, one line, deferred to an issue or rejected with a reason',
       )
     }
