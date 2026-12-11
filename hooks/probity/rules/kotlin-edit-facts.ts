@@ -22,6 +22,14 @@ export type KotlinEditFacts = {
    *  reordering adds and removes nothing). */
   importsAdded: KotlinImport[]
   importsRemoved: KotlinImport[]
+  /** No import the write added or removed can change what any code in
+   *  the file refers to (true when the imports were only reordered or
+   *  are unchanged). An explicit import outranks same-package, star and
+   *  default imports, so adding or removing one can rebind a name the
+   *  file uses. A directive is inert only when it binds one known name
+   *  (not a star import), that name is not one Kotlin calls by
+   *  convention, and the code never uses it. */
+  importChangeIsInert: boolean
   /** A line holding a `probity:` marker was added, removed or edited. */
   probityMarkersChanged: boolean
   /** Whether the file's code outside its imports, before or after the
@@ -99,17 +107,39 @@ export function kotlinEditFacts(
   const outsideUnchanged = sameList(a.lines, b.lines)
   const importTexts = (s: Scan) => s.imports.map((i) => i.text)
   const importsUnchanged = sameList(importTexts(a), importTexts(b))
+  const importsAdded = multisetMinus(b.imports, a.imports)
+  const importsRemoved = multisetMinus(a.imports, b.imports)
+  const usesName = (name: string) => uses(a, name) || uses(b, name)
   return {
     unchanged: before === after,
     importsUnchanged,
     codeUnchanged: outsideUnchanged && importsUnchanged,
     codeOutsideImportsUnchanged: outsideUnchanged,
-    importsAdded: multisetMinus(b.imports, a.imports),
-    importsRemoved: multisetMinus(a.imports, b.imports),
+    importsAdded,
+    importsRemoved,
+    importChangeIsInert: [...importsAdded, ...importsRemoved].every(
+      ({ boundName }) => boundName !== undefined && !bindsByConvention(boundName) && !usesName(boundName),
+    ),
     probityMarkersChanged:
       !sameList(a.markerComments, b.markerComments) || !sameList(markerLines(before), markerLines(after)),
-    usesName: (name) => uses(a, name) || uses(b, name),
+    usesName,
   }
+}
+
+/**
+ * Names Kotlin calls by convention, not by name: operators, indexing,
+ * `invoke`, `for` loops, `in`, delegates and destructuring. An import
+ * of one can change what such code calls without the file naming it.
+ */
+const CONVENTION_NAMES = new Set([
+  'plus', 'minus', 'times', 'div', 'rem', 'mod', 'rangeTo', 'rangeUntil', 'unaryPlus',
+  'unaryMinus', 'not', 'inc', 'dec', 'plusAssign', 'minusAssign', 'timesAssign',
+  'divAssign', 'remAssign', 'modAssign', 'compareTo', 'equals', 'contains', 'get', 'set',
+  'invoke', 'iterator', 'hasNext', 'next', 'getValue', 'setValue', 'provideDelegate',
+])
+
+function bindsByConvention(name: string): boolean {
+  return CONVENTION_NAMES.has(name) || /^component\d+$/.test(name)
 }
 
 /**

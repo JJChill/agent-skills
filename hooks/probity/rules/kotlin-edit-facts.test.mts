@@ -417,6 +417,11 @@ test('kotlinEditFacts reports the import directives a write adds and removes', (
   assert.deepEqual(facts.importsRemoved, [{ text: 'b.C', boundName: 'C' }])
   assert.equal(facts.usesName('C'), true)
   assert.equal(facts.usesName('E'), false)
+  assert.equal(facts.importChangeIsInert, false)
+  const unusedAdded = kotlinEditFacts(before, before.replace('import b.C\n', 'import b.C\nimport b.Unused\n'))
+  assert.equal(unusedAdded?.importChangeIsInert, true)
+  const conventionAdded = kotlinEditFacts(before, before.replace('import b.C\n', 'import b.C\nimport b.component2\n'))
+  assert.equal(conventionAdded?.importChangeIsInert, false)
 })
 
 // The presets: the wrapper sits inside the marker wrappers.
