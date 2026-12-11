@@ -25,6 +25,10 @@
  * today's routes would fail every merge made before a route was added.
  * An all-zero start (a new branch or force push) skips these checks.
  *
+ * `record.requireFindingDispositions` (issue #263) is judged on every
+ * commit in --range, since it reads only the record, not today's routes:
+ * start the range where the option was turned on.
+ *
  * Exit codes: 0 all records valid, 1 a record is missing, malformed or
  * incomplete, 2 usage or config error.
  */
@@ -32,7 +36,7 @@ import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 
 import { obligationsOf } from '../rules/review-obligations.js'
-import { missingObligations, missingRoutedAgents, parseReviewRecord } from '../rules/review-record.js'
+import { findingDispositionProblems, missingObligations, missingRoutedAgents, parseReviewRecord } from '../rules/review-record.js'
 import { collectDiff, rootWarning, routeReview } from '../rules/review-router.js'
 import { loadReview } from './load-review.js'
 
@@ -116,6 +120,7 @@ for (const commit of firstParentCommits(args.range!)) {
   checked++
   const record = parseReviewRecord(git('log', '-1', '--format=%B', commit))
   const problems = [...record.errors]
+  if (problems.length === 0 && review.record?.requireFindingDispositions) problems.push(...findingDispositionProblems(record))
   if (problems.length === 0 && routed.has(commit)) {
     const input = collectDiff(top, { base: `${commit}^1`, head: commit })
     const routing = routeReview(review, input, top, obligations)

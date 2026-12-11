@@ -156,3 +156,34 @@ export default { rules: [reviewedBlock({ files: ['src/**', { glob: '!src/ui/**',
   const last = git('rev-parse', 'HEAD~1')
   assert.equal(check(dir, `${base}..HEAD`, ['--routed-range', `${last}..HEAD`]).status, 0)
 })
+
+// --- #263: dispositions for unfixed findings -----------------------------------
+
+const UNFIXED = 'Reviewed-by-agent: code-reviewer (ran, 2 findings: 1 required, 1 nit; 1 fixed)'
+const DISPOSITIONS_CONFIG = `
+export const review = { record: { enforceForPaths: /^src\\//, requireFindingDispositions: true } }
+export default { rules: [] }
+`
+
+test('should accept an unfixed finding with no disposition by default', (t) => {
+  const { dir, base, merge } = repo(t)
+  merge('a', 'src/a.kt', `Merge a\n\n${UNFIXED}`)
+  const { status, out } = check(dir, `${base}..HEAD`)
+  assert.equal(status, 0, out)
+})
+
+test('should refuse an unfixed finding with no disposition when requireFindingDispositions is on', (t) => {
+  const { dir, base, merge, git } = repo(t)
+  writeFileSync(join(dir, 'probity.config.mjs'), DISPOSITIONS_CONFIG)
+  git('add', '.')
+  git('commit', '-q', '-m', 'config')
+  merge('a', 'src/a.kt', `Merge a\n\n${UNFIXED}`)
+  const missing = check(dir, `${base}..HEAD`)
+  assert.equal(missing.status, 1, missing.out)
+  assert.match(missing.out, /Merge a/)
+  assert.match(missing.out, /`code-reviewer` has 1 unfixed finding .* but 0 Review-finding lines/)
+  merge('b', 'src/b.kt', `Merge b\n\n${UNFIXED}\nReview-finding: code-reviewer nit rejected: house style allows it`)
+  const last = git('rev-parse', 'HEAD~1')
+  const complete = check(dir, `${last}..HEAD`)
+  assert.equal(complete.status, 0, complete.out)
+})
