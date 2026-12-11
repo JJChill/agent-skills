@@ -36,19 +36,35 @@
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { claudeJudge, probityConfig } from '@jjchill/probity-rules'
-import { swiftRuleEntries } from '@jjchill/probity-rules/presets/swift'
+import { claudeJudge, presetReviewRoutes, probityConfig, reviewConfig } from '@jjchill/probity-rules'
+import { swiftRuleEntries, type SwiftPresetOptions } from '@jjchill/probity-rules/presets/swift'
 
 const ROOT = dirname(fileURLToPath(import.meta.url))
+
+// The preset's options, shared by its rules and the review routes below.
+const OPTIONS: SwiftPresetOptions = {
+  // drivingAdapterGlobs: ['App/Sources/**/Views/**', 'App/Sources/**/*View.swift', '!**/*Tests.swift', '!**/Previews/**'],
+  // domainDiscriminants: ['role'],
+  // coreExportsInJudge: true,
+}
+
+// Review routing (hooks/probity/docs/options.md, "Review routing"):
+// `npx probity-review-route` lists the reviewers a diff needs. The
+// preset's routes send UI changes to design-conformance-reviewer and
+// adapter changes to observability-coverage-auditor; a source change no
+// route picks up gets code-reviewer. Add your own routes after the
+// preset's. This export only routes: to require the routed reviewers in
+// each merge's record, also add requireReviewRecord(review) to the rules
+// (options.md, "Review record").
+export const review = reviewConfig({
+  routes: [...presetReviewRoutes('swift', OPTIONS)],
+  fallback: ['agent-skills:code-reviewer'],
+})
 
 // probityConfig is defineConfig plus a judging-task label on every rule,
 // rules you add here included (hooks/PROBITY.md, "Choosing the AI judge").
 export default probityConfig({
-  rules: swiftRuleEntries(ROOT, {
-    // drivingAdapterGlobs: ['App/Sources/**/Views/**', 'App/Sources/**/*View.swift', '!**/*Tests.swift', '!**/Previews/**'],
-    // domainDiscriminants: ['role'],
-    // coreExportsInJudge: true,
-  }),
+  rules: swiftRuleEntries(ROOT, OPTIONS),
   // The installed Claude Code judges, not the copy bundled with Probity's
   // Agent SDK, on the model the judge's rules were measured on: unpinned,
   // it runs on whatever the CLI defaults to, and Sonnet let about a
