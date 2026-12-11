@@ -110,5 +110,5 @@ Every finding carries exactly one of these labels, and a short kebab-case class 
 ## Composition
 
 - **Invoke directly when:** the user asks for a review of a specific change, file, or PR.
-- **Invoke via:** `/ship` (parallel fan-out alongside `security-auditor` and `test-engineer`). `/review` runs the `code-review-and-quality` skill in the main session and does not spawn this persona.
+- **Invoke via:** `/ship` (parallel fan-out alongside `security-auditor`; your review of the tests is the only test review `/ship` runs). `/review` runs the `code-review-and-quality` skill in the main session and does not spawn this persona.
 - **Do not invoke from another persona.** If you find yourself wanting to delegate to `security-auditor` or `test-engineer`, surface that as a recommendation in your report instead — orchestration belongs to slash commands, not personas. See [docs/agents.md](../docs/agents.md).
