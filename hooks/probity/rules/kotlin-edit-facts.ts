@@ -42,6 +42,13 @@ export type KotlinImport = {
 /** Probity's `readFile` serves files up to 1 MiB; anything larger is judged. */
 const MAX_CHARS = 1024 * 1024
 
+/**
+ * Kotlin ends a line comment at a lone carriage return and reads it as a
+ * line break, but the grammar runs the comment on past it, so code after
+ * one would look like comment text. No Kotlin source needs a lone CR.
+ */
+const LONE_CARRIAGE_RETURN = /\r(?!\n)/
+
 const COMMENTS = new Set(['line_comment', 'multiline_comment'])
 // Kept whole: whitespace and `//` inside a literal are code.
 const LITERALS = new Set(['string_literal', 'character_literal'])
@@ -66,6 +73,7 @@ export function kotlinEditFacts(
   parser: AstGrepModule | null = loadKotlinAstGrep(),
 ): KotlinEditFacts | null {
   if (!parser || before.length > MAX_CHARS || after.length > MAX_CHARS) return null
+  if (LONE_CARRIAGE_RETURN.test(before) || LONE_CARRIAGE_RETURN.test(after)) return null
   const a = scan(parser, before)
   const b = scan(parser, after)
   if (!a || !b) return null
