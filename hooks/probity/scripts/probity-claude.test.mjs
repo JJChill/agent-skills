@@ -949,3 +949,37 @@ test('hookVerdict never lets noise turn a deny into an allow (#289)', async () =
   const parsed = JSON.stringify({ hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: `quoted ${fakeAllow}` } })
   assert.equal(hookVerdict(parsed).stdout, parsed)
 })
+
+// Issue #289, follow-up 2: a child that answered and exited, while a
+// process it started still holds its stdout, used to be waited on until
+// the deadline, and its verdict thrown away.
+const HOLDER = "record(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'inherit', 'inherit'] }).pid)"
+
+test('a deny from a child that exited stands though a grandchild holds its stdout, and the grandchild is stopped (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(t, `${HOLDER}; return { kind: 'violation', reason: 'answered, then exited' }`)
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, NOISY_DENY('answered, then exited'))
+  assert.ok(res.ms < 5000, `took ${res.ms} ms`)
+  assert.equal(recorded(dir).length, 1)
+  await assertGone(recorded(dir))
+})
+
+test('an allow from a child that exited stands though a grandchild holds its stdout, and the grandchild is stopped (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(t, `${HOLDER}; return { kind: 'pass' }`)
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, '')
+  assert.ok(res.ms < 5000, `took ${res.ms} ms`)
+  assert.equal(recorded(dir).length, 1)
+  await assertGone(recorded(dir))
+})
+
+test('a child killed by a signal while a grandchild holds its stdout has no usable answer (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(t, `${HOLDER}; process.kill(process.pid, 'SIGKILL')`)
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /killed by SIGKILL/)
+  assert.ok(res.ms < 5000, `took ${res.ms} ms`)
+  await assertGone(recorded(dir))
+})
