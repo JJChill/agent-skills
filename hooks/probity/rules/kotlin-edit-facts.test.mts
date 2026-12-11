@@ -173,33 +173,22 @@ test('a code line added beside a comment change is judged', async () => {
   assert.equal(await judged(PRODUCTION, STORE, after), true)
 })
 
-test('whole code lines removed from production pass without the judge', async () => {
-  const after = STORE.replace('        println("added $item")\n', '')
-  assertMechanicalPass(await skipped(PRODUCTION, STORE, after))
-  assertMechanicalPass(await skipped(KMP_PRODUCTION, STORE, after))
-  const withoutFunction = STORE.replace('\n    fun largest(a: Int, b: Int): Int = max(a, b)\n', '\n')
-  assertMechanicalPass(await skipped(PRODUCTION, STORE, withoutFunction))
-})
-
-test('the same deletion in a test source set is judged', async () => {
-  const after = STORE_TEST.replace('        assertEquals(2, store.largest(1, 2))\n', '')
-  assert.equal(await judged(TEST, STORE_TEST, after), true)
-  for (const path of [
-    '/repo/sdk/core/src/commonTest/kotlin/StoreTest.kt',
-    '/repo/app/src/androidTest/java/StoreTest.kt',
-    '/repo/app/src/main/kotlin/StoreTest.kt',
-    '/repo/app/src/main/kotlin/StoreFake.kt',
-    '/repo/app/src/testFixtures/kotlin/Store.kt',
-    '/repo/build-logic/Store.kt',
-  ]) {
-    const deleted = STORE.replace('        println("added $item")\n', '')
+test('deleting code is judged, in production and test code alike', async () => {
+  // A deletion can regroup the code that is left (an `else` line gone,
+  // a continuation joined to another statement), so the judge decides.
+  const deleted = STORE.replace('        println("added $item")\n', '')
+  for (const path of [PRODUCTION, KMP_PRODUCTION, TEST, '/repo/core/testing/src/main/kotlin/Store.kt']) {
     assert.equal(await judged(path, STORE, deleted), true, path)
   }
-})
-
-test('a deletion that also changes a remaining line is judged', async () => {
-  const after = STORE.replace('        println("added $item")\n', '').replace('items.add(item)', 'items.add(item.trim())')
-  assert.equal(await judged(PRODUCTION, STORE, after), true)
+  const withoutFunction = STORE.replace('\n    fun largest(a: Int, b: Int): Int = max(a, b)\n', '\n')
+  assert.equal(await judged(PRODUCTION, STORE, withoutFunction), true)
+  const withoutAssertion = STORE_TEST.replace('        assertEquals(2, store.largest(1, 2))\n', '')
+  assert.equal(await judged(TEST, STORE_TEST, withoutAssertion), true)
+  const withoutElse = STORE.replace(
+    '        items.add(item)\n',
+    '        if (item.isEmpty()) {\n            println("empty")\n        } else {\n            items.add(item)\n        }\n',
+  )
+  assert.equal(await judged(PRODUCTION, withoutElse, withoutElse.replace('        } else {\n', '')), true)
 })
 
 test('removing comment delimiters that hid code is judged', async () => {
@@ -258,7 +247,7 @@ test('adding or removing an import the code never names passes, also beside othe
   const named = withUnused.replace('Keeps items in memory.', 'Keeps items in memory, unlike [Unused].')
   assertMechanicalPass(await skipped(PRODUCTION, STORE, named))
   const deleted = withUnused.replace('        println("added $item")\n', '')
-  assertMechanicalPass(await skipped(PRODUCTION, STORE, deleted))
+  assert.equal(await judged(PRODUCTION, STORE, deleted), true)
 })
 
 test('an import of a name the code uses is judged, added or removed', async () => {

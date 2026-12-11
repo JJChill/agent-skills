@@ -18,10 +18,6 @@ export type KotlinEditFacts = {
   codeUnchanged: boolean
   /** As `codeUnchanged`, leaving the import directives out. */
   codeOutsideImportsUnchanged: boolean
-  /** Outside the imports, how many whole code lines the write removed
-   *  when every other code line is unchanged and in order (0 when none
-   *  was); null when a code line was added or changed. */
-  removedCodeLines: number | null
   /** Import directives the write added or removed (as multisets, so a
    *  reordering adds and removes nothing). */
   importsAdded: KotlinImport[]
@@ -81,11 +77,6 @@ export function kotlinEditFacts(
     importsUnchanged,
     codeUnchanged: outsideUnchanged && importsUnchanged,
     codeOutsideImportsUnchanged: outsideUnchanged,
-    removedCodeLines: outsideUnchanged
-      ? 0
-      : isSubsequence(b.lines, a.lines)
-        ? a.lines.length - b.lines.length
-        : null,
     importsAdded: multisetMinus(b.imports, a.imports),
     importsRemoved: multisetMinus(a.imports, b.imports),
     probityMarkersChanged: !sameList(markerLines(before), markerLines(after)),
@@ -213,13 +204,6 @@ function markerLines(src: string): string[] {
 
 function sameList(x: readonly string[], y: readonly string[]): boolean {
   return x.length === y.length && x.every((value, i) => value === y[i])
-}
-
-/** Whether `part` is `whole` with some entries taken out, order kept. */
-function isSubsequence(part: readonly string[], whole: readonly string[]): boolean {
-  let j = 0
-  for (const value of whole) if (j < part.length && value === part[j]) j++
-  return j === part.length
 }
 
 function multisetMinus(x: KotlinImport[], y: KotlinImport[]): KotlinImport[] {
