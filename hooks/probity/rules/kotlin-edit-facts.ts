@@ -13,8 +13,9 @@ export type KotlinEditFacts = {
   /** The import directives are the same and in the same order. */
   importsUnchanged: boolean
   /** Only comments and whitespace changed: every token, string literal
-   *  and import is the same and in the same order, and no line break
-   *  between two tokens appeared or went away. */
+   *  and import is the same and in the same order, so is any code the
+   *  grammar keeps between tokens, and no line break between two tokens
+   *  appeared or went away. */
   codeUnchanged: boolean
   /** As `codeUnchanged`, leaving the import directives out. */
   codeOutsideImportsUnchanged: boolean
@@ -30,7 +31,8 @@ export type KotlinEditFacts = {
    *  (not a star import), that name is not one Kotlin calls by
    *  convention, and the code never uses it. */
   importChangeIsInert: boolean
-  /** A line holding a `probity:` marker was added, removed or edited. */
+  /** A comment mentioning probity, or a line holding `probity:`, was
+   *  added, removed or edited. */
   probityMarkersChanged: boolean
   /** Whether the file's code outside its imports, before or after the
    *  write, names `name`: as an identifier, or anywhere inside a string
@@ -91,7 +93,8 @@ type Scan = {
 /**
  * The facts for a write that turns `before` into `after`, or null when
  * they can't be trusted: no parser, a file over the size the rules read,
- * or source the parser could not read cleanly. Null means "ask the judge".
+ * a lone carriage return, too many comment openers, or source the parser
+ * could not read cleanly. Null means "ask the judge".
  */
 export function kotlinEditFacts(
   before: string,
