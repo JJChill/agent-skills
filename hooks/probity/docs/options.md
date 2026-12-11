@@ -115,8 +115,14 @@ Review-finding: code-reviewer nit rejected: matches the formatter the project al
 ```
 
 - **Tallies** are `<count> <severity>` pairs joined by `, `, with severities `critical`, `required`, `optional`, `nit` and `fyi` (code-review-and-quality, Step 4). They must sum to the finding count. With tallies, the fixed count follows a `;`. Tallies are checked whenever a line has them, with the option on or off.
-- **`Review-finding: <agent> <severity> deferred <issue>`** names an issue as `#123`, `owner/repo#123` or an `http(s)` URL. **`Review-finding: <agent> <severity> rejected: <reason>`** needs a reason. A plugin-prefixed agent is matched by its bare name.
-- **With the option on,** the gate and `probity-review-record` refuse a record when a reviewer that ran with findings has no tallies, when a reviewer with N findings and M fixed doesn't have exactly N − M well-formed `Review-finding:` lines, when more unfixed findings of a severity are listed than its tally counts, or when a `Review-finding:` line is malformed or names a reviewer that has no line or was skipped. The message names the reviewer and the counts.
+- **`Review-finding: <agent> <severity> deferred <issue>`** names an issue as `#123`, `group/repo#123` (nested groups too), a merge request `group/repo!123`, a tracker key `PROJ-123` or an `http(s)` URL, with nothing after it. **`Review-finding: <agent> <severity> rejected: <reason>`** needs a space and a reason after `rejected:`. A plugin-prefixed agent is matched by its bare name.
+- **With the option on,** the gate and `probity-review-record` refuse a record when:
+  - a reviewer that ran with findings has no tallies;
+  - a reviewer with N findings, M fixed and F tallied as `fyi` doesn't have exactly N − M − F well-formed `Review-finding:` lines, or M is more than N − F;
+  - more unfixed findings of a severity are listed than its tally counts;
+  - a `Review-finding:` line is malformed, names a reviewer that has no line or was skipped, has severity `fyi` (FYI notes need no disposition), or defers a `critical` finding (a critical finding blocks the merge: fix it, or reject it with a reason if the reviewer was wrong).
+
+  The message names the reviewer and the counts.
 - **With it off** (the default), `Review-finding:` lines are not judged, so every record that was valid before stays valid.
 - **In CI** the option applies to every commit in `--range`, because it reads only the record. Start the range where you turned it on.
 
