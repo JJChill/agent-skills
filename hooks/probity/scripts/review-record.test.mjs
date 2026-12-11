@@ -178,7 +178,7 @@ test('should refuse a skip its route\'s keys do not accept, inside --routed-rang
   const routed = check(dir, `${base}..HEAD`, ['--routed-range', `${before}..HEAD`])
   assert.equal(routed.status, 1, routed.out)
   assert.match(routed.out, /Merge screen/)
-  assert.match(routed.out, /`design-conformance-reviewer` is recorded as \(skipped: looked fine\), but a route that selected it \(UI sources changed\) fired on src\/ui\/Screen\.kt/)
+  assert.match(routed.out, /`design-conformance-reviewer` is recorded as \(skipped: looked fine\), but the route with a skip policy that selected it \(UI sources changed\) fired on src\/ui\/Screen\.kt and accepts a skip only as/)
   // Outside --routed-range only presence and format are judged.
   assert.equal(check(dir, `${base}..HEAD`).status, 0)
   merge('copy', 'src/ui/Copy.kt', `Merge copy\n\n${DESIGN_SKIPPED('no-visual-change: strings moved to resources')}`)
