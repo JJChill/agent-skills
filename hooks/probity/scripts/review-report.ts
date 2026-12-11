@@ -13,7 +13,9 @@
  * probity-review-record; without it, the whole first-parent history of
  * HEAD. `--all-first-parent` reads every first-parent commit, for
  * squash-merge workflows. Commits with no record, or a malformed one,
- * are counted and skipped. --min-class-count (default 3): a finding
+ * are counted and skipped. When no merges are read but the first-parent
+ * line has commits, it says to try `--all-first-parent`, except in a
+ * shallow clone, whose own warning applies. --min-class-count (default 3): a finding
  * class seen this often is listed as recurring. In a shallow clone it
  * warns, since the history it reads may be cut short. It needs no config
  * file and makes no model calls.
@@ -24,7 +26,7 @@ import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 import { parseReviewRecord } from '../rules/review-record.js'
-import { DEFAULT_MIN_CLASS_COUNT, reviewReportText, summarizeReviewRecords } from '../rules/review-report.js'
+import { DEFAULT_MIN_CLASS_COUNT, reviewReportText, squashMergeHint, summarizeReviewRecords } from '../rules/review-report.js'
 import { firstParentMessages, gitIn } from './first-parent.js'
 
 type Args = { range?: string; format: 'text' | 'json'; minClassCount: number; allFirstParent: boolean; root: string }
@@ -86,10 +88,22 @@ try {
   )
 }
 if (shallow) console.error('warning: this is a shallow clone, so the report may miss history; fetch full history (in CI, fetch-depth: 0)')
+// A shallow clone cuts merges' parents, so no merges there calls for full
+// history, not --all-first-parent; its own warning says so.
+let firstParentCount: number | null = null
+if (!args.allFirstParent && !shallow && messages.length === 0) {
+  try {
+    firstParentCount = Number(git('rev-list', '--first-parent', '--count', range))
+  } catch (error) {
+    usage(`git could not count the commits in ${range}: ${gitError(error)}`)
+  }
+}
 const report = summarizeReviewRecords(
   messages.map(({ commit, subject, message }) => ({ commit, subject, record: parseReviewRecord(message) })),
-  { range: args.range, minClassCount: args.minClassCount, shallow },
+  { range: args.range, minClassCount: args.minClassCount, shallow, firstParentCommits: firstParentCount },
 )
+const hint = squashMergeHint(report, { allFirstParent: args.allFirstParent })
+if (hint) console.error(`warning: ${hint}`)
 process.stdout.write(
   args.format === 'json' ? `${JSON.stringify(report, null, 2)}\n` : `${reviewReportText(report, { allFirstParent: args.allFirstParent })}\n`,
 )
