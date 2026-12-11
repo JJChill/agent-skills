@@ -113,8 +113,8 @@ export default { rules: [] }
   )
   const json = JSON.parse(route(dir, ['--format', 'json']).stdout)
   assert.deepEqual(json.agents, [
-    { agent: 'design-conformance-reviewer', why: ['UI sources changed'], skip: ['no-visual-change', 'no-design-source'], triggers: ['ui/auth/Login.kt'] },
-    { agent: 'security-auditor', why: ['auth'], skip: 'never', triggers: ['ui/auth/Login.kt'] },
+    { agent: 'design-conformance-reviewer', why: ['UI sources changed'], skip: ['no-visual-change', 'no-design-source'], skipWhy: ['UI sources changed'], triggers: ['ui/auth/Login.kt'] },
+    { agent: 'security-auditor', why: ['auth'], skip: 'never', skipWhy: ['auth'], triggers: ['ui/auth/Login.kt'] },
     { agent: 'silent-failure-hunter', why: ['error handling'] },
   ])
 })

@@ -175,16 +175,39 @@ test('should carry no skip policy or triggers for a route without one, or with s
 test('should carry a route\'s skip policy and the files that fired it', () => {
   const never = routeReview(skipConfig({ ...UI_ROUTE, skip: 'never' }), diff({}, ['ui/Screen.kt', 'src/A.kt']), ROOT)
   assert.deepEqual(never.agents, [
-    { agent: 'design-conformance-reviewer', why: ['UI sources changed'], skip: 'never', triggers: ['ui/Screen.kt'] },
+    { agent: 'design-conformance-reviewer', why: ['UI sources changed'], skip: 'never', skipWhy: ['UI sources changed'], triggers: ['ui/Screen.kt'] },
   ])
   const keys = routeReview(skipConfig({ ...UI_ROUTE, skip: ['no-visual-change'] }), diff({}, ['ui/Screen.kt']), ROOT)
   assert.deepEqual(keys.agents[0]?.skip, ['no-visual-change'])
 })
 
-test('should name the file and the added line that fired a content route with a policy', () => {
-  const route = { agent: 'design-conformance-reviewer', why: 'colour literal', added: /Color\(0x/, skip: 'never' as const }
-  const routing = routeReview(skipConfig(route), diff({ 'a/src/main/A.kt': ['val x = 1', '  val c = Color(0xFF00FF00)'] }), ROOT)
-  assert.deepEqual(routing.agents[0]?.triggers, ['a/src/main/A.kt (added: `val c = Color(0xFF00FF00)`)'])
+test('should name the file, never the line text, that an added line fired a policy route in', () => {
+  const route = { agent: 'security-auditor', why: 'secrets', added: /apiKey/, skip: 'never' as const }
+  const input = diff({ 'a/src/main/A.kt': ['val x = 1', '  val apiKey = "sk-live-123"'], 'a/src/main/B.kt': ['apiKey()'] })
+  const routing = routeReview(skipConfig(route), input, ROOT)
+  assert.deepEqual(routing.agents[0]?.triggers, ['a/src/main/A.kt (an added line)', 'a/src/main/B.kt (an added line)'])
+  assert.doesNotMatch(JSON.stringify(routing), /sk-live/)
+})
+
+test('should keep the reasons of policy routes apart from the reviewer\'s other reasons', () => {
+  const config = reviewConfig({
+    routes: [
+      { agent: 'agent-skills:design-conformance-reviewer', why: 'UI sources changed', paths: ['ui/**'], skip: ['no-visual-change'] },
+      { agent: 'design-conformance-reviewer', why: 'theme touched', paths: ['theme/**'] },
+    ],
+    always: ['design-conformance-reviewer'],
+  })
+  const obligation = { glob: '!ui/**', id: 'thin-ui', reviewWith: 'design-conformance-reviewer', check: 'renders only', reason: 'r' }
+  const routing = routeReview(config, diff({}, ['ui/Screen.kt', 'theme/Colors.kt']), ROOT, [obligation])
+  assert.deepEqual(routing.agents, [
+    {
+      agent: 'agent-skills:design-conformance-reviewer',
+      why: ['UI sources changed', 'theme touched', 'obligation thin-ui: renders only', 'runs on every change'],
+      skip: ['no-visual-change'],
+      skipWhy: ['UI sources changed'],
+      triggers: ['ui/Screen.kt'],
+    },
+  ])
 })
 
 test('should combine the policies of every route that selects one reviewer, strictest first', () => {
@@ -234,6 +257,7 @@ const badSkips: [string, unknown, RegExp][] = [
   ['an empty list', [], /an empty list would refuse every skip; write skip: 'never'/],
   ['a key that is not kebab-case', ['No_Visual'], /skip key "No_Visual" is not kebab-case/],
   ['a key that is not a string', [7], /skip key 7 is not kebab-case/],
+  ['a list with a key twice', ['no-visual-change', 'copy-only', 'no-visual-change'], /skip key "no-visual-change" is listed twice/],
 ]
 for (const [label, skip, expected] of badSkips) {
   test(`should refuse a route whose skip is ${label}, naming the agent`, () => {

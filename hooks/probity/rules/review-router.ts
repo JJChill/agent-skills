@@ -6,7 +6,7 @@ import {
   DEFAULT_NON_CODE,
   DEFAULT_TEST_PATHS,
   type ReviewConfig,
-  type ReviewRoute,
+  type SkipPolicy,
   validateReviewConfig,
 } from './review-config.js'
 import type { ReviewedExemption } from './review-obligations.js'
@@ -31,13 +31,15 @@ export type DiffInput = {
 }
 
 /**
- * `skip` and `triggers` are present only when a route that selected the
- * agent has a skip policy other than 'reason' (#264). `skip` is the
- * strictest of those policies: 'never', or the keys every list accepts
- * (empty when the lists share none, so only a run is accepted).
- * `triggers` are the files, and added lines, that fired those routes.
+ * `skip`, `skipWhy` and `triggers` are present only when a route that
+ * selected the agent has a skip policy other than 'reason' (#264).
+ * `skip` is the strictest of those policies: 'never', or the keys every
+ * list accepts (empty when the lists share none, so only a run is
+ * accepted). `skipWhy` holds those routes' reasons, and `triggers` the
+ * files that fired them, a file fired by an added line marked
+ * `(an added line)`; the line itself is never copied.
  */
-export type RoutedAgent = { agent: string; why: string[]; skip?: 'never' | string[]; triggers?: string[] }
+export type RoutedAgent = { agent: string; why: string[]; skip?: 'never' | string[]; skipWhy?: string[]; triggers?: string[] }
 /** An obligation (#181) the diff incurs: a changed file sits in its exemption. */
 export type IncurredObligation = Omit<ReviewedExemption, 'glob'> & { files: string[] }
 export type Routing = { agents: RoutedAgent[]; obligations?: IncurredObligation[] }
@@ -87,20 +89,21 @@ export function routeReview(
   }
 
   for (const route of config.routes ?? []) {
-    const byPath = route.paths?.length ? files.filter((file) => matcher(route.paths!)(absolute(file))) : []
+    const inPaths = route.paths?.length ? matcher(route.paths) : undefined
+    const byPath = (file: string) => inPaths !== undefined && inPaths(absolute(file))
     const inScope = route.lines === 'code' ? isCode : isProd
-    const byLine = route.added === undefined
-      ? []
-      : files.flatMap((file) => {
-          if (!inScope(file)) return []
-          const line = (input.added[file] ?? []).find(
-            (text) => test(route.added!, text) && !(route.notAdded && test(route.notAdded, text)),
-          )
-          return line === undefined ? [] : [`${file} (added: \`${clip(line.trim())}\`)`]
-        })
-    if (byPath.length === 0 && byLine.length === 0) continue
-    const entry = add(route.agent, route.why)
-    if (route.skip !== undefined && route.skip !== 'reason') applySkip(entry, route.skip, [...byPath, ...byLine])
+    const byLine = (file: string) =>
+      route.added !== undefined &&
+      inScope(file) &&
+      (input.added[file] ?? []).some((line) => test(route.added!, line) && !(route.notAdded && test(route.notAdded, line)))
+    const skip = route.skip === 'reason' ? undefined : route.skip
+    if (skip === undefined) {
+      // No policy: stop at the first file that fires, as before #264.
+      if (files.some(byPath) || files.some(byLine)) add(route.agent, route.why)
+      continue
+    }
+    const triggers = files.flatMap((file) => (byPath(file) ? [file] : byLine(file) ? [`${file} (an added line)`] : []))
+    if (triggers.length > 0) applySkip(add(route.agent, route.why), skip, route.why, triggers)
   }
 
   if (found.size === 0 && files.some(isProd)) {
@@ -120,12 +123,11 @@ export function routeReview(
   return { agents, obligations: incurred }
 }
 
-const clip = (text: string) => (text.length > 80 ? `${text.slice(0, 77)}…` : text)
-
 /** Narrows `entry`'s skip policy by one more route's: never wins, lists intersect. */
-function applySkip(entry: RoutedAgent, skip: Exclude<ReviewRoute['skip'], 'reason' | undefined>, triggers: string[]): void {
+function applySkip(entry: RoutedAgent, skip: Exclude<SkipPolicy, 'reason'>, why: string, triggers: string[]): void {
   if (entry.skip === 'never' || skip === 'never') entry.skip = 'never'
   else entry.skip = entry.skip === undefined ? [...skip] : entry.skip.filter((key) => skip.includes(key))
+  entry.skipWhy = [...new Set([...(entry.skipWhy ?? []), why])]
   entry.triggers = [...new Set([...(entry.triggers ?? []), ...triggers])]
 }
 
