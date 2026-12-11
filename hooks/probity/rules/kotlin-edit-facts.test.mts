@@ -8,6 +8,7 @@ import { kotlinRuleEntries } from '../presets/kotlin.ts'
 import { withMechanicalEditFastPath } from './kotlin.ts'
 import { kotlinEditFacts } from './kotlin-edit-facts.ts'
 import type { AstGrepModule, AstGrepNode } from './kotlin-parser.ts'
+import { isSafeToParseKotlin } from './kotlin-parser.ts'
 
 const PRODUCTION = '/repo/app/src/main/kotlin/com/example/Store.kt'
 const KMP_PRODUCTION = '/repo/sdk/core/src/commonMain/kotlin/com/example/Store.kt'
@@ -386,6 +387,8 @@ test('a file with strings nested more than 1,000 deep reaches the judge', async 
   // Nested that deep, templates abort the parser's process; the guard
   // refuses the text before the parser sees it.
   const deep = STORE.replace('"added $item"', `${'"${'.repeat(1025)}item${'}"'.repeat(1025)}`)
+  // Asked first, so a broken guard fails here instead of aborting the process.
+  assert.equal(isSafeToParseKotlin(deep), false)
   assert.equal(kotlinEditFacts(deep, deep.replace('Keeps items', 'Holds items')), null)
   assert.equal(await judged(PRODUCTION, deep, deep.replace('Keeps items', 'Holds items')), true)
   // Side by side, thousands of templates are parsed as usual.
