@@ -1236,6 +1236,17 @@ test('a child gets the grace period after SIGTERM to stop what it started (#289)
   assert.ok(existsSync(join(dir, 'stopped')), 'the child was killed before it could clean up')
 })
 
+test('what a child started gets the grace period too, after the child itself is gone (#289)', { skip: !POSIX }, (t) => {
+  // Probity dies on SIGTERM at once; the process it started takes 200 ms to finish.
+  const dir = ruleProject(
+    t,
+    `spawn(process.execPath, ['-e', ${JSON.stringify("process.on('SIGTERM', () => setTimeout(() => { require('fs').appendFileSync(process.argv[1], 'yes'); process.exit(0) }, 200)); setInterval(() => {}, 1000)")}, join(ROOT, 'stopped')], { stdio: 'ignore' }); await sleep()`,
+  )
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
+  assert.match(res.reason ?? '', /took longer than 2 seconds/)
+  assert.ok(existsSync(join(dir, 'stopped')), 'the process Probity started was killed before it could clean up')
+})
+
 test('of two denies in noise, the last one wins (#289)', async () => {
   const { hookVerdict } = await import('./probity-claude.mjs')
   const first = NOISY_DENY('first')
@@ -1245,6 +1256,53 @@ test('of two denies in noise, the last one wins (#289)', async () => {
 
 test('a deny whose reason has an escaped quote before a brace is still read out of noise (#289)', async () => {
   const { hookVerdict } = await import('./probity-claude.mjs')
-  const deny = NOISY_DENY('it said "done" } then {')
+  // One escaped quote: in pairs, misreading them cancels out.
+  const deny = NOISY_DENY('a lone " then } brace')
   assert.equal(hookVerdict(`noise\n${deny}`).stdout, deny)
+})
+
+test('a signal also stops what a tree that already answered left in its process group (#289)', { skip: !POSIX }, async (t) => {
+  // The project tree allows at once but leaves a process in its group;
+  // the sibling tree is still running when the wrapper is signalled.
+  const leaves = `import { spawn } from 'node:child_process'
+import { appendFileSync } from 'node:fs'
+export default { rules: [function leaves() {
+  const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+  appendFileSync(${JSON.stringify('PIDS')}, g.pid + '\\n')
+  return { kind: 'pass' }
+}] }
+`
+  const hangs = `import { appendFileSync } from 'node:fs'
+export default { rules: [async function hangs() {
+  appendFileSync(${JSON.stringify('PIDS')}, process.pid + '\\n')
+  await new Promise(() => setInterval(() => {}, 1000))
+}] }
+`
+  const { project, sibling } = siblingLayout(t, { siblingConfig: 'export default {}\n' })
+  const pids = join(project, 'pids')
+  t.after(() => {
+    for (const pid of recorded(project).filter(alive)) process.kill(pid, 'SIGKILL')
+  })
+  writeFileSync(join(project, 'probity.config.mjs'), leaves.replace('"PIDS"', JSON.stringify(pids)))
+  rmSync(join(project, 'probity.config.ts'))
+  rmSync(join(sibling, 'probity.config.ts'))
+  writeFileSync(join(sibling, 'probity.config.mjs'), hangs.replace('"PIDS"', JSON.stringify(pids)))
+  symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
+  const payload = { session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: project, tool_name: 'Bash', tool_input: { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` } }
+  const wrapper = spawn(process.execPath, [WRAPPER], { cwd: project, env: hookEnv(), stdio: ['pipe', 'ignore', 'ignore'] })
+  wrapper.stdin.end(JSON.stringify(payload))
+  assert.ok(await waitFor(() => recorded(project).length === 2, 15_000), 'the rules never ran')
+  // Let the project tree finish and close its pipes.
+  await new Promise((done) => setTimeout(done, 500))
+  wrapper.kill('SIGTERM')
+  await once(wrapper, 'exit')
+  await assertGone(recorded(project))
+})
+
+test('a deny printed by a child that then hangs is reported as a timeout (#289)', { skip: !POSIX }, (t) => {
+  const deny = NOISY_DENY('printed, then hung')
+  const dir = ruleProject(t, `await new Promise((done) => process.stdout.write(${JSON.stringify(deny)}, done)); record(process.pid); await sleep()`)
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /^Probity: Probity took longer than 2 seconds/)
 })
