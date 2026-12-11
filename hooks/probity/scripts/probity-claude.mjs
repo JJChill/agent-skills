@@ -548,8 +548,29 @@ function signalTree(child, signal) {
 }
 
 /**
+ * How long a run's pipes may stay open after the child itself exited:
+ * a process it started can hold them, and its verdict is in by then.
+ */
+const DRAIN_MS = 1000
+
+/** Whether the child has exited and nothing is left in its process group. */
+function treeGone(child) {
+  if (child.exitCode === null && child.signalCode === null) return false
+  if (!POSIX) return true
+  try {
+    process.kill(-child.pid, 0)
+    return false
+  } catch (error) {
+    return error.code !== 'EPERM'
+  }
+}
+
+/**
  * Starts Probity in `dir` on `input`. `done` resolves with its output
  * and exit once its pipes close, or with what `settle` is given first.
+ * When the child has exited but something it started still holds a
+ * pipe, the run settles with its exit after {@link DRAIN_MS}, and its
+ * tree is stopped (`stopping`).
  */
 function startProbity(bin, args, dir, env, input) {
   const child = spawn(process.execPath, [bin, ...args], { cwd: dir, env, stdio: ['pipe', 'pipe', 'pipe'], detached: POSIX })
@@ -565,9 +586,15 @@ function startProbity(bin, args, dir, env, input) {
     settled = true
     resolveDone({ dir, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8'), ...fields })
   }
-  const exited = new Promise((resolveExit) => {
-    child.on('exit', resolveExit)
-    child.on('error', resolveExit)
+  const handle = { child, done, settle, isSettled: () => settled, exit: null, stopping: Promise.resolve() }
+  let drain
+  child.on('exit', (code, signal) => {
+    handle.exit = { status: signal ? 1 : (code ?? 1), signal }
+    drain = setTimeout(() => {
+      if (settled) return
+      settle(handle.exit)
+      handle.stopping = stopTrees([handle], 1000)
+    }, DRAIN_MS)
   })
   child.stdout.on('data', (chunk) => out.push(chunk))
   child.stderr.on('data', (chunk) => err.push(chunk))
@@ -575,27 +602,25 @@ function startProbity(bin, args, dir, env, input) {
   child.stdin.on('error', () => {})
   child.stdin.end(input)
   child.on('error', (error) => settle({ status: 1, signal: null, error: error.message }))
-  child.on('close', (code, signal) => settle({ status: signal ? 1 : (code ?? 1), signal }))
-  return { child, done, exited, settle, isSettled: () => settled }
+  child.on('close', (code, signal) => {
+    clearTimeout(drain)
+    settle({ status: signal ? 1 : (code ?? 1), signal })
+  })
+  return handle
 }
 
 /**
  * Stops each run's process tree: `first` (SIGTERM unless forwarding
- * another signal), up to `graceMs` for the children to exit, then
- * SIGKILL. Its pipes are let go, so a process that escaped the group
- * and still holds one cannot keep the wrapper waiting.
+ * another signal), up to `graceMs` for the child and its group to end,
+ * then SIGKILL. Its pipes are let go, so a process that escaped the
+ * group and still holds one cannot keep the wrapper waiting.
  */
 async function stopTrees(handles, graceMs, first = 'SIGTERM') {
   if (handles.length === 0) return
   for (const handle of handles) signalTree(handle.child, first)
-  let timer
-  await Promise.race([
-    Promise.all(handles.map((handle) => handle.exited)),
-    new Promise((resolveGrace) => {
-      timer = setTimeout(resolveGrace, graceMs)
-    }),
-  ])
-  clearTimeout(timer)
+  for (const end = Date.now() + graceMs; Date.now() < end && !handles.every((handle) => treeGone(handle.child)); ) {
+    await new Promise((resolvePoll) => setTimeout(resolvePoll, 25))
+  }
   for (const handle of handles) {
     signalTree(handle.child, 'SIGKILL')
     for (const stream of [handle.child.stdin, handle.child.stdout, handle.child.stderr]) stream?.destroy()
@@ -604,11 +629,12 @@ async function stopTrees(handles, graceMs, first = 'SIGTERM') {
 }
 
 /**
- * Runs every handle to its end or to `deadline`; runs still going then
- * are stopped and settle as timed out. While they run, a SIGTERM,
- * SIGINT or SIGHUP to the wrapper (the Kiro shim signals the wrapper's
- * group, which no longer holds the children) stops their trees first,
- * then ends the wrapper with that signal.
+ * Runs every handle to its end or to `deadline`. Runs still going then
+ * are stopped and settle as timed out, except that a child which has
+ * exited keeps its verdict. While they run, a SIGTERM, SIGINT or SIGHUP
+ * to the wrapper (the Kiro shim signals the wrapper's group, which no
+ * longer holds the children) stops their trees first, then ends the
+ * wrapper with that signal.
  */
 async function runUntil(handles, deadline) {
   const onSignal = async (signal) => {
@@ -627,9 +653,10 @@ async function runUntil(handles, deadline) {
   clearTimeout(timer)
   if (late) {
     const running = handles.filter((handle) => !handle.isSettled())
-    for (const handle of running) handle.settle({ status: 1, signal: null, timedOut: true })
+    for (const handle of running) handle.settle(handle.exit ?? { status: 1, signal: null, timedOut: true })
     await stopTrees(running, 1000)
   }
+  await Promise.all(handles.map((handle) => handle.stopping))
   for (const name of FORWARDED_SIGNALS) process.off(name, onSignal)
   return Promise.all(handles.map((handle) => handle.done))
 }
