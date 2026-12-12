@@ -157,8 +157,66 @@ test('the judges table labels each judge by its verdict meta', (t) => {
 
 test('weeks are ISO weeks', (t) => {
   const res = report(t, LOG)
-  assert.deepEqual(row(res.stdout, '2026-W02'), ['2026-W02', '0.60', '3', '1'])
-  assert.deepEqual(row(res.stdout, '2026-W03'), ['2026-W03', '1.16', '10', '1'])
+  assert.deepEqual(row(res.stdout, '2026-W02'), ['2026-W02', '0.60', '3', '1', '0'])
+  assert.deepEqual(row(res.stdout, '2026-W03'), ['2026-W03', '1.16', '10', '1', '0'])
+})
+
+// #266: rules that ask no judge, such as the shell-write screen, deny
+// without any judge time, so the task table leaves them out.
+const VIOLATION = { kind: 'violation', reason: 'This shell command writes src/a.ts' }
+const NO_JUDGE_LOG = [
+  hook('2026-01-05T10:00:00.000Z', [rule('shellWriteScreen', VIOLATION, 0)], { response: DENY }),
+  hook('2026-01-06T10:00:00.000Z', [rule('shellWriteScreen', PASS, 0), rule('enforceTdd', PASS, 1, [call(1)])]),
+  hook('2026-01-12T10:00:00.000Z', [rule('shellWriteScreen', VIOLATION, 0)], { response: DENY }),
+  hook('2026-01-12T11:00:00.000Z', [rule('forbidEnvEdits', VIOLATION, 0)], { response: DENY }),
+  // A judging task's deny with no call stays in the task table.
+  hook('2026-01-13T10:00:00.000Z', [rule('enforceTdd', VIOLATION, 0)], { response: DENY }),
+].join('\n') + '\n'
+
+test('denies by rules outside the task table get a table of their own, per 1,000 hook calls', (t) => {
+  const res = report(t, NO_JUDGE_LOG)
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.stdout, /^Denies with no judge call, by rule \(rules with no judge call or skip in the period read; a task that has one keeps its denies in the task table\):$/m)
+  assert.match(res.stdout, /^ {2}rule +evals +denies +per 1,000 hook calls$/m)
+  assert.deepEqual(row(res.stdout, 'shellWriteScreen'), ['shellWriteScreen', '3', '2', '400.0'])
+  assert.deepEqual(row(res.stdout, 'forbidEnvEdits'), ['forbidEnvEdits', '1', '1', '200.0'])
+  assert.deepEqual(row(res.stdout, 'enforceTdd'), ['enforceTdd', '2', '0', '0', '1', '1', '0', '0', '1', '0.01', '36.0', '36.0', '100.0%'])
+  assert.doesNotMatch(res.stdout, /left out/)
+  assert.deepEqual(row(res.stdout, '2026-W02'), ['2026-W02', '0.01', '1', '0', '1'])
+  assert.deepEqual(row(res.stdout, '2026-W03'), ['2026-W03', '0.00', '0', '0', '2'])
+  const json = JSON.parse(report(t, NO_JUDGE_LOG, ['--json']).stdout)
+  assert.deepEqual(json.noJudgeDenies, [
+    { rule: 'shellWriteScreen', evaluations: 3, denies: 2, perThousandHookCalls: 400 },
+    { rule: 'forbidEnvEdits', evaluations: 1, denies: 1, perThousandHookCalls: 200 },
+  ])
+  assert.deepEqual(json.weeks.map((week) => week.noJudgeDenies), [1, 2])
+  assert.equal(json.otherEvaluations, 0)
+})
+
+// The rule that evaluated more often denied less: rows sort by denies.
+const SORT_LOG = [
+  hook('2026-01-05T10:00:00.000Z', [rule('forbidEnvEdits', PASS, 0), rule('shellWriteScreen', VIOLATION, 0)], { response: DENY }),
+  hook('2026-01-05T11:00:00.000Z', [rule('forbidEnvEdits', PASS, 0), rule('shellWriteScreen', VIOLATION, 0)], { response: DENY }),
+  hook('2026-01-05T12:00:00.000Z', [rule('forbidEnvEdits', PASS, 0)]),
+  hook('2026-01-05T13:00:00.000Z', [rule('forbidEnvEdits', VIOLATION, 0)], { response: DENY }),
+].join('\n') + '\n'
+
+test('the no-judge deny table lists the rule with the most denies first, not the most evaluations', (t) => {
+  const res = report(t, SORT_LOG)
+  assert.equal(res.status, 0, res.stderr)
+  const rows = res.stdout.split('\n').filter((line) => /^ {2}(shellWriteScreen|forbidEnvEdits) /.test(line))
+  assert.deepEqual(rows.map((line) => line.trim().split(/\s+/)), [
+    ['shellWriteScreen', '2', '2', '500.0'],
+    ['forbidEnvEdits', '4', '1', '250.0'],
+  ])
+  const json = JSON.parse(report(t, SORT_LOG, ['--json']).stdout)
+  assert.deepEqual(json.noJudgeDenies.map(({ rule }) => rule), ['shellWriteScreen', 'forbidEnvEdits'])
+})
+
+test('a log with no deny outside the task table prints no such table', (t) => {
+  const res = report(t, LOG)
+  assert.doesNotMatch(res.stdout, /Denies with no judge call/)
+  assert.deepEqual(JSON.parse(report(t, LOG, ['--json']).stdout).noJudgeDenies, [])
 })
 
 test('--since and --until keep the hook calls in that period', (t) => {
@@ -267,6 +325,9 @@ test('nothing from the log but counts, durations, dates and allowed names reache
     rule('enforceTdd', { kind: 'pass', notes: [{ kind: 'kotlin-fast-path-declined:has "CANARYDECLINE" in it' }] }, 1, [call(1, PASS, null)]),
     rule('enforceTdd', { kind: 'violation', reason: canary('deny reason') }, 1, [call(1, { kind: 'violation', reason: canary('deny verdict') })]),
     { kind: 'rule-failed', rule: 'enforceTdd', reason: canary('failure'), durationMs: 1 },
+    // A rule that asks no judge and denies (#266): its name and reason are free text.
+    rule(`deny() { "CANARYNOJUDGERULE" }`, { kind: 'violation', reason: canary('no-judge deny reason') }, 0),
+    rule('enforceTdd(screen', { kind: 'violation', reason: canary('no-judge deny reason 2') }, 0),
   ]
   const response = { hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: canary('response') } }
   const meta2 = [{ judge: 'kiro', model: canary('model only'), concurrent: canary('concurrent') }, { judge: 'kiro', effort: canary('effort only') }, { judge: 'kiro', model: 'm', effort: 'e', deadlineLimited: canary('deadline') }]
