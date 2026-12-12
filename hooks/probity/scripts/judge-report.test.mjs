@@ -1,0 +1,210 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const SCRIPT = join(HERE, 'judge-report.ts')
+const TSX = join(HERE, '..', 'node_modules', '.bin', 'tsx')
+
+// One unit is 0.01 hours, so every figure below reads as a round number.
+const U = 36_000
+const KIRO = { judge: 'kiro', model: 'claude-sonnet-4.5', effort: 'high' }
+const DENY = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Probity: no' } }
+const REQUEST = { tool_name: 'Edit', session_id: 's1', tool_input: { file_path: '/repo/src/A.kt', old_string: 'a', new_string: 'b' } }
+
+const call = (units, verdict = { kind: 'pass', reason: 'ok' }, meta = KIRO) => ({
+  durationMs: units * U,
+  verdict: { ...verdict, ...(meta && { meta }) },
+})
+const rule = (name, result, units, agentCalls) => ({
+  kind: 'rule-evaluated',
+  rule: name,
+  result,
+  durationMs: units * U,
+  ...(agentCalls && { agentCalls }),
+})
+const hook = (datetime, trace, { response = {}, request = REQUEST } = {}) => JSON.stringify({ datetime, request, response, trace })
+const PASS = { kind: 'pass', reason: 'fine' }
+const early = (units, ...notes) => ({ kind: 'pass', notes: [...notes, { kind: 'started-early', callMs: units * U }] })
+const UNJUDGED = "Probity's AI judge (enforceTdd) returned no verdict, so this write was NOT judged."
+
+const LOG = [
+  // Serial, two judges.
+  hook('2026-01-05T10:00:00.000Z', [
+    rule('shellWriteScreen', PASS, 0),
+    rule('characterizationTest(mutationProbe(enforceTdd))', PASS, 20, [call(20)]),
+    rule('enforceAcceptanceLanguage', PASS, 10, [call(10)]),
+  ]),
+  hook('2026-01-06T10:00:00.000Z', [rule('enforceTdd', { kind: 'pass', notes: [{ kind: 'fast-path' }] }, 0)], { request: JSON.stringify(REQUEST) }),
+  hook('2026-01-07T10:00:00.000Z', [
+    rule('kotlinFastPath(enforceTdd)', { kind: 'pass', notes: [{ kind: 'kotlin-fast-path-declined:test-class-disabled' }] }, 30, [
+      call(30, PASS, { ...KIRO, fallbackFrom: [{ judge: 'claude', reason: 'spend limit' }] }),
+    ]),
+  ]),
+  'not json',
+  JSON.stringify({ foo: 1 }),
+  JSON.stringify({ at: '2026-01-07T10:00:00Z', outcome: 'allow', judges: [] }),
+  hook('yesterday', []),
+  hook('2026-01-12T10:00:00.000Z', [rule('enforceTdd', { kind: 'violation', reason: 'Adds two tests.' }, 40, [call(40, { kind: 'violation', reason: 'Adds two tests.' })])], { response: DENY }),
+  hook('2026-01-12T11:00:00.000Z', [
+    rule('enforceTdd', { kind: 'violation', reason: UNJUDGED }, 5, [
+      call(5, { kind: 'violation', reason: 'Kiro judge unavailable: no answer within 5 s' }, { ...KIRO, deadlineLimited: true }),
+    ]),
+  ], { response: DENY }),
+  // Started together: the second call is listed under the rule the engine waited for.
+  hook('2026-01-13T10:00:00.000Z', [
+    rule('enforceTdd', PASS, 25, [call(25), call(12)]),
+    rule('enforceAcceptanceLanguage', early(12), 0),
+    rule('mechanicalEditFastPath(enforcePortsBoundary)', early(0, { kind: 'mechanical-edit' }), 0),
+  ]),
+  hook('2026-01-13T11:00:00.000Z', [
+    rule('enforceTdd', PASS, 8, [call(8), call(6, { kind: 'violation', reason: 'drift' })]),
+    rule('enforceAcceptanceLanguage', { kind: 'violation', reason: 'Wording drifts.' }, 0),
+  ], { response: DENY }),
+  // Serial, three judges, no judge label.
+  hook('2026-01-14T10:00:00.000Z', [
+    rule('enforceTdd', PASS, 1, [call(1, PASS, null)]),
+    rule('enforceAcceptanceLanguage', PASS, 2, [call(2, PASS, null)]),
+    rule('enforceScenarioFidelity', PASS, 3, [call(3, PASS, null)]),
+  ]),
+].join('\n') + '\n'
+
+function report(t, content, args = []) {
+  const dir = mkdtempSync(join(tmpdir(), 'judge-report-test-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const log = join(dir, 'debug.jsonl')
+  writeFileSync(log, content)
+  return spawnSync(TSX, [SCRIPT, log, ...args], { encoding: 'utf8', maxBuffer: 1 << 26 })
+}
+
+const row = (stdout, first) => stdout.split('\n').find((line) => line.trim().startsWith(`${first} `))?.trim().split(/\s{2,}/)
+
+test('totals count hook calls, skipped lines, judge calls, judge hours and denies', (t) => {
+  const res = report(t, LOG)
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.stdout, /^Period: 2026-01-05T10:00:00\.000Z to 2026-01-14T10:00:00\.000Z$/m)
+  assert.match(res.stdout, /^Hook calls read: 8; lines skipped: 4 \(1 from the Kiro shim's own log, which has no rule trace\)$/m)
+  assert.match(res.stdout, /^Hook calls that asked a judge: 7; judge calls: 12; judge hours: 1\.62; hook calls denied: 3$/m)
+})
+
+test('the task table reduces wrapper chains to their task and splits policy from infrastructure denies', (t) => {
+  const res = report(t, LOG)
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(row(res.stdout, 'enforceTdd'), ['enforceTdd', '8', '1', '5', '1', '1', '7', '1.29', '720.0', '1440.0', '71.4%'])
+  assert.deepEqual(row(res.stdout, 'enforceAcceptanceLanguage'), ['enforceAcceptanceLanguage', '4', '0', '3', '1', '0', '4', '0.24', '360.0', '432.0', '75.0%'])
+  assert.deepEqual(row(res.stdout, 'enforcePortsBoundary'), ['enforcePortsBoundary', '1', '1', '0', '0', '0', '0', '0.00', '-', '-', '-'])
+  assert.deepEqual(row(res.stdout, 'enforceScenarioFidelity'), ['enforceScenarioFidelity', '1', '0', '1', '0', '0', '1', '0.03', '108.0', '108.0', '100.0%'])
+  assert.doesNotMatch(res.stdout, /mutationProbe|characterizationTest|shellWriteScreen/)
+  assert.match(res.stdout, /1 evaluation of rules that asked no judge and noted no skip is left out/)
+})
+
+test('deterministic passes are counted by note kind with their share of the task', (t) => {
+  const res = report(t, LOG)
+  assert.deepEqual(row(res.stdout, 'fast-path'), ['fast-path', 'enforceTdd', '1', '12.5%', '0'])
+  assert.deepEqual(row(res.stdout, 'mechanical-edit'), ['mechanical-edit', 'enforcePortsBoundary', '1', '100.0%', '0'])
+})
+
+test('fast-path declines are counted with the judge hours of those writes', (t) => {
+  const res = report(t, LOG)
+  assert.deepEqual(row(res.stdout, 'test-class-disabled'), ['test-class-disabled', '1', '0.30'])
+})
+
+test('hook calls with several judges give the serial wait and the wait if run together', (t) => {
+  const res = report(t, LOG)
+  assert.deepEqual(row(res.stdout, 'serial'), ['serial', '2', '0.36', '0.23', '0.13', '-', '2:1 3:1'])
+  assert.deepEqual(row(res.stdout, 'together'), ['together', '2', '0.45', '0.33', '0.12', '0.33', '2:2'])
+  assert.match(res.stdout, /1 hook call that ran together had a deny from a rule started early, whose own time is unknown/)
+})
+
+test('a log without started-early notes has no together row', (t) => {
+  const serialOnly = LOG.split('\n').filter((line) => !line.includes('started-early') && !line.includes('2026-01-13T11')).join('\n')
+  const res = report(t, serialOnly)
+  assert.equal(res.status, 0, res.stderr)
+  assert.ok(row(res.stdout, 'serial'))
+  assert.equal(row(res.stdout, 'together'), undefined)
+})
+
+test('the judges table labels each judge by its verdict meta', (t) => {
+  const res = report(t, LOG)
+  assert.deepEqual(row(res.stdout, 'kiro:claude-sonnet-4.5(high)'), ['kiro:claude-sonnet-4.5(high)', '9', '1.56', '432.0', '1440.0', '1', '1', '1'])
+  assert.deepEqual(row(res.stdout, '(unlabelled)'), ['(unlabelled)', '3', '0.06', '72.0', '108.0', '0', '0', '0'])
+})
+
+test('weeks are ISO weeks', (t) => {
+  const res = report(t, LOG)
+  assert.deepEqual(row(res.stdout, '2026-W02'), ['2026-W02', '0.60', '3', '1'])
+  assert.deepEqual(row(res.stdout, '2026-W03'), ['2026-W03', '1.02', '9', '1'])
+})
+
+test('--since and --until keep the hook calls in that period', (t) => {
+  const since = report(t, LOG, ['--since', '2026-01-12'])
+  assert.equal(since.status, 0, since.stderr)
+  assert.match(since.stdout, /Hook calls read: 5; lines skipped: 4 .*; outside the period: 3$/m)
+  const until = report(t, LOG, ['--until', '2026-01-12'])
+  assert.match(until.stdout, /Hook calls read: 3; lines skipped: 4 .*; outside the period: 5$/m)
+  assert.equal(report(t, LOG, ['--since', 'soon']).status, 1)
+})
+
+test('--json prints the same figures as the text', (t) => {
+  const text = report(t, LOG).stdout
+  const res = report(t, LOG, ['--json'])
+  assert.equal(res.status, 0, res.stderr)
+  const json = JSON.parse(res.stdout)
+  const hours = (ms) => (ms / 3_600_000).toFixed(2)
+  assert.match(text, new RegExp(`judge calls: ${json.judgeCalls}; judge hours: ${hours(json.judgeMs)}; hook calls denied: ${json.deniedHookCalls}`))
+  const tdd = json.tasks.find((each) => each.task === 'enforceTdd')
+  assert.deepEqual(row(text, 'enforceTdd').slice(1, 8), [tdd.evaluations, tdd.deterministicPasses, tdd.judgedPasses, tdd.policyDenies, tdd.infraDenies, tdd.judgeCalls, hours(tdd.judgeMs)].map(String))
+  assert.equal(json.multiJudge.together.unknownTime, 1)
+  assert.deepEqual(json.weeks.map((week) => week.week), ['2026-W02', '2026-W03'])
+})
+
+test('an empty log reports nothing found', (t) => {
+  const res = report(t, '')
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.stdout, /Hook calls read: 0; lines skipped: 0/)
+})
+
+test('a missing log is an error with usage', () => {
+  const res = spawnSync(TSX, [SCRIPT, join(tmpdir(), 'no-such-debug.jsonl')], { encoding: 'utf8' })
+  assert.equal(res.status, 1)
+  assert.match(res.stderr, /cannot read/)
+  assert.match(res.stderr, /usage: probity-judge-report/)
+  assert.equal(spawnSync(TSX, [SCRIPT], { encoding: 'utf8' }).status, 1)
+})
+
+test('a line of several megabytes is read', (t) => {
+  const big = { ...REQUEST, tool_input: { file_path: '/repo/A.kt', content: 'x'.repeat(6_000_000) } }
+  const res = report(t, hook('2026-01-05T10:00:00.000Z', [rule('enforceTdd', PASS, 1, [call(1)])], { request: big }) + '\n')
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.stdout, /Hook calls read: 1; lines skipped: 0/)
+})
+
+test('nothing from the log but counts, durations, dates and allowed names reaches the output', (t) => {
+  const canary = (field) => `CANARY ${field} "x"`
+  const request = {
+    tool_name: 'Write',
+    session_id: 'CANARYSESSION',
+    prompt: canary('prompt'),
+    cwd: '/CANARYCWD/repo',
+    tool_input: { file_path: '/repo/CANARYPATH.kt', old_string: canary('old'), new_string: canary('new'), content: canary('content') },
+  }
+  const meta = { judge: canary('judge'), model: 'm', fallbackFrom: [{ judge: canary('fallback judge'), reason: canary('fallback') }] }
+  const trace = [
+    rule(`fun leak() { "CANARYRULE" }`, { kind: 'pass', reason: canary('pass reason'), notes: [{ kind: `val s = "CANARYNOTE"` }] }, 1, [call(1, { kind: 'pass', reason: canary('verdict') }, meta)]),
+    rule('enforceTdd', { kind: 'pass', notes: [{ kind: 'kotlin-fast-path-declined:has "CANARYDECLINE" in it' }] }, 1, [call(1, PASS, null)]),
+    rule('enforceTdd', { kind: 'violation', reason: canary('deny reason') }, 1, [call(1, { kind: 'violation', reason: canary('deny verdict') })]),
+    { kind: 'rule-failed', rule: 'enforceTdd', reason: canary('failure'), durationMs: 1 },
+  ]
+  const response = { hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: canary('response') } }
+  const log = hook('2026-01-05T10:00:00.000Z', trace, { request, response }) + '\n' + hook('2026-01-06T10:00:00.000Z', trace, { request: JSON.stringify(request) }) + '\n'
+  for (const args of [[], ['--json']]) {
+    const res = report(t, log, args)
+    assert.equal(res.status, 0, res.stderr)
+    assert.doesNotMatch(res.stdout, /CANARY/i, `canary in ${args.join(' ') || 'text'} output`)
+    assert.match(res.stdout, /\(other\)/)
+  }
+})
