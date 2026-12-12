@@ -1075,17 +1075,52 @@ test('an edit whose config keeps loading forever is denied by the backstop after
   assert.deepEqual(checkCopies(dir), [])
 })
 
-test('a signal while a config edit is checked leaves no scratch copy behind (#289)', { skip: !POSIX }, async (t) => {
+// Issue #289, second review: a signal listener for the check made a
+// config that loops synchronously deaf to SIGTERM. The check installs
+// none; a copy a signalled wrapper leaves is removed by the next check.
+for (const [shape, content] of [
+  ['keeps loading asynchronously', 'setInterval(() => {}, 1000)\nawait new Promise(() => {})\nexport default { rules: [] }\n'],
+  ['loops synchronously', 'while (true) {}\n'],
+]) {
+  test(`a SIGTERM ends a wrapper whose checked config ${shape}, and the next check removes the copy it left (#289)`, { skip: !POSIX }, async (t) => {
+    const dir = ruleProject(t, "return { kind: 'pass' }")
+    const config = join(dir, 'probity.config.mjs')
+    const wrapper = spawn(process.execPath, [WRAPPER], { cwd: dir, env: hookEnv(), stdio: ['pipe', 'ignore', 'ignore'] })
+    t.after(() => wrapper.kill('SIGKILL'))
+    wrapper.stdin.end(JSON.stringify({ session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: dir, tool_name: 'Write', tool_input: { file_path: config, content } }))
+    assert.ok(await waitFor(() => checkCopies(dir).length > 0, 15_000), 'the check never started')
+    await new Promise((done) => setTimeout(done, 200))
+    const exited = once(wrapper, 'exit')
+    const sent = Date.now()
+    wrapper.kill('SIGTERM')
+    const ended = await Promise.race([exited, new Promise((done) => setTimeout(() => done(null), 3000))])
+    assert.ok(ended, `still running ${Date.now() - sent} ms after SIGTERM`)
+    assert.equal(ended[1], 'SIGTERM')
+    assert.deepEqual(checkCopies(dir), [`.probity-config-check-${wrapper.pid}.mjs`])
+    const next = runHook(dir, { payload: { tool_name: 'Write', tool_input: { file_path: config, content: 'export default { rules: [] }\n' } } })
+    assert.equal(next.status, 0, next.stderr)
+    assert.deepEqual(checkCopies(dir), [])
+  })
+}
+
+test('the stale-copy sweep leaves a live process\'s copy and files with similar names alone (#289)', (t) => {
   const dir = ruleProject(t, "return { kind: 'pass' }")
   const config = join(dir, 'probity.config.mjs')
-  const content = 'setInterval(() => {}, 1000)\nawait new Promise(() => {})\nexport default { rules: [] }\n'
-  const wrapper = spawn(process.execPath, [WRAPPER], { cwd: dir, env: hookEnv(), stdio: ['pipe', 'ignore', 'ignore'] })
-  wrapper.stdin.end(JSON.stringify({ session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: dir, tool_name: 'Write', tool_input: { file_path: config, content } }))
-  assert.ok(await waitFor(() => checkCopies(dir).length > 0, 15_000), 'the check never started')
-  wrapper.kill('SIGTERM')
-  const [, signal] = await once(wrapper, 'exit')
-  assert.equal(signal, 'SIGTERM')
-  assert.deepEqual(checkCopies(dir), [])
+  const dead = spawnSync(process.execPath, ['-e', '']).pid
+  const kept = [
+    `.probity-config-check-${process.pid}.mjs`,
+    `.probity-config-check-${dead}.mjs.bak`,
+    `.probity-config-check-${dead}-1.mjs`,
+    `.probity-config-check-x${dead}.mjs`,
+    `.probity-config-check-${dead}.ts`,
+    '.probity-config-check-.mjs',
+    `probity-config-check-${dead}.mjs`,
+  ]
+  for (const name of [...kept, `.probity-config-check-${dead}.mjs`]) writeFileSync(join(dir, name), 'user file\n')
+  const res = runHook(dir, { payload: { tool_name: 'Write', tool_input: { file_path: config, content: 'export default { rules: [] }\n' } } })
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(readdirSync(dir).filter((name) => name.includes('probity-config-check')).sort(), kept.sort())
+  for (const name of kept) assert.equal(readFileSync(join(dir, name), 'utf8'), 'user file\n', name)
 })
 
 test('a throw from an event callback, an unhandled rejection and an unsettled await each end as a deny (#289)', () => {
