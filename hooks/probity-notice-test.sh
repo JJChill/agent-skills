@@ -15,7 +15,23 @@ touch "$parent/repo-a/probity.config.ts" "$parent/pkg/templates/probity.config.t
 printf 'export default defineConfig({ rules: kmpRuleEntries(ROOT, { shellWriteScreen:  false }) })\n' \
   > "$tmp_dir/screen-off/probity.config.mjs"
 
+# The "custom blocks" example from hooks/probity/docs/options.md: the
+# preset's screen is off, but withShellWriteScreen wraps the whole list,
+# so the screen is on and the notice must print.
+mkdir -p "$tmp_dir/custom-blocks/.git"
+cat > "$tmp_dir/custom-blocks/probity.config.ts" <<'CONFIG'
+import { withShellWriteScreen } from '@jjchill/probity-rules'
+
+export default defineConfig({
+  rules: withShellWriteScreen(
+    [...kmpRuleEntries(ROOT, { shellWriteScreen: false }), ...projectBlocks],
+    { root: ROOT },
+  ),
+})
+CONFIG
+
 CLAUDE_PROJECT_DIR="$tmp_dir/empty" bash hooks/probity-notice.sh > "$tmp_dir/empty.out"
+CLAUDE_PROJECT_DIR="$tmp_dir/custom-blocks" bash hooks/probity-notice.sh > "$tmp_dir/custom-blocks.out"
 CLAUDE_PROJECT_DIR="$parent" bash hooks/probity-notice.sh > "$tmp_dir/parent.out"
 CLAUDE_PROJECT_DIR="$parent/repo-a" bash hooks/probity-notice.sh > "$tmp_dir/repo.out"
 CLAUDE_PROJECT_DIR="$tmp_dir/screen-off" bash hooks/probity-notice.sh > "$tmp_dir/screen-off.out"
@@ -47,6 +63,13 @@ for (const part of ['Probity is on in this project', 'sed -i', 'Edit or Write to
 const words = rule.split(/\s+/).filter(Boolean).length;
 if (words > 50) throw new Error(`root-config notice is ${words} words; at most 50`);
 if (rule.includes('NOT enforced')) throw new Error('root-config notice must not say rules are not enforced');
+
+if (read('custom-blocks.out') === '') {
+  throw new Error('a config that wraps its list in withShellWriteScreen should get the notice');
+}
+if (envelope('custom-blocks.out') !== rule) {
+  throw new Error('the withShellWriteScreen config should get the same rule notice');
+}
 
 const text = envelope('parent.out');
 if (!text.includes('Probity rules are NOT enforced')) {
