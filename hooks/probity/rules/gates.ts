@@ -990,6 +990,16 @@ function declaresUnresolvedName(
   return [...withoutComments(content).matchAll(DECLARED_TYPE)].some((match) => unresolved.has(match[1]!))
 }
 
+/** The judging task of the extraction check's question (judge-task.ts). */
+export const EXTRACTION_UNDER_GREEN_TASK = 'extractionUnderGreen'
+
+/**
+ * Each second question a shipped rule asks its judge under a task of its
+ * own, mapped to the task of the rule that asks it. `probity-judge-report`
+ * reads a call naming a second question as a call of the rule that asks it.
+ */
+export const SECOND_QUESTION_TASKS: Readonly<Record<string, string>> = { [EXTRACTION_UNDER_GREEN_TASK]: 'enforceTdd' }
+
 /**
  * Lets a TDD rule's writes through when they move existing, tested code
  * into a NEW production file under green (issue #70): extract a
@@ -1085,7 +1095,7 @@ export function withExtractionUnderGreen(
     try {
       // A different question from the wrapped TDD rule's (judge-task.ts).
       const agent = ctx.agent
-      const verdict = await withJudgeTask('extractionUnderGreen', () => agent.reason(
+      const verdict = await withJudgeTask(EXTRACTION_UNDER_GREEN_TASK, () => agent.reason(
         [
           EXTRACTION_INSTRUCTIONS,
           `## Existing production sources\n\n${shown.join('\n\n')}`,

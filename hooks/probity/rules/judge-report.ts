@@ -1,5 +1,5 @@
-import { CONCURRENT_JUDGE_TASKS, STARTED_EARLY_NOTE } from './concurrent-judges.js'
-import { isJudgeUnavailable, isUnjudgedDeny } from './gates.js'
+import { STARTED_EARLY_NOTE } from './concurrent-judges.js'
+import { SECOND_QUESTION_TASKS, isJudgeUnavailable, isUnjudgedDeny } from './gates.js'
 import { taskOf } from './judge-task.js'
 import { KOTLIN_FAST_PATH_DECLINE_REASONS, KOTLIN_FAST_PATH_DECLINED_NOTE } from './kotlin.js'
 
@@ -67,9 +67,9 @@ export type JudgeReport = {
   judgeCalls: number
   judgeMs: number
   deniedHookCalls: number
-  /** Hook calls whose calls name their task and that ran together. */
+  /** Hook calls that ran together with at least one call naming its task. */
   taggedTogether: number
-  /** Hook calls logged before verdicts named their task that ran together: their time sits under the rule that waited. */
+  /** Hook calls that ran together with at least one call naming no task: those calls' time sits under the rule that waited. */
   untaggedTogether: number
   /** Calls naming a task no rule of their hook call ran under. */
   unreachedCalls: number
@@ -92,7 +92,6 @@ const UNLABELLED = '(unlabelled)'
 const AFTER_FALLBACK = '(after fallback)'
 /** One part of a judge label (`judge`, `model`, `effort`), checked before they are joined. */
 const PART = /^[A-Za-z][\w.-]{0,79}$/
-const EARLY_TASKS = new Set(CONCURRENT_JUDGE_TASKS)
 /**
  * The note kinds this package's rules write. Only these print, since a
  * kind from a project's own rule could name its code; the decline
@@ -130,8 +129,11 @@ export function isoWeek(at: number): string {
 /** One rule result of a hook call, as the tables need it. */
 type RuleFacts = { task: string; failed: boolean; kind: unknown; reason: string; notes: string[]; judged: boolean; ms: number }
 /** One hook call: its rules, and the judge time of each task that asked. */
-type HookFacts = { rules: RuleFacts[]; taskTimes: Map<string, { ms: number; calls: number }>; together: boolean; unreached: number }
+type HookFacts = { rules: RuleFacts[]; taskTimes: Map<string, { ms: number; calls: number }>; together: boolean; unreached: number; named: boolean; unnamed: boolean }
 type Filed = { call: Json; under: number; task: string | undefined }
+
+/** A task and the second questions its rule asks under tasks of their own, such as `extractionUnderGreen` inside the TDD rule. */
+const ownedBy = (task: string) => [task, ...Object.keys(SECOND_QUESTION_TASKS).filter((question) => SECOND_QUESTION_TASKS[question] === task)]
 
 const notesOf = (step: Json) => {
   const result = isObject(step.result) ? step.result : {}
@@ -156,38 +158,37 @@ function timesOf(filed: Filed[], taskFor: (each: Filed) => string) {
   return taskTimes
 }
 
-/** A log from before verdicts named their task: a call belongs to the rule it is filed under. */
-function readFiled(steps: Json[], tasks: string[], filed: Filed[]): HookFacts {
-  const rules = steps.map((step, i) => {
-    const own = filed.filter((each) => each.under === i)
-    return ruleFacts(step, tasks[i]!, own.length > 0 && step.kind === 'rule-evaluated', sum(own.map((each) => ms(each.call.durationMs))))
-  })
-  const together = steps.some((step) => notesOf(step).some((note) => note.kind === STARTED_EARLY_NOTE))
-  return { rules, taskTimes: timesOf(filed, (each) => tasks[each.under]!), together, unreached: 0 }
-}
-
 /**
- * Every call names its task: a task's time is the calls naming it,
- * wherever Probity filed them, and the first rule of that task takes
- * them. With concurrentJudges on, Probity files a call under the rule
- * the engine was waiting for when it ended.
+ * Reads a hook call one judge call at a time. A call naming a task is
+ * that task's, wherever Probity filed it, and the first rule of that task
+ * takes it, with the second questions the task asks; with
+ * concurrentJudges on, Probity files a call under the rule the engine was
+ * waiting for when it ended. A call naming no task (a log from before
+ * verdicts named their task, or a judge other than kiroJudge and
+ * claudeJudge) belongs to the rule it is filed under.
  */
-function readTagged(steps: Json[], tasks: string[], filed: Filed[]): HookFacts {
-  const taskTimes = timesOf(filed, (each) => each.task!)
+function readCalls(steps: Json[], tasks: string[], filed: Filed[]): HookFacts {
+  const taskTimes = timesOf(filed, (each) => each.task ?? tasks[each.under]!)
+  const namedTimes = timesOf(filed.filter((each) => each.task !== undefined), (each) => each.task!)
   const claimed = new Set<string>()
   const rules = steps.map((step, i) => {
     const task = tasks[i]!
-    const time = step.kind === 'rule-evaluated' && !claimed.has(task) ? taskTimes.get(task) : undefined
-    if (time) claimed.add(task)
-    return ruleFacts(step, task, time !== undefined, time?.ms ?? 0)
+    const evaluated = step.kind === 'rule-evaluated'
+    const unnamed = filed.filter((each) => each.under === i && each.task === undefined)
+    const mine = evaluated ? ownedBy(task).filter((owned) => !claimed.has(owned) && namedTimes.has(owned)) : []
+    for (const owned of mine) claimed.add(owned)
+    const judgeMs = sum(unnamed.map((each) => ms(each.call.durationMs))) + sum(mine.map((owned) => namedTimes.get(owned)!.ms))
+    return ruleFacts(step, task, evaluated && (unnamed.length > 0 || mine.length > 0), judgeMs)
   })
-  const unreached = filed.filter(({ task }) => !claimed.has(task!)).length
+  const unreached = filed.filter(({ task }) => task !== undefined && !claimed.has(task)).length
   const together =
     steps.some((step) => notesOf(step).some((note) => note.kind === STARTED_EARLY_NOTE)) ||
-    // A call for another task's rule started early, or a rule whose own calls outlasted the engine's wait for it.
-    filed.some(({ under, task }) => task !== tasks[under] && EARLY_TASKS.has(task!)) ||
+    // A call naming a task neither of the rule it is filed under nor a second question that rule asks: it started early.
+    filed.some(({ under, task }) => task !== undefined && !ownedBy(tasks[under]!).includes(task)) ||
+    // A rule whose own calls outlasted the engine's wait for it. A rule asking its judge two questions
+    // at once with the option off would trip this too; no shipped rule does.
     steps.some((step, i) => sum(filed.filter((each) => each.under === i && each.task === tasks[i]).map((each) => ms(each.call.durationMs))) > ms(step.durationMs) + 1)
-  return { rules, taskTimes, together, unreached }
+  return { rules, taskTimes, together, unreached, named: filed.some(({ task }) => task !== undefined), unnamed: filed.some(({ task }) => task === undefined) }
 }
 
 export function judgeReport({ since, until }: { since?: number; until?: number } = {}) {
@@ -249,7 +250,7 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
   }
 
   /** Reads one hook call's rules into per-rule facts. */
-  function readHookCall(trace: unknown[]): { facts: HookFacts & { tagged: boolean; waited: number }; filed: Filed[] } {
+  function readHookCall(trace: unknown[]): { facts: HookFacts & { waited: number }; filed: Filed[] } {
     const steps = trace.filter((step): step is Json => isObject(step) && (step.kind === 'rule-evaluated' || step.kind === 'rule-failed'))
     const ruleTasks = steps.map((step) => taskName(step.rule))
     // Probity's collector gives every entry with the same rule name the same calls, so they count once.
@@ -259,10 +260,8 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
       seen.add(step.rule)
       return (Array.isArray(step.agentCalls) ? step.agentCalls : []).filter(isObject).map((call) => ({ call, under, task: callTask(call) }))
     })
-    const tagged = filed.length > 0 && filed.every((each) => each.task !== undefined)
-    if (tagged) for (const each of filed) each.task = taskName(each.task)
-    const facts = tagged ? readTagged(steps, ruleTasks, filed) : readFiled(steps, ruleTasks, filed)
-    return { facts: { ...facts, tagged, waited: sum(steps.map((step) => ms(step.durationMs))) }, filed }
+    for (const each of filed) if (each.task !== undefined) each.task = taskName(each.task)
+    return { facts: { ...readCalls(steps, ruleTasks, filed), waited: sum(steps.map((step) => ms(step.durationMs))) }, filed }
   }
 
   /** Fills the tables from one hook call's facts. */
@@ -284,8 +283,8 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
     const { facts, filed } = readHookCall(entry.trace as unknown[])
     for (const { call } of filed) countCall(call, week)
     if (filed.length) totals.judgedHookCalls++
-    if (facts.together && facts.tagged) totals.taggedTogether++
-    if (facts.together && !facts.tagged && filed.length) totals.untaggedTogether++
+    if (facts.together && facts.named) totals.taggedTogether++
+    if (facts.together && facts.unnamed) totals.untaggedTogether++
     totals.unreachedCalls += facts.unreached
 
     for (const [task, time] of facts.taskTimes) {
@@ -363,7 +362,8 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
 
     summary(): JudgeReport {
       const taskRows = [...tasks.values()].sort((a, b) => b.judgeMs - a.judgeMs)
-      const shown = taskRows.filter((task) => task.judgeCalls > 0 || task.skipped > 0)
+      // A rule decided by a second question is judged with no call of its own task.
+      const shown = taskRows.filter((task) => task.judgeCalls > 0 || task.skipped > 0 || task.judgedPasses + task.policyDenies + task.infraDenies > 0)
       const decided = (task: string) => {
         const each = tasks.get(task)
         return each ? each.skipped + each.judgedPasses + each.policyDenies + each.infraDenies : 0
