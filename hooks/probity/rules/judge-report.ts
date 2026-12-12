@@ -99,15 +99,8 @@ const EARLY_TASKS = new Set(CONCURRENT_JUDGE_TASKS)
  * reasons are closed the same way.
  */
 export const NOTE_KINDS: readonly string[] = [
-  'fast-path',
-  'mechanical-edit',
-  'no-wording-change',
-  'mutation-probe',
-  'characterization',
-  'characterization-resolved',
-  'extraction-under-green',
-  'kotlin-fast-path-unavailable',
-  STARTED_EARLY_NOTE,
+  'fast-path', 'mechanical-edit', 'no-wording-change', 'mutation-probe', 'characterization', 'characterization-resolved',
+  'extraction-under-green', 'kotlin-fast-path-unavailable', STARTED_EARLY_NOTE,
 ]
 const DECLINE_REASONS: readonly string[] = KOTLIN_FAST_PATH_DECLINE_REASONS
 
@@ -152,21 +145,25 @@ function ruleFacts(step: Json, task: string, judged: boolean, judgeMs: number): 
   return { task, failed: step.kind !== 'rule-evaluated', kind: result.kind, reason: typeof result.reason === 'string' ? result.reason : '', notes, judged, ms: judgeMs }
 }
 
+/** Judge time and calls per task, with each call given to `taskFor(call)`. */
+function timesOf(filed: Filed[], taskFor: (each: Filed) => string) {
+  const taskTimes = new Map<string, { ms: number; calls: number }>()
+  for (const each of filed) {
+    const time = taskTimes.get(taskFor(each)) ?? taskTimes.set(taskFor(each), { ms: 0, calls: 0 }).get(taskFor(each))!
+    time.ms += ms(each.call.durationMs)
+    time.calls++
+  }
+  return taskTimes
+}
+
 /** A log from before verdicts named their task: a call belongs to the rule it is filed under. */
 function readFiled(steps: Json[], tasks: string[], filed: Filed[]): HookFacts {
-  const taskTimes = new Map<string, { ms: number; calls: number }>()
   const rules = steps.map((step, i) => {
     const own = filed.filter((each) => each.under === i)
-    const judgeMs = sum(own.map((each) => ms(each.call.durationMs)))
-    const judged = own.length > 0 && step.kind === 'rule-evaluated'
-    if (own.length) {
-      const time = taskTimes.get(tasks[i]!) ?? taskTimes.set(tasks[i]!, { ms: 0, calls: 0 }).get(tasks[i]!)!
-      time.ms += judgeMs
-      time.calls += own.length
-    }
-    return ruleFacts(step, tasks[i]!, judged, judgeMs)
+    return ruleFacts(step, tasks[i]!, own.length > 0 && step.kind === 'rule-evaluated', sum(own.map((each) => ms(each.call.durationMs))))
   })
-  return { rules, taskTimes, together: steps.some((step) => notesOf(step).some((note) => note.kind === STARTED_EARLY_NOTE)), unreached: 0 }
+  const together = steps.some((step) => notesOf(step).some((note) => note.kind === STARTED_EARLY_NOTE))
+  return { rules, taskTimes: timesOf(filed, (each) => tasks[each.under]!), together, unreached: 0 }
 }
 
 /**
@@ -176,12 +173,7 @@ function readFiled(steps: Json[], tasks: string[], filed: Filed[]): HookFacts {
  * the engine was waiting for when it ended.
  */
 function readTagged(steps: Json[], tasks: string[], filed: Filed[]): HookFacts {
-  const taskTimes = new Map<string, { ms: number; calls: number }>()
-  for (const { call, task } of filed) {
-    const time = taskTimes.get(task!) ?? taskTimes.set(task!, { ms: 0, calls: 0 }).get(task!)!
-    time.ms += ms(call.durationMs)
-    time.calls++
-  }
+  const taskTimes = timesOf(filed, (each) => each.task!)
   const claimed = new Set<string>()
   const rules = steps.map((step, i) => {
     const task = tasks[i]!
