@@ -33,6 +33,7 @@ Probity's built-in; `enforceJsTdd()` in the JS preset, `enforceKotlinTdd()` in t
 - **AI-validated:** every production write must address an observed failing test, minimally.
 - Refactor debts block the next red.
 - The Kotlin specifics (fast paths, extraction under green, `TODO()` reds) are in the [Kotlin presets page](presets/kotlin.md#the-kotlin-tdd-gate).
+- **Trace notes on a judged Kotlin test write.** When the single-test fast path reads a Kotlin test write but sends it to the judge, a passing verdict carries `kotlin-fast-path-declined:<reason>`, naming the first check it failed (the [list](presets/kotlin.md#the-kotlin-tdd-gate)), or `kotlin-fast-path-unavailable` when the fast path couldn't read it.
 
 ## `forbidContentPattern(KNOWN_INFRASTRUCTURE_IMPORTS)`
 
