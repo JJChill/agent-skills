@@ -31,6 +31,7 @@ export default defineConfig({
 CONFIG
 
 CLAUDE_PROJECT_DIR="$tmp_dir/empty" bash hooks/probity-notice.sh > "$tmp_dir/empty.out"
+CLAUDE_PROJECT_DIR="$parent/pkg/templates" bash hooks/probity-notice.sh > "$tmp_dir/template.out"
 CLAUDE_PROJECT_DIR="$tmp_dir/custom-blocks" bash hooks/probity-notice.sh > "$tmp_dir/custom-blocks.out"
 CLAUDE_PROJECT_DIR="$parent" bash hooks/probity-notice.sh > "$tmp_dir/parent.out"
 CLAUDE_PROJECT_DIR="$parent/repo-a" bash hooks/probity-notice.sh > "$tmp_dir/repo.out"
@@ -53,6 +54,11 @@ if (read('empty.out') !== '') {
 }
 if (read('screen-off.out') !== '') {
   throw new Error('a config with shellWriteScreen: false should get no notice');
+}
+// A root config with neither .git nor .claude beside it is a template,
+// not a live config: no claim that Probity is on.
+if (read('template.out') !== '') {
+  throw new Error('a root config with neither .git nor .claude beside it should get no notice');
 }
 
 // A config at the root: the shell-write rule, said once per context (#266).
