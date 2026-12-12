@@ -9,7 +9,8 @@
 # silently. This hook says so when configs exist below the project but
 # not at it.
 #
-# When the project has a config at its root, the hook states the
+# When the project has a config at its root, with .git or .claude
+# beside it as for configs below, the hook states the
 # shell-write rule (forbidShellWritesToScopedFiles) in about 50 words,
 # so each context pays that once. Claude Code runs SessionStart hooks
 # on startup, resume, clear and after a compaction, and the denial
@@ -36,6 +37,9 @@ emit() {
 for ext in ts mts js mjs; do
   config="$dir/probity.config.$ext"
   [ -f "$config" ] || continue
+  # The same test as for configs below: without .git or .claude beside
+  # it, the config is a template (a package's own), not a live config.
+  [ -e "$dir/.git" ] || [ -d "$dir/.claude" ] || continue
   # A text check, not a load of the config, so it can be wrong both
   # ways. A screen turned off some other way (a quoted key, a variable,
   # a spread) still gets the notice, which costs about 50 words. The
