@@ -1123,6 +1123,49 @@ test('the stale-copy sweep leaves a live process\'s copy and files with similar 
   for (const name of kept) assert.equal(readFileSync(join(dir, name), 'utf8'), 'user file\n', name)
 })
 
+const PROBITY_ROOT = join(HERE, '..', 'node_modules', '@nizos', 'probity')
+
+test('the config check never overwrites a file named like its copy, and that is a check that cannot run (#289)', async (t) => {
+  const { configLoadError } = await import('./probity-claude.mjs')
+  const dir = realpathSync(tempDir(t))
+  const config = join(dir, 'probity.config.mjs')
+  writeFileSync(config, 'export default { rules: [] }\n')
+  const clash = join(dir, `.probity-config-check-${process.pid}.mjs`)
+  writeFileSync(clash, 'user file\n')
+  await assert.rejects(configLoadError(PROBITY_ROOT, config, 'export default { rules: [] }\n'), { code: 'EEXIST' })
+  assert.equal(readFileSync(clash, 'utf8'), 'user file\n')
+  // A directory of that name is left alone too, by this check and the next.
+  rmSync(clash)
+  mkdirSync(clash)
+  await assert.rejects(configLoadError(PROBITY_ROOT, config, 'export default { rules: [] }\n'), { code: 'EEXIST' })
+  assert.equal(await configLoadError(PROBITY_ROOT, config), null)
+  assert.ok(statSync(clash).isDirectory())
+})
+
+test('a scratch write the directory refuses is a check that cannot run, and leaves nothing behind (#289)', { skip: !POSIX || process.getuid?.() === 0 }, async (t) => {
+  const { configLoadError } = await import('./probity-claude.mjs')
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const config = join(dir, 'probity.config.mjs')
+  const listeners = Object.fromEntries(['SIGTERM', 'SIGINT', 'SIGHUP', 'exit'].map((name) => [name, process.listenerCount(name)]))
+  chmodSync(dir, 0o555)
+  try {
+    await assert.rejects(configLoadError(PROBITY_ROOT, config, 'export default { rules: [] }\n'), { code: 'EACCES' })
+    assert.deepEqual(Object.fromEntries(Object.keys(listeners).map((name) => [name, process.listenerCount(name)])), listeners)
+    assert.deepEqual(checkCopies(dir), [])
+    // Through the wrapper, the edit goes on to Probity, as for any check that cannot run.
+    const res = runHook(dir, { payload: { tool_name: 'Write', tool_input: { file_path: config, content: 'syntax error (\n' } } })
+    assert.equal(res.status, 0, res.stderr)
+    assert.match(res.stderr, /cannot check the edit to .*EACCES/)
+    assert.equal(res.stdout, '')
+    assert.deepEqual(checkCopies(dir), [])
+  } finally {
+    chmodSync(dir, 0o755)
+  }
+  // The next check, with the directory writable, runs and leaves no copy.
+  assert.equal(await configLoadError(PROBITY_ROOT, config, 'export default { rules: [] }\n'), null)
+  assert.deepEqual(checkCopies(dir), [])
+})
+
 test('a throw from an event callback, an unhandled rejection and an unsettled await each end as a deny (#289)', () => {
   const cases = {
     'status 1': "setTimeout(() => { throw new Error('thrown from a callback') }, 10); await new Promise(() => setInterval(() => {}, 1000))",

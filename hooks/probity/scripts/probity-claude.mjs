@@ -697,24 +697,33 @@ function removeStaleCopies(config) {
  * message, or null when it loads. With `content`, loads that text
  * instead, from a scratch file beside the config so its relative and
  * node_modules imports resolve the same way; the scratch file's name
- * is not one Probity would ever pick up, and it is always removed.
+ * is not one Probity would ever pick up, an existing file of that name
+ * is never overwritten, and the copy is always removed.
  * Throws only when the check itself cannot run (no loader, no scratch).
  */
 export async function configLoadError(probityRoot, config, content) {
   // loadConfig is not on the package's exports map; import it by path.
   const { loadConfig } = await import(pathToFileURL(join(probityRoot, 'dist', 'config.js')).href)
   let target = config
-  if (content !== undefined) {
-    removeStaleCopies(config)
-    target = join(dirname(config), `.probity-config-check-${process.pid}${extname(config)}`)
-    checkCopy = target
-    writeFileSync(target, content)
-  }
   try {
-    await loadConfig(target)
-    return null
-  } catch (error) {
-    return error instanceof Error ? error.message : String(error)
+    if (content !== undefined) {
+      removeStaleCopies(config)
+      const copy = join(dirname(config), `.probity-config-check-${process.pid}${extname(config)}`)
+      const fd = openSync(copy, 'wx')
+      checkCopy = copy
+      try {
+        writeFileSync(fd, content)
+      } finally {
+        closeSync(fd)
+      }
+      target = copy
+    }
+    try {
+      await loadConfig(target)
+      return null
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error)
+    }
   } finally {
     removeCheckCopy()
   }
