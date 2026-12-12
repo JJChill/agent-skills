@@ -64,10 +64,17 @@ export function concurrentRole(rule: Rule): Role | undefined {
 }
 
 // Calls still running, cancelled at exit so no judge outlives the hook.
+// Nothing queued starts once the process is exiting.
 const live = new Set<AbortController>()
 let exitHooked = false
+let exiting = false
 function track(controller: AbortController): void {
-  if (!exitHooked) process.on('exit', () => live.forEach((c) => c.abort()))
+  if (!exitHooked) {
+    process.on('exit', () => {
+      exiting = true
+      live.forEach((c) => c.abort())
+    })
+  }
   exitHooked = true
   live.add(controller)
 }
@@ -120,19 +127,28 @@ export function concurrentJudges(entries: readonly RuleEntry[], options: Concurr
   const pump = (run: Run) => {
     while (run.running < limit && run.queue.length) run.queue.shift()!.begin()
   }
+  // Calls about to be cancelled leave the queue first, so a place an
+  // abort frees is never given to one of them.
+  const drop = (run: Run, doomed: Slot[]) => {
+    run.queue = run.queue.filter((slot) => !doomed.includes(slot))
+    for (const slot of doomed) slot.controller.abort()
+  }
   const cancel = (action: Action, run: Run, after = -1) => {
-    for (const [index, slot] of run.slots) if (index > after) slot.controller.abort()
-    if (after >= 0) return
-    runs.delete(action)
-    run.queue.length = 0
+    if (after < 0) {
+      runs.delete(action)
+      run.queue.length = 0
+    }
+    drop(run, [...run.slots].filter(([index]) => index > after).map(([, slot]) => slot))
   }
   // Calls before `index` that the engine went past: their block did not match after all.
   const passedBy = (run: Run, index: number) => {
+    const doomed: Slot[] = []
     for (const [i, slot] of run.slots) {
       if (i >= index) break
-      slot.controller.abort()
+      doomed.push(slot)
       run.slots.delete(i)
     }
+    drop(run, doomed)
   }
 
   const start = (action: Action, ctx: RuleContext | undefined, from: number): Run => {
@@ -144,18 +160,35 @@ export function concurrentJudges(entries: readonly RuleEntry[], options: Concurr
       const call: Call = { signal: controller.signal, reached: false, writes: [] }
       let begin = () => {}
       const result = new Promise<Settled>((resolve) => {
-        controller.signal.addEventListener('abort', () => resolve({ cancelled: true }), { once: true })
+        controller.signal.addEventListener(
+          'abort',
+          () => {
+            // State from a call no longer wanted, even if its rule is reached and judged again.
+            call.writes.length = 0
+            resolve({ cancelled: true })
+          },
+          { once: true },
+        )
         begin = () => {
-          if (controller.signal.aborted) return
+          if (controller.signal.aborted || exiting) return
+          let holding = true
+          const free = () => {
+            if (holding) run.running--
+            holding = false
+          }
           run.running++
+          // A cancelled call that runs on must not hold up the calls queued behind it.
+          controller.signal.addEventListener('abort', () => (free(), pump(run)), { once: true })
           track(controller)
           // The presets label every rule already; this labels an early
           // call in an entry list that `withJudgeTasks` did not wrap.
           runInCall(call, () => withJudgeTask(taskOf(rule.name), async () => rule(action, ctx)))
             .then((value): Settled => ({ value }), (error): Settled => ({ error }))
             .then((settled) => {
-              run.running--
               live.delete(controller)
+              // Cancelled: the engine went past it or stopped, so its result changes nothing.
+              if (controller.signal.aborted) return
+              free()
               // The engine stops here or earlier, so no later call is wanted.
               if (!('value' in settled) || stops(settled.value)) cancel(action, run, i)
               resolve(settled)

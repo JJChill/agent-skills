@@ -76,14 +76,22 @@ function judged(
   clock: ReturnType<typeof virtualClock>,
   log: Log,
   outcome: RuleResult | 'throw' | 'off-contract' = { kind: 'pass' },
+  // Reject on a cancel, as kiroJudge does, instead of running on.
+  { honourAbort = false } = {},
 ): Rule {
   const rule = async () => {
     log.started.push(name)
     log.running++
     log.most = Math.max(log.most, log.running)
-    judgeCancelSignal()?.addEventListener('abort', () => log.aborted.push(name))
+    const signal = judgeCancelSignal()
+    signal?.addEventListener('abort', () => log.aborted.push(name))
     try {
-      await clock.sleep(ms)
+      if (honourAbort && signal) {
+        await Promise.race([
+          clock.sleep(ms),
+          new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))),
+        ])
+      } else await clock.sleep(ms)
     } finally {
       log.running--
       log.finished.push(name)
@@ -258,6 +266,79 @@ test('after a deny, every early call still running is cancelled', async () => {
   )
   await clock.run(evaluate(write(), entries))
   assert.deepEqual(log.aborted, ['judgeB', 'judgeC'])
+})
+
+// The engine anchors relative globs at another directory than the
+// wrapper's root, so a `src/**` block is predicted to match the write
+// and the engine skips it. `**` globs match either way.
+const OTHER_ROOT = '/other'
+const evaluateMispredicted = (action: Action, entries: readonly RuleEntry[], ctx?: RuleContext) =>
+  engineEvaluate(action, anchorEntries(entries, OTHER_ROOT), ctx)
+
+const mispredictedMiddle = (clock: ReturnType<typeof virtualClock>, log: Log, msB: number, honourAbort: boolean): RuleEntry[] => [
+  { files: ['**/*.kt'], rules: [judged('judgeA', 10, clock, log, { kind: 'pass' }, { honourAbort })] },
+  { files: ['src/**'], rules: [judged('judgeB', msB, clock, log, { kind: 'pass' }, { honourAbort })] },
+  { files: ['**/*.kt'], rules: [judged('judgeC', 50, clock, log, { kind: 'pass' }, { honourAbort })] },
+  { files: ['**/*.kt'], rules: [judged('judgeD', 50, clock, log, { kind: 'pass' }, { honourAbort })] },
+]
+const FOUR = [...TASKS, 'judgeD']
+
+test('a call the engine went past is cancelled when it reaches a later rule', async () => {
+  const clock = virtualClock()
+  const log = newLog()
+  const entries = concurrentJudges(mispredictedMiddle(clock, log, 100, false), { tasks: FOUR, root: ROOT })
+  const outcome = await clock.run(evaluateMispredicted(write(), entries))
+  assert.deepEqual(outcome.decision, { kind: 'allow' })
+  assert.deepEqual(log.aborted, ['judgeB'])
+})
+
+test('a call the engine went past, cancelled, does not cancel the calls for later rules', async () => {
+  const clock = virtualClock()
+  const log = newLog()
+  const entries = concurrentJudges(mispredictedMiddle(clock, log, 100, true), { tasks: FOUR, root: ROOT })
+  const outcome = await clock.run(evaluateMispredicted(write(), entries))
+  assert.deepEqual(outcome.decision, { kind: 'allow' })
+  assert.deepEqual(outcome.trace.map((entry) => entry.rule), ['judgeA', 'judgeC', 'judgeD'])
+  assert.deepEqual(log.started, ['judgeA', 'judgeB', 'judgeC', 'judgeD'], 'each judge started once')
+  assert.equal(clock.now(), 50, 'as long as the slowest call, as when no call is cancelled')
+})
+
+test('under a limit, a call the engine went past frees its place even if it runs on', async () => {
+  const clock = virtualClock()
+  const log = newLog()
+  const entries = concurrentJudges(mispredictedMiddle(clock, log, 1_000, false), { tasks: FOUR, root: ROOT, limit: 1 })
+  const outcome = await clock.run(evaluateMispredicted(write(), entries))
+  assert.deepEqual(outcome.decision, { kind: 'allow' })
+  assert.equal(clock.now(), 110, 'the serial time: the write does not wait for the 1,000 ms call')
+})
+
+test('a state write queued by a call that is then cancelled never lands', async () => {
+  const run = async (concurrent: boolean) => {
+    const clock = virtualClock()
+    const log = newLog()
+    const writes: string[] = []
+    // Queues its state early, then waits on a slower judge, as judgeChain does when its first judge is down.
+    const chainLike: Rule = async function judgeD() {
+      await clock.sleep(2)
+      whenReached(() => writes.push('judgeD'))
+      await clock.sleep(50)
+      return { kind: 'pass' }
+    }
+    const raw: RuleEntry[] = [
+      { files: ['**/*.kt'], rules: [judged('judgeA', 10, clock, log)] },
+      // Predicted to match, skipped by the engine: its deny at 5 ms cancels the calls after it.
+      { files: ['src/**'], rules: [judged('judgeB', 5, clock, log, deny('B says no'))] },
+      { files: ['**/*.kt'], rules: [judged('judgeC', 20, clock, log)] },
+      { files: ['**/*.kt'], rules: [chainLike] },
+    ]
+    const entries = concurrent ? concurrentJudges(raw, { tasks: FOUR, root: ROOT }) : raw
+    const outcome = await clock.run(evaluateMispredicted(write(), entries))
+    return { decision: outcome.decision, writes }
+  }
+  const off = await run(false)
+  const on = await run(true)
+  assert.deepEqual(on, off)
+  assert.deepEqual(on.writes, ['judgeD'])
 })
 
 function alive(pid: number): boolean {
