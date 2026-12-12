@@ -65,6 +65,26 @@
  * edits to it pass through to the normal permission flow while every
  * other call stays blocked, with a deny that says how to recover.
  *
+ * Claude Code lets a call through when its hook exits with a status
+ * other than 0 or 2, or runs past its timeout (issue #289). So a Probity
+ * run that ends without a verdict (a signal, or another exit without a
+ * deny) blocks the call, in any tree, and so does the wrapper itself
+ * failing: an error, an exit before it gave a verdict (13 for a config
+ * that never finishes loading, 1 for an error thrown from a callback),
+ * or still running 3 seconds past the deadline. A child that answered
+ * and exited keeps its verdict even when a process it started holds its
+ * pipe; the processes in its process group are stopped. A deny a rule's
+ * stdout output surrounds, which the host could not parse, goes to
+ * stdout alone and the rest to stderr; the last deny wins. The runs get
+ * a deadline PROBITY_CLAUDE_TIMEOUT_S seconds (a plain number; default
+ * 540, below Claude Code's 600) after the wrapper started, or an earlier
+ * PROBITY_HOOK_DEADLINE_MS from the host (a plain integer later than the
+ * wrapper's start); past it the wrapper stops each run's process group
+ * and blocks the call. A signal to the wrapper stops every process group
+ * still running before it ends with that signal, with nothing written
+ * to stdout. The runs themselves are supervised in
+ * probity-claude-runs.mjs.
+ *
  * Use it in place of the probity bin in `.claude/settings.json`:
  *
  *   "command": "cd \"$CLAUDE_PROJECT_DIR\" && ./node_modules/.bin/probity-claude"
@@ -73,7 +93,7 @@
  * one is given. Probity is resolved from the working
  * directory's node_modules, exactly as the direct bin would be.
  */
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import {
   closeSync,
   existsSync,
@@ -82,14 +102,18 @@ import {
   openSync,
   readFileSync,
   readSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs'
 import Module, { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+
+import { forwardedSignal, runDeadline, runUntil, startProbity, timeoutWarning, timerDelay } from './probity-claude-runs.mjs'
 
 /** The sub-agent transcript for a payload, or null to keep the original. */
 export function subagentTranscript(payload) {
@@ -407,24 +431,139 @@ function isDeny(response) {
   }
 }
 
-/** Runs Probity in `dir` on `input`; resolves with its output and exit. */
-function runProbity(bin, args, dir, env, input) {
-  return new Promise((resolveRun) => {
-    const child = spawn(process.execPath, [bin, ...args], { cwd: dir, env, stdio: ['pipe', 'pipe', 'pipe'] })
-    const out = []
-    const err = []
-    child.stdout.on('data', (chunk) => out.push(chunk))
-    child.stderr.on('data', (chunk) => err.push(chunk))
-    child.stdin.end(input)
-    child.on('close', (code, signal) =>
-      resolveRun({
-        dir,
-        stdout: Buffer.concat(out).toString('utf8'),
-        stderr: Buffer.concat(err).toString('utf8'),
-        status: signal ? 1 : (code ?? 1),
-      }),
-    )
+/** The end (exclusive) of the JSON object that opens at `from`, before `limit`, or -1. */
+function objectEnd(text, from, limit) {
+  let depth = 0
+  let inString = false
+  for (let i = from; i < limit; i++) {
+    const c = text[i]
+    if (inString) {
+      if (c === '\\') i++
+      else if (c === '"') inString = false
+    } else if (c === '"') inString = true
+    else if (c === '{') depth++
+    else if (c === '}' && --depth === 0) return i + 1
+  }
+  return -1
+}
+
+const RESPONSE_START = '{"hookSpecificOutput"'
+
+/**
+ * A run's stdout read as its verdict. Empty output, and output that
+ * parses as JSON as a whole, stay exactly as they are. Otherwise
+ * something else wrote to stdout (a rule's `console.log`, say) around
+ * Probity's response, which the host could not parse: a deny is found
+ * inside it, the last one winning, and the rest becomes `noise`.
+ * Output with no deny in it stays as it is, even when it holds another
+ * response: read out of noise, an allow would skip the host's
+ * permission prompt. A response that parsed as a whole is never
+ * re-read.
+ *
+ * Probity writes its response as one `JSON.stringify` line starting
+ * with `{"hookSpecificOutput"`, and no such text can occur inside it
+ * (its quotes in strings are escaped). So each candidate is scanned
+ * only up to the end of its line or the next candidate, and the whole
+ * read stays linear in the output's length.
+ */
+export function hookVerdict(stdout) {
+  const unchanged = { stdout, noise: '' }
+  if (stdout.trim() === '') return unchanged
+  try {
+    JSON.parse(stdout)
+    return unchanged
+  } catch {
+    // Not one response: look inside it.
+  }
+  const starts = []
+  for (let at = stdout.indexOf(RESPONSE_START); at !== -1; at = stdout.indexOf(RESPONSE_START, at + RESPONSE_START.length)) {
+    starts.push(at)
+  }
+  let chosen = null
+  let lineEnd = -1
+  starts.forEach((at, index) => {
+    if (lineEnd < at) {
+      lineEnd = stdout.indexOf('\n', at)
+      if (lineEnd === -1) lineEnd = stdout.length
+    }
+    const end = objectEnd(stdout, at, Math.min(lineEnd, starts[index + 1] ?? stdout.length))
+    // Only a deny is read out of noise; any other response stays in it.
+    if (end !== -1 && isDeny(stdout.slice(at, end))) chosen = { at, end }
   })
+  if (!chosen) return unchanged
+  return { stdout: stdout.slice(chosen.at, chosen.end), noise: stdout.slice(0, chosen.at) + stdout.slice(chosen.end) }
+}
+
+/**
+ * Whether a run ended without an answer the host can act on. Probity
+ * itself always exits 0 with a response on stdout (empty for allow,
+ * a deny when a rule blocks, when a rule throws, when the config fails
+ * to load, or when the payload is bad), or 2 with a reason on stderr
+ * for a bad command line, which Claude Code blocks on. Anything else is
+ * a crash: a signal, a start that failed and a timeout all settle with
+ * status 1, and Claude Code would let any other status without a deny
+ * through.
+ */
+function hasNoAnswer(run) {
+  return run.status !== 0 && run.status !== 2 && !isDeny(run.stdout)
+}
+
+/**
+ * Which of the runs answers the call. The first deny that arrived in
+ * time stands (`run`), then a bad-command-line exit 2, which Claude
+ * Code blocks on. Otherwise the call is blocked when any tree timed out
+ * (`late`, every such run) or ended without an answer (`failed`, the
+ * first), since Claude Code would let it through. Else the first run's
+ * answer stands.
+ */
+export function pickAnswer(runs) {
+  const answer = runs.find((run) => isDeny(run.stdout) && !run.timedOut) ?? runs.find((run) => run.status === 2)
+  if (answer) return { run: answer }
+  const late = runs.filter((run) => run.timedOut)
+  if (late.length > 0) return { late }
+  const failed = runs.find(hasNoAnswer)
+  if (failed) return { failed }
+  return { run: runs[0] }
+}
+
+/** The deny reason for a run that ended without an answer (see {@link hasNoAnswer}). */
+export function noAnswerReason(run, command) {
+  const how = run.error
+    ? `could not start (${run.error})`
+    : run.signal
+      ? `was killed by ${run.signal}`
+      : `exited with status ${run.status}`
+  const tail = run.stderr.trim().slice(-500)
+  return (
+    `Probity: Probity in ${run.dir} ${how} without a verdict, so no rule judged this call and it is ` +
+    `blocked; to see the failure, run ${command} in ${run.dir} with the hook payload on stdin.` +
+    (tail ? ` Its stderr ended with: ${tail}` : '')
+  )
+}
+
+/**
+ * The deny reason for runs still going at the deadline. When the
+ * deadline had already passed before the runs could start (`passed`),
+ * it says so instead of a duration; when `seconds` rounds to nothing
+ * positive (a host deadline moments after the wrapper's start), it says
+ * the deadline passed while Probity ran. It never gives zero or
+ * negative seconds.
+ */
+export function timeoutReason(dirs, seconds, fromHost, passed = false) {
+  const where = dirs.join(', ')
+  const deadline = fromHost ? "the host's hook deadline" : 'the hook deadline'
+  const rounded = Math.round(seconds * 10) / 10
+  if (passed) {
+    return `Probity: ${deadline} had already passed before Probity could run in ${where}, so probity-claude blocks this call. Retry the call.`
+  }
+  const lets = fromHost ? 'the host lets a call through when its hook deadline passes' : 'Claude Code lets a call through when its hook times out'
+  if (!(rounded > 0)) {
+    return `Probity: Probity was still running in ${where} when ${deadline} passed, and ${lets}, so probity-claude blocks it. Retry the call.`
+  }
+  return (
+    `Probity: Probity took longer than ${rounded} second${rounded === 1 ? '' : 's'} in ${where}, and ${lets}, ` +
+    'so probity-claude blocks it. Retry the call.'
+  )
 }
 
 /**
@@ -510,28 +649,94 @@ export function afterState(payload, path) {
 }
 
 /**
+ * The config check's scratch copy while it exists, so that the ways the
+ * wrapper ends on its own (exit 13 from a config that never loads, the
+ * backstop) can remove it from the user's working tree.
+ */
+let checkCopy = null
+
+/** Removes the config check's scratch copy, if there is one. */
+function removeCheckCopy() {
+  if (checkCopy === null) return
+  rmSync(checkCopy, { force: true })
+  checkCopy = null
+}
+
+/** Whether process `pid` is gone (any answer but "no such process" counts as running). */
+function processGone(pid) {
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (error) {
+    return error.code === 'ESRCH'
+  }
+}
+
+/**
+ * Removes the scratch copies beside `config` that an earlier wrapper,
+ * killed or signalled during its check, left behind: exactly
+ * `.probity-config-check-<pid><the config's extension>`, for a pid
+ * that is not this process and no longer running. An entry it cannot
+ * remove (a directory of that name, say) is left: a throw here would
+ * keep every later check from running. The check installs no signal
+ * listener of its own, since one would keep a config that loops
+ * synchronously from being ended by a signal.
+ */
+function removeStaleCopies(config) {
+  const ext = extname(config).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const pattern = new RegExp(`^\\.probity-config-check-([1-9]\\d*)${ext}$`)
+  const dir = dirname(config)
+  let names
+  try {
+    names = readdirSync(dir)
+  } catch {
+    return
+  }
+  for (const name of names) {
+    const pid = pattern.exec(name)?.[1]
+    if (pid === undefined || Number(pid) === process.pid || !processGone(Number(pid))) continue
+    try {
+      rmSync(join(dir, name), { force: true })
+    } catch {
+      // Not removable: leave it and go on to the check.
+    }
+  }
+}
+
+/**
  * Loads `config` with Probity's own loader and returns the error
  * message, or null when it loads. With `content`, loads that text
  * instead, from a scratch file beside the config so its relative and
  * node_modules imports resolve the same way; the scratch file's name
- * is not one Probity would ever pick up, and it is always removed.
+ * is not one Probity would ever pick up, an existing file of that name
+ * is never overwritten, and the copy is always removed.
  * Throws only when the check itself cannot run (no loader, no scratch).
  */
 export async function configLoadError(probityRoot, config, content) {
   // loadConfig is not on the package's exports map; import it by path.
   const { loadConfig } = await import(pathToFileURL(join(probityRoot, 'dist', 'config.js')).href)
   let target = config
-  if (content !== undefined) {
-    target = join(dirname(config), `.probity-config-check-${process.pid}${extname(config)}`)
-    writeFileSync(target, content)
-  }
   try {
-    await loadConfig(target)
-    return null
-  } catch (error) {
-    return error instanceof Error ? error.message : String(error)
+    if (content !== undefined) {
+      removeStaleCopies(config)
+      const copy = join(dirname(config), `.probity-config-check-${process.pid}${extname(config)}`)
+      const fd = openSync(copy, 'wx')
+      checkCopy = copy
+      try {
+        writeFileSync(fd, content)
+      } finally {
+        closeSync(fd)
+      }
+      target = copy
+    }
+    try {
+      await loadConfig(target)
+      return null
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error)
+    }
   } finally {
-    if (target !== config) rmSync(target, { force: true })
+    removeCheckCopy()
   }
 }
 
@@ -602,7 +807,8 @@ function probityRoot() {
   throw new Error('package root not found')
 }
 
-async function main() {
+/** The hook itself; `timing` is the runs' deadline from {@link runAsHook}. */
+async function main(timing) {
   const chunks = []
   for await (const chunk of process.stdin) chunks.push(chunk)
   const raw = Buffer.concat(chunks).toString('utf8')
@@ -640,8 +846,8 @@ async function main() {
     process.exit(2)
   }
 
-  // A crash here would exit non-zero, which Claude Code treats as
-  // "proceed": when the check itself cannot run, leave it to Probity.
+  // When the check itself cannot run, leave the edit to Probity instead
+  // of blocking it here.
   const config = activeConfig(workDir, args)
   if (targetsConfig(judged, config)) {
     try {
@@ -671,9 +877,29 @@ async function main() {
   // first deny stands; otherwise workDir's answer does.
   const shellWritePaths = payload?.tool_name === 'Bash' ? await loadShellWritePaths() : null
   const dirs = [workDir, ...writtenTrees(payload, projectDir, workDir, shellWritePaths)]
-  const runs = await Promise.all(dirs.map((dir) => runProbity(probity.bin, args, dir, runEnv, judgedInput)))
+  const { deadline, started, fromHost } = timing
+  if (Date.now() >= deadline) {
+    // Spent before the runs could start (on the config check, say).
+    cleanup()
+    process.stdout.write(denyResponse(timeoutReason(dirs, (deadline - started) / 1000, fromHost, true)))
+    return
+  }
+  const childEnv = fromHost ? runEnv : { ...runEnv, PROBITY_HOOK_DEADLINE_MS: String(deadline) }
+  const handles = dirs.map((dir) => startProbity(probity.bin, args, dir, childEnv, judgedInput))
+  const runs = (await runUntil(handles, deadline)).map((run) => ({ ...run, ...hookVerdict(run.stdout) }))
   cleanup()
-  const run = runs.find((candidate) => isDeny(candidate.stdout)) ?? runs[0]
+  // The wrapper is about to end by a forwarded signal: the host ignores
+  // its output, and a deny would blame Probity for the host's signal.
+  if (forwardedSignal()) return
+  const { run, late, failed } = pickAnswer(runs)
+  if (late) {
+    process.stdout.write(denyResponse(timeoutReason(late.map((candidate) => candidate.dir), (deadline - started) / 1000, fromHost)))
+    return
+  }
+  if (failed) {
+    process.stdout.write(denyResponse(noAnswerReason(failed, `node ${probity.bin} ${args.join(' ')}`)))
+    return
+  }
   let stdout = run.stdout
   const runConfig = run.dir === workDir ? config : activeConfig(run.dir, args)
   // Probity writes `Probity: <reason>` to stderr only when it fails
@@ -688,12 +914,81 @@ async function main() {
     // Forward Probity's deny as it is.
   }
   process.stdout.write(stdout)
-  process.stderr.write(run.stderr)
-  process.exitCode = run.status
+  // What else the run wrote to stdout, kept where the host won't parse it.
+  process.stderr.write(run.noise + run.stderr)
+  // A deny counts only with exit 0; exit 2 blocks on its own.
+  process.exitCode = run.status === 2 ? 2 : 0
+}
+
+/** The deny reason when the wrapper itself fails before any rule ran. */
+export function wrapperFailureReason(error) {
+  const message = error instanceof Error ? error.message : String(error)
+  return `Probity: probity-claude failed before any rule judged this call, so it is blocked: ${message}`
+}
+
+/** How long after the runs' deadline the backstop ends a wrapper that is still running. */
+const BACKSTOP_MS = 3000
+
+/** Writes `response` to stdout at once: the process may end right after. */
+function writeNow(response) {
+  try {
+    writeSync(1, response)
+  } catch {
+    // Nowhere left to write.
+  }
+}
+
+/**
+ * Runs `entry` as the hook, with the runs' deadline ({@link runDeadline},
+ * computed once here). Every way the wrapper could end without a
+ * verdict, which Claude Code treats as "proceed", becomes a deny:
+ * - an error `entry` throws;
+ * - the process ending before `entry` finishes with a status other
+ *   than 0 or 2 (the deliberate exits): 13 for a top-level await that
+ *   never settles, such as a config that never finishes loading, or 1
+ *   for an error thrown from an event callback or a rejection nobody
+ *   handles;
+ * - `entry` still running {@link BACKSTOP_MS} after the deadline, an
+ *   asynchronous hang outside the runs. A synchronous loop holds the
+ *   event loop, so no timer can end it.
+ */
+export async function runAsHook(entry) {
+  const timing = runDeadline(process.env)
+  const warning = timeoutWarning(process.env)
+  if (warning) process.stderr.write(warning)
+  const onExit = (code) => {
+    // Whatever the ending, the config check's copy leaves with the wrapper.
+    removeCheckCopy()
+    if (code === 0 || code === 2) return
+    const cause = code === 13 ? ' (a top-level await never settled: a config that never finishes loading, for example)' : ''
+    writeNow(denyResponse(wrapperFailureReason(`it ended with status ${code} before giving a verdict${cause}`)))
+    process.exitCode = 0
+  }
+  process.on('exit', onExit)
+  const backstop = setTimeout(() => {
+    let dir = 'this project'
+    try {
+      dir = process.cwd()
+    } catch {
+      // The working directory is gone.
+    }
+    writeNow(denyResponse(timeoutReason([dir], (timing.deadline - timing.started) / 1000, timing.fromHost)))
+    process.exit(0)
+  }, timerDelay(timing.deadline + BACKSTOP_MS - Date.now()))
+  backstop.unref()
+  try {
+    await entry(timing)
+  } catch (error) {
+    process.stdout.write(denyResponse(wrapperFailureReason(error)))
+    process.exitCode = 0
+  } finally {
+    clearTimeout(backstop)
+    process.off('exit', onExit)
+  }
 }
 
 // Run only as a program (npm links bins through node_modules/.bin, so
 // compare real paths), not when imported by tests.
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
-  await main()
+  await runAsHook(main)
 }
