@@ -1134,12 +1134,35 @@ test('the stale-copy sweep leaves a live process\'s copy and files with similar 
     `.probity-config-check-${dead}.ts`,
     '.probity-config-check-.mjs',
     `probity-config-check-${dead}.mjs`,
+    // The extension is matched literally, and only a pid as a wrapper writes it counts.
+    `.probity-config-check-${dead}xmjs`,
+    `.probity-config-check-0${dead}.mjs`,
+    '.probity-config-check-99999999999999999999.mjs',
   ]
   for (const name of [...kept, `.probity-config-check-${dead}.mjs`]) writeFileSync(join(dir, name), 'user file\n')
   const res = runHook(dir, { payload: { tool_name: 'Write', tool_input: { file_path: config, content: 'export default { rules: [] }\n' } } })
   assert.equal(res.status, 0, res.stderr)
   assert.deepEqual(readdirSync(dir).filter((name) => name.includes('probity-config-check')).sort(), kept.sort())
   for (const name of kept) assert.equal(readFileSync(join(dir, name), 'utf8'), 'user file\n', name)
+})
+
+// Issue #289, third review: one entry the sweep could not remove made
+// every later check of an edit to the config unable to run.
+test('an entry the stale-copy sweep cannot remove is left in place, and the check still denies a broken edit (#289)', (t) => {
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const config = join(dir, 'probity.config.mjs')
+  const dead = spawnSync(process.execPath, ['-e', '']).pid
+  const name = `.probity-config-check-${dead}.mjs`
+  const stuck = join(dir, name)
+  mkdirSync(stuck)
+  writeFileSync(join(stuck, 'user file'), 'kept\n')
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = runHook(dir, { payload: { tool_name: 'Write', tool_input: { file_path: config, content: 'syntax error (\n' } } })
+    assert.equal(res.status, 0, res.stderr)
+    assert.match(res.reason ?? '', /unable to load/, res.stderr)
+    assert.equal(readFileSync(join(stuck, 'user file'), 'utf8'), 'kept\n')
+    assert.deepEqual(checkCopies(dir), [name])
+  }
 })
 
 const PROBITY_ROOT = join(HERE, '..', 'node_modules', '@nizos', 'probity')
