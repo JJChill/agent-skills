@@ -760,4 +760,10 @@ Probity's engine runs a config's rules one after another and stops at the first 
 - how often a judge was unavailable, timed out or reported a rate limit, and how often the chain fell back. Several kiro-cli or Claude Code processes at once can slow each other or reach a provider's rate limit, which the saving above does not account for;
 - extra judge calls: a write an earlier judge denies now also costs the calls started for the rules after it, about 1% more calls in that project.
 
+Three things can still come out differently with the option on, all from timing rather than from the wrapper:
+
+- **The hook deadline** (`PROBITY_HOOK_DEADLINE_MS`): serially, a late judged rule can find no time left before the deadline and fail closed as unavailable; started together, it begins with more time left and may be judged.
+- **The Kotlin parse budget:** once one parse in a hook call takes over a second, later parses are refused and those writes go to the judge, so which rule's parse comes first can change whether a rule takes its fast path or asks the judge.
+- **A judge going down mid-call:** serially, a rule after the one that found a judge down skips it and is answered by the next judge of the chain; started together, both may be answered by the first judge.
+
 The same project's replay, with stand-in judges that take each logged call's time, gave 9.8 hours of waiting in place of 17.2, or 8.5 in place of 14.1 once the judge skips of the same release are counted.
