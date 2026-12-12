@@ -193,6 +193,26 @@ test('denies by rules outside the task table get a table of their own, per 1,000
   assert.equal(json.otherEvaluations, 0)
 })
 
+// The rule that evaluated more often denied less: rows sort by denies.
+const SORT_LOG = [
+  hook('2026-01-05T10:00:00.000Z', [rule('forbidEnvEdits', PASS, 0), rule('shellWriteScreen', VIOLATION, 0)], { response: DENY }),
+  hook('2026-01-05T11:00:00.000Z', [rule('forbidEnvEdits', PASS, 0), rule('shellWriteScreen', VIOLATION, 0)], { response: DENY }),
+  hook('2026-01-05T12:00:00.000Z', [rule('forbidEnvEdits', PASS, 0)]),
+  hook('2026-01-05T13:00:00.000Z', [rule('forbidEnvEdits', VIOLATION, 0)], { response: DENY }),
+].join('\n') + '\n'
+
+test('the no-judge deny table lists the rule with the most denies first, not the most evaluations', (t) => {
+  const res = report(t, SORT_LOG)
+  assert.equal(res.status, 0, res.stderr)
+  const rows = res.stdout.split('\n').filter((line) => /^ {2}(shellWriteScreen|forbidEnvEdits) /.test(line))
+  assert.deepEqual(rows.map((line) => line.trim().split(/\s+/)), [
+    ['shellWriteScreen', '2', '2', '500.0'],
+    ['forbidEnvEdits', '4', '1', '250.0'],
+  ])
+  const json = JSON.parse(report(t, SORT_LOG, ['--json']).stdout)
+  assert.deepEqual(json.noJudgeDenies.map(({ rule }) => rule), ['shellWriteScreen', 'forbidEnvEdits'])
+})
+
 test('a log with no deny outside the task table prints no such table', (t) => {
   const res = report(t, LOG)
   assert.doesNotMatch(res.stdout, /Denies with no judge call/)
