@@ -695,3 +695,68 @@ test('#148 review 5: arguments after - or -c are the script\'s, and still narrow
   await assertAllowed(`python3 -W ignore -c "open('/tmp/copy.txt', 'w').write(open('${F}').read())" extra-arg`)
   await assertAllowed(["python3 <<'EOF'", ...READ_ONLY_BODY, 'EOF'].join('\n'))
 })
+
+// #266: after a denial agents had to work out that nothing in the
+// command ran, that each file needs its own write call, and how to get
+// text a script computes into the write tool.
+async function reasonOf(command: string): Promise<string> {
+  const result = await verdict(command)
+  assert.equal(result.kind, 'violation', command)
+  return (result as { reason: string }).reason
+}
+const NOTHING_RAN = /Nothing in this command ran, so run its other steps \(a branch switch, a build, a test\) again without the write\./
+const PER_FILE = /one call per file/
+const SCRIPT_TEXT = /A script that works out the new text can print it, or write it outside the covered paths, for the Edit or Write tool to put in\./
+const words = (text: string) => text.split(/\s+/).filter(Boolean).length
+
+test('#266: a single-file sed -i denial says nothing ran, without the per-file or script sentences', async () => {
+  const reason = await reasonOf('sed -i s/a/b/ src/a.ts')
+  assert.match(reason, /^This shell command writes src\/a\.ts, which Probity's content rules cover\./)
+  assert.match(reason, NOTHING_RAN)
+  assert.doesNotMatch(reason, PER_FILE)
+  assert.doesNotMatch(reason, SCRIPT_TEXT)
+  // The old text was 53 words; the brief allows about 60 more.
+  assert.ok(words(reason) <= 85, `${words(reason)} words: ${reason}`)
+})
+
+test('#266: a denial that writes several covered files asks for one call per file', async () => {
+  const reason = await reasonOf('sed -i s/a/b/ src/a.ts src/b.ts')
+  assert.match(reason, /^This shell command writes src\/a\.ts, src\/b\.ts, which/)
+  assert.match(reason, /Make the change with the Edit or Write tool \(in Kiro, the write tool\), one call per file, so the rules can judge it\./)
+  assert.match(reason, NOTHING_RAN)
+})
+
+test('#266: a denied inline script is told how to hand computed text to the write tool', async () => {
+  const three = heredoc(...['a', 'b', 'c'].map((name) => `open('src/${name}.ts', 'w').write(make('${name}'))`))
+  const reason = await reasonOf(three)
+  assert.match(reason, /^This shell command writes src\/a\.ts, src\/b\.ts, src\/c\.ts, which/)
+  assert.match(reason, SCRIPT_TEXT)
+  assert.match(reason, PER_FILE)
+  assert.match(reason, NOTHING_RAN)
+  for (const command of [
+    `node -e "require('fs').writeFileSync('src/a.ts', gen())"`,
+    `python3 - "src/a.ts" <<'EOF'\nimport sys\nopen(sys.argv[1], 'w').write('x')\nEOF`,
+  ]) {
+    const single = await reasonOf(command)
+    assert.match(single, SCRIPT_TEXT, command)
+    assert.doesNotMatch(single, PER_FILE, command)
+  }
+  // Old texts: 53 words narrowed, 100 with the guessed-paths sentence; about 60 more is allowed.
+  const narrowed = await reasonOf(heredoc("open('src/a.ts', 'w').write('x')"))
+  assert.match(narrowed, SCRIPT_TEXT)
+  assert.ok(words(narrowed) <= 113, `${words(narrowed)} words: ${narrowed}`)
+  const node = await reasonOf(`node -e "require('fs').writeFileSync('src/a.ts', gen())"`)
+  assert.ok(words(node) <= 160, `${words(node)} words: ${node}`)
+})
+
+test('#266: a write that is not the script\'s own gets no script sentence', async () => {
+  for (const command of [
+    `python3 -c "print(1)" >> src/a.ts`,
+    'git checkout -b fix && cat >> src/a.ts <<EOF\nx\nEOF',
+    'cp /tmp/a.ts src/a.ts && npm test',
+  ]) {
+    const reason = await reasonOf(command)
+    assert.doesNotMatch(reason, SCRIPT_TEXT, command)
+    assert.match(reason, NOTHING_RAN, command)
+  }
+})

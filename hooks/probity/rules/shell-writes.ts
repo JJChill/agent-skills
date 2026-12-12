@@ -569,10 +569,13 @@ function scanShellWrites(command: string, cwd: string): {
   /** Paths counted only because a script whose write target the text
    *  doesn't show names them (#148). */
   guessed: Set<string>
+  /** Paths an inline interpreter script writes or names (#266). */
+  scripted: Set<string>
 } {
   const vars = new Map<string, string[]>()
   const found: string[] = []
   const guessed = new Set<string>()
+  const scripted = new Set<string>()
   // A binary-named path is a binary asset only when every write to it
   // is known to put one file there (#223): a redirect, or a copy whose
   // sources are all binary-named regular files. A directory named
@@ -707,7 +710,9 @@ function scanShellWrites(command: string, cwd: string): {
       // write calls' targets (#148); see inline-script.ts.
       const targets = /^python/.test(name) && !expanded && singleSource && runsInline ? pythonWriteTargets(script) : null
       if (targets) {
+        const before = found.length
         targets.forEach(add)
+        for (const path of found.slice(before)) scripted.add(path)
         continue
       }
       // The write target isn't in the text: every path the script names
@@ -722,12 +727,15 @@ function scanShellWrites(command: string, cwd: string): {
       if (expanded || declaresEncoding(script) || hasLoneCarriageReturn(script)) pathTails(script).forEach(add)
       args.filter((arg) => !arg.startsWith('-') && !inline.includes(arg)).forEach(add)
       for (const values of vars.values()) values.forEach(add)
-      for (const path of found.slice(before)) guessed.add(path)
+      for (const path of found.slice(before)) {
+        guessed.add(path)
+        scripted.add(path)
+      }
     }
   }
   const assets = new Set([...assetWrites].filter((path) =>
     BINARY_ASSET.test(path) && !otherWrites.has(path) && !isDirectory(path)))
-  return { paths: [...new Set(found)], worktrees, assets, guessed }
+  return { paths: [...new Set(found)], worktrees, assets, guessed, scripted }
 }
 
 function within(base: string, absolute: string): string | undefined {
@@ -747,17 +755,19 @@ export function shellWriteTargets(command: string, root: string, cwd: string = r
   return scanShellTargets(command, root, cwd).targets
 }
 
-/** {@link shellWriteTargets}, plus which of them are binary assets (#219, #223)
- *  and which a script only names (#148). */
+/** {@link shellWriteTargets}, plus which of them are binary assets (#219, #223),
+ *  which a script only names (#148) and which an inline script writes (#266). */
 function scanShellTargets(command: string, root: string, cwd: string): {
   targets: string[]
   assets: Set<string>
   guessed: Set<string>
+  scripted: Set<string>
 } {
-  const { paths, worktrees, assets, guessed } = scanShellWrites(command, cwd)
+  const { paths, worktrees, assets, guessed, scripted } = scanShellWrites(command, cwd)
   const inside: string[] = []
   const assetTargets = new Set<string>()
   const guessedTargets = new Set<string>()
+  const scriptedTargets = new Set<string>()
   for (const absolute of paths) {
     // Judged where the write lands (#221): a symlink at an excluded path
     // can point at an in-scope file.
@@ -767,8 +777,9 @@ function scanShellTargets(command: string, root: string, cwd: string): {
     inside.push(rel)
     if (assets.has(absolute) && BINARY_ASSET.test(landed)) assetTargets.add(rel)
     if (guessed.has(absolute)) guessedTargets.add(rel)
+    if (scripted.has(absolute)) scriptedTargets.add(rel)
   }
-  return { targets: [...new Set(inside)], assets: assetTargets, guessed: guessedTargets }
+  return { targets: [...new Set(inside)], assets: assetTargets, guessed: guessedTargets, scripted: scriptedTargets }
 }
 
 /** The directory a command runs in: the hook's `PROBITY_SESSION_CWD` when absolute, else `root`. */
@@ -801,12 +812,13 @@ export function forbidShellWritesToScopedFiles(options: {
   const matchers = options.scopes.map((globs) => buildMatcher(globs))
   return function forbidShellWritesToScopedFiles(action: Action): RuleResult {
     if (action.kind !== 'command') return { kind: 'pass' }
-    const { targets, assets, guessed } = scanShellTargets(action.command, root, sessionCwd(root))
+    const { targets, assets, guessed, scripted } = scanShellTargets(action.command, root, sessionCwd(root))
     const scoped = targets.filter((path) =>
       !assets.has(path) && matchers.some((matches) => matches(path) || matches(join(root, path))),
     )
     if (!scoped.length) return { kind: 'pass' }
     const named = scoped.filter((path) => guessed.has(path))
+    // #266: what agents had to work out after a denial.
     return {
       kind: 'violation',
       reason:
@@ -814,7 +826,15 @@ export function forbidShellWritesToScopedFiles(options: {
         'content rules cover. A file changed from the shell (a redirect, ' +
         'sed -i, perl -i, tee, cp/mv, a patch, or a python/node/ruby ' +
         'script) skips those rules. Make the change with the Edit or ' +
-        'Write tool (in Kiro, the write tool) so the rules can judge it.' +
+        'Write tool (in Kiro, the write tool)' +
+        (scoped.length > 1 ? ', one call per file,' : '') +
+        ' so the rules can judge it.' +
+        (scoped.some((path) => scripted.has(path))
+          ? ' A script that works out the new text can print it, or write it outside ' +
+            'the covered paths, for the Edit or Write tool to put in.'
+          : '') +
+        ' Nothing in this command ran, so run its other steps (a branch switch, ' +
+        'a build, a test) again without the write.' +
         (named.length
           ? ` Probity can't tell from the script which files it writes, so every path it names counts as written. ` +
             `If it only reads ${named.join(', ')}, read that with the Read tool, or copy it outside ` +
