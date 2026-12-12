@@ -38,6 +38,7 @@ import {
 import { withExcludeGlobs } from '../rules/scoping.js'
 import { withShellWriteScreen } from '../rules/shell-writes.js'
 import { withJudgeTasks } from '../rules/judge-task.js'
+import { concurrentJudgePreset, type ConcurrentJudgesOption } from '../rules/concurrent-judges.js'
 import { type CompactJudgeFilesOptions, compactingPreset } from '../rules/compact-judge-files.js'
 import { KMP_ADAPTER_GLOBS } from './default-globs.js'
 import { drivingAdapterBlock } from './driving-adapter.js'
@@ -244,6 +245,12 @@ export type KmpPresetOptions = {
    *  judge — how a boundary event is recorded in this codebase
    *  (default: a :foundation `Logger.event` or port-tap convention). */
   conventionHint?: string
+  /** Start every judge that applies to a write at once, when the first
+   *  of them is reached, instead of one after another (issue #265). The
+   *  verdict is the same; the wait is about the slowest judge's.
+   *  `{ limit }` caps how many run at once. Default off; see
+   *  docs/options.md for what to measure before turning it on. */
+  concurrentJudges?: ConcurrentJudgesOption
 }
 
 /**
@@ -628,8 +635,8 @@ export function kmpRuleEntries(root: string, options: KmpPresetOptions = {}): Ru
     requireGreenTestRun({ command: GRADLE_TEST_COMMAND }),
   ]
 
-  return withJudgeTasks(compactingPreset(withShellWriteScreen(withExcludeGlobs(tagReviewedBlock(entries, tddFiles, tddSplit), excludeGlobs), {
+  return concurrentJudgePreset(withJudgeTasks(compactingPreset(withShellWriteScreen(withExcludeGlobs(tagReviewedBlock(entries, tddFiles, tddSplit), excludeGlobs), {
     root,
     enabled: options.shellWriteScreen,
-  }), options))
+  }), options)), root, options.concurrentJudges)
 }
