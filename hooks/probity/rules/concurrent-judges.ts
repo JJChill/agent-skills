@@ -21,7 +21,7 @@ import { actionMatchesFilesScope, anchorGlob, isRuleBlock } from './scoping.js'
  */
 
 /** The trace note on the pass of a rule started before the engine reached it. */
-export const STARTED_EARLY_NOTE = 'started-early'
+export const STARTED_EARLY_NOTE = 'started-early' as const
 
 /**
  * The judging tasks the Kotlin and KMP presets start early: every
@@ -50,7 +50,17 @@ export type ConcurrentJudgesOptions = {
   root?: string
   /** The most managed rules running at once. Default: every one that matches. */
   limit?: number
+  /** The clock a call's time is read from, in milliseconds. Default `performance.now`; tests pass their own. */
+  now?: () => number
 }
+
+/**
+ * The note on the pass of a rule started early. `callMs` is its own
+ * call's time, from when it began (not when it was queued) to when it
+ * ended: Probity files a judge call under the rule the engine was
+ * waiting for when the call ended, so its `agentCalls` can't give it.
+ */
+export type StartedEarlyNote = { kind: typeof STARTED_EARLY_NOTE; callMs: number }
 
 /** The preset option: `true`, or `{ limit }`. Off unless set. */
 export type ConcurrentJudgesOption = boolean | { limit?: number }
@@ -88,7 +98,7 @@ function isRuleResult(value: unknown): value is RuleResult {
 
 const stops = (value: unknown) => !isRuleResult(value) || value.kind === 'violation'
 
-type Settled = { value: unknown } | { error: unknown } | { cancelled: true }
+type Settled = { value: unknown; callMs: number } | { error: unknown } | { cancelled: true }
 type Slot = { call: Call; controller: AbortController; begin: () => void; result: Promise<Settled>; early: boolean }
 type Run = { ctx: RuleContext | undefined; slots: Map<number, Slot>; queue: Slot[]; running: number }
 
@@ -109,6 +119,7 @@ function named(rule: Rule, role: Role, body: Rule): Rule {
  */
 export function concurrentJudges(entries: readonly RuleEntry[], options: ConcurrentJudgesOptions): RuleEntry[] {
   const limit = options.limit ?? Infinity
+  const now = options.now ?? (() => performance.now())
   if (limit !== Infinity && !(Number.isInteger(limit) && limit >= 1)) {
     throw new Error(`concurrentJudges: limit must be a whole number of at least 1, got ${limit}`)
   }
@@ -192,10 +203,11 @@ export function concurrentJudges(entries: readonly RuleEntry[], options: Concurr
           // A cancelled call that runs on must not hold up the calls queued behind it.
           controller.signal.addEventListener('abort', () => (free(), pump(run)), { once: true })
           track(controller)
+          const began = now()
           // The presets label every rule already; this labels an early
           // call in an entry list that `withJudgeTasks` did not wrap.
           runInCall(call, () => withJudgeTask(taskOf(rule.name), async () => rule(action, ctx)))
-            .then((value): Settled => ({ value }), (error): Settled => ({ error }))
+            .then((value): Settled => ({ value, callMs: now() - began }), (error): Settled => ({ error }))
             .then((settled) => {
               live.delete(controller)
               // Cancelled: the engine went past it or stopped, so its result changes nothing.
@@ -246,7 +258,8 @@ export function concurrentJudges(entries: readonly RuleEntry[], options: Concurr
         if ('error' in settled) throw settled.error
         const value = settled.value
         if (!slot.early || !isRuleResult(value) || value.kind !== 'pass') return value
-        return { ...value, notes: [...(value.notes ?? []), { kind: STARTED_EARLY_NOTE }] }
+        const note: StartedEarlyNote = { kind: STARTED_EARLY_NOTE, callMs: settled.callMs }
+        return { ...value, notes: [...(value.notes ?? []), note] }
       })
     })
 

@@ -159,6 +159,29 @@ test('three slow judges: the engine waits about as long as the slowest, and all 
   )
 })
 
+test('the note on a rule started early gives its own call time, from its start to its end', async () => {
+  for (const limit of [undefined, 1]) {
+    const clock = virtualClock()
+    const log = newLog()
+    const entries = concurrentJudges(
+      [
+        { files: ['src/**'], rules: [judged('judgeA', 300, clock, log)] },
+        { files: ['src/**'], rules: [judged('judgeB', 100, clock, log)] },
+        { files: ['src/**'], rules: [judged('judgeC', 200, clock, log)] },
+      ],
+      { tasks: TASKS, root: ROOT, limit, now: clock.now },
+    )
+    const outcome = await clock.run(evaluate(write(), entries))
+    assert.equal(clock.now(), limit === 1 ? 600 : 300)
+    // Under a limit, the time waiting in the queue is not the call's.
+    assert.deepEqual(
+      outcome.trace.map((entry) => entry.result?.kind === 'pass' && entry.result.notes),
+      [undefined, [{ kind: STARTED_EARLY_NOTE, callMs: 100 }], [{ kind: STARTED_EARLY_NOTE, callMs: 200 }]],
+      `limit ${limit}`,
+    )
+  }
+})
+
 const scenarios: [string, (RuleResult | 'throw' | 'off-contract')[]][] = [
   ['all pass', [{ kind: 'pass' }, { kind: 'pass' }, { kind: 'pass' }]],
   ['the first denies', [deny('A says no'), { kind: 'pass' }, { kind: 'pass' }]],
