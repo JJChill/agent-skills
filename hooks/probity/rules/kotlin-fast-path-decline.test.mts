@@ -202,6 +202,20 @@ test('a whole new test class added to an existing file takes the fast path', asy
   assert.deepEqual(noteKinds(result), ['fast-path'])
 })
 
+test('a new class with a helper, placed two ways, is noted for the helper', async () => {
+  // At the end of the file this class is judged for its extra member,
+  // so the placement is not what turned it away.
+  const { result, calls } = await run(
+    before.replace(
+      'class ExampleTest {',
+      `class AddedTest {${addedTest}\n  private fun helper() = 1\n}\n\nclass ExampleTest {`,
+    ),
+  )
+
+  assert.equal(calls, 1)
+  assert.deepEqual(noteKinds(result), [`${KOTLIN_FAST_PATH_DECLINED_NOTE}new-test-class-extra-members`])
+})
+
 test('a declined write the judge denies keeps the violation as it is', async () => {
   const violation = { kind: 'violation' as const, reason: 'No failing test was observed.' }
   const { result, calls } = await run(
