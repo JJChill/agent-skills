@@ -323,7 +323,7 @@ Where the driving adapters live, and where the [thin-adapter judge](rules.md#enf
 
 | Layout | Example | `drivingAdapterGlobs` to start from | Core exports for the judge |
 |---|---|---|---|
-| UI with the core | a React app; a KMP app with `composeApp/` | JS: the default. KMP: `['**/composeApp/src/**', '**/src/*Main/**/ui/**', '!**/*Preview*.kt']` | `coreExportsInJudge: true` (reads `coreGlobs` source) |
+| UI with the core | a React app; a KMP app with `composeApp/` | JS: the default. KMP: `['**/composeApp/src/**', '**/src/*Main/**/ui/**', '!**/*Preview*.kt', '!**/*.xml']` (the XML exclusion keeps resource and manifest files, which hold no code, away from the judge) | `coreExportsInJudge: true` (reads `coreGlobs` source) |
 | Core-only SDK with a CLI | a KMP SDK with a `cli/` module | `['cli/src/main/**/commands/**']` (leave out the composition root and config adapters) | `coreExportsInJudge: true` |
 | UI-only app on a core SDK | an Android app depending on the SDK as a library | the app's `ui/` packages | `coreApiPaths: ['path/to/sdk/api']`, the SDK's `.api`/`.klib.api` dumps |
 | SwiftUI with the core (one app, or core and UI targets in one repo) | an iOS app with `App/Sources/Modules/*` | `['App/Sources/**/Views/**', 'App/Sources/**/*View.swift', 'App/Sources/**/*Screen.swift', '!**/*Tests.swift', '!AcceptanceTests/**', '!**/Previews/**']` | `coreExportsInJudge: true` (reads `coreGlobs` Swift source, views left out) |

@@ -49,6 +49,8 @@ Deterministic: known framework, vendor and OS-I/O imports never enter core code.
 
 AI-validated: the Dependency Rule, thin adapters (no business conditionals), and vendor types kept out of port signatures.
 
+- **Writes that change no code.** In the Kotlin and KMP presets, a `.kt` or `.kts` write that changes only comments or whitespace passes with a `mechanical-edit` note and no AI call ([`withMechanicalEditFastPath`](presets/kotlin.md#the-kotlin-tdd-gate) with `judgeImportChanges: true`). Any import change, a reordering included, is judged, since imports are what this rule decides on.
+
 ## `enforceAdapterObservability()`
 
 AI-validated, scoped to adapter paths: a new adapter path doing external I/O must carry boundary observability, either a structured event, a port-tap or recording decorator, or a span. Thin, not blind.
@@ -58,6 +60,7 @@ AI-validated, scoped to adapter paths: a new adapter path doing external I/O mus
 - **Presence only.** It guarantees telemetry is there, never that its fields are safe; sensitive-field discipline stays with review.
 - **Order.** It runs after the TDD gate (the first violation wins), so on brand-new behaviour TDD answers first. Its deny text tells the agent to assert the event in the failing test, so both gates ask for the same thing.
 - **`withTelemetryFastPath`** makes telemetry-only additions free on both sides: a write whose whole delta is complete single-line telemetry calls passes without a judge.
+- **Writes that change no code.** In the Kotlin and KMP presets, a `.kt` or `.kts` write that changes only comments or whitespace, or only imports no code refers to, passes with a `mechanical-edit` note and no AI call, as in the TDD gate ([`withMechanicalEditFastPath`](presets/kotlin.md#the-kotlin-tdd-gate)).
 
 ## `enforceThinDrivingAdapter()` + `forbidNewDomainDiscriminantChecks()`
 
@@ -70,6 +73,7 @@ JS, Kotlin, KMP and Swift presets. The opposite direction from the core-purity r
 - **`coreExportsInJudge: true`** gives the judge the export names under `coreGlobs`, so copies of existing rules are named. `coreApiPaths` reads binary-compatibility-validator dumps (Kotlin) or `.swiftinterface` files (Swift) for a repo with no core source.
 - **The deterministic screen** is opt-in through `domainDiscriminants` (e.g. `['role', 'plan']`): net-new literal comparisons on those fields block free, before the AI call. There's no default list, because `status === 'loading'` is ordinary view state. In Kotlin the screen also matches enum entries, `when (x.role)` subjects and `is` checks; in Swift, enum cases, `switch` subjects and `if case`.
 - The Kotlin judge gets an addendum for CLI commands and Compose screens.
+- **Writes that change no code.** In the Kotlin and KMP presets, a `.kt` or `.kts` write that changes only comments or whitespace, or only imports no code refers to, passes with a `mechanical-edit` note and no AI call ([`withMechanicalEditFastPath`](presets/kotlin.md#the-kotlin-tdd-gate)). JS, TS and Swift files are judged as before. Android resource and manifest XML holds no code: leave it out of `drivingAdapterGlobs` with `'!**/*.xml'`.
 
 ## `forbidInternalModuleMocks()`
 
