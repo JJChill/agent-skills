@@ -1335,8 +1335,8 @@ export function isJudgeUnavailable(reason: string): boolean {
 }
 
 // The two deny texts `withJudgeFailureDiagnostics` gives a write the
-// judge did not judge.
-const UNJUDGED_DENY = /^Probity's AI judge \([^)]*\) (?:returned no verdict|answered twice, but not in the expected format)/
+// judge did not judge. The rule name may hold brackets (a wrapped chain).
+const UNJUDGED_DENY = /^Probity's AI judge \(.*?\) (?:returned no verdict|answered twice, but not in the expected format)/
 
 /**
  * Whether a rule's deny reason says the write was not judged: the judge

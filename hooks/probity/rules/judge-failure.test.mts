@@ -81,6 +81,13 @@ test('a deny the judge gave no verdict for reads as unjudged; a policy deny does
   const salvaged = await deny('could not parse verdict from validator output: {"kind": "violation", "reason": "Two "tests" here"}')
   assert.match(salvaged, /denied this write/)
   assert.equal(isUnjudgedDeny(salvaged), false)
+  // A rule name with brackets, as a config that wraps a whole chain gets.
+  const nested = async (reason: string) => {
+    const rule = Object.defineProperty(fixed({ kind: 'violation', reason }), 'name', { value: 'kotlinFastPath(enforceTdd)' }) as Rule
+    return ((await withJudgeFailureDiagnostics(rule)(write)) as { reason: string }).reason
+  }
+  assert.equal(isUnjudgedDeny(await nested('Kiro judge unavailable: no answer within 40 s')), true)
+  assert.equal(isUnjudgedDeny(await nested('could not parse verdict from validator output: prose')), true)
 })
 
 const presets: [string, RuleEntry[], string][] = [
