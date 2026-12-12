@@ -202,6 +202,29 @@ test('different texts each reach the grammar', () => {
   assert.deepEqual(parsed, ['val a = 1\n', 'val b = 2\n'])
 })
 
+test('the same text in another language is parsed on its own', () => {
+  const { grammar, parsed, clock } = standIn()
+  const parse = guardKotlinParse(grammar, { clock })
+  assert.notEqual(parse('kotlin', 'val a = 1\n'), parse('other', 'val a = 1\n'))
+  assert.equal(parsed.length, 2)
+})
+
+test('a parse that runs over the budget and then throws still sets the budget', () => {
+  let now = 0
+  const parse = guardKotlinParse(
+    (_language, code) => {
+      now += KOTLIN_PARSE_BUDGET_MS + 1
+      if (code === 'bad') throw new Error('grammar failed')
+      return { root: () => ({ kind: () => code }) as never }
+    },
+    { clock: () => now },
+  )
+  assert.throws(() => parse('kotlin', 'bad'), /grammar failed/)
+  assert.throws(() => parse('kotlin', 'bad'), /time budget/)
+  assert.throws(() => parse('kotlin', 'val a = 1\n'), /time budget/)
+  assert.equal(now, KOTLIN_PARSE_BUDGET_MS + 1)
+})
+
 test('the cache keeps the newest trees and drops the oldest first', () => {
   const { grammar, parsed, clock } = standIn()
   const parse = guardKotlinParse(grammar, { clock })
