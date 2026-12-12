@@ -55,6 +55,10 @@ export function judgeReportLines(report: JudgeReport): string[] {
   if (report.untaggedTogether) {
     out.push(`  ${plural(report.untaggedTogether, 'hook call')} ran together with calls from a judge that names no task (a log from before this release, or a judge other than kiroJudge and claudeJudge): those calls' time is counted under the rule that waited`)
   }
+  if (report.noJudgeDenies.length) {
+    out.push('', "Denies with no judge call, by rule (rules outside the task table; a judging task's deny with no judge call stays in its deny no judge column):")
+    out.push(...table(['rule', 'evals', 'denies', 'per 1,000 hook calls'], report.noJudgeDenies.map((d) => [d.rule, d.evaluations, d.denies, d.perThousandHookCalls.toFixed(1)])))
+  }
   if (report.notes.length) {
     out.push('', 'Passes by note kind (skipped: no judge call; share: of the writes the rule decided; judged: the judge was asked too):')
     out.push(...table(['note', 'task', 'skipped', 'share', 'judged'], report.notes.map((n) => [n.kind, n.task, n.skipped, percent(n.share), n.judged]), 2))
@@ -80,7 +84,7 @@ export function judgeReportLines(report: JudgeReport): string[] {
   }
   if (report.weeks.length) {
     out.push('', 'By ISO week:')
-    out.push(...table(['week', 'judge hours', 'judged evals', 'skips'], report.weeks.map((w) => [w.week, hours(w.judgeMs), w.judgedEvaluations, w.skips])))
+    out.push(...table(['week', 'judge hours', 'judged evals', 'skips', 'denies no judge'], report.weeks.map((w) => [w.week, hours(w.judgeMs), w.judgedEvaluations, w.skips, w.noJudgeDenies])))
   }
   return out
 }
