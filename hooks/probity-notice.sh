@@ -7,16 +7,53 @@
 # searching upward from $CLAUDE_PROJECT_DIR. A session opened on a
 # parent folder of several repositories therefore enforces nothing,
 # silently. This hook says so when configs exist below the project but
-# not at it, and prints nothing otherwise, so a normal session pays no
-# context cost.
+# not at it.
+#
+# When the project has a config at its root, with .git or .claude
+# beside it as for configs below, the hook states the
+# shell-write rule (forbidShellWritesToScopedFiles) in about 50 words,
+# so each context pays that once. Claude Code runs SessionStart hooks
+# on startup, resume, clear and after a compaction, and the denial
+# repeated once per context: in one project over nine weeks, 74 of 105
+# context windows met at least one, and 69 of 91 repeat denials came
+# after a compaction (#266). A config whose text holds
+# `shellWriteScreen: false` and does not name withShellWriteScreen gets
+# nothing, nor does a project with no config anywhere.
 #
 # When it prints, the output is the standard SessionStart envelope
 #   {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "..."}}
 
 dir="${CLAUDE_PROJECT_DIR:-$PWD}"
 
+emit() {
+  if command -v jq >/dev/null 2>&1; then
+    jq -cn --arg notice "$1" \
+      '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $notice}}'
+  else
+    node -e 'process.stdout.write(JSON.stringify({hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: process.argv[1]}}))' "$1" 2>/dev/null || true
+  fi
+}
+
 for ext in ts mts js mjs; do
-  [ -f "$dir/probity.config.$ext" ] && exit 0
+  config="$dir/probity.config.$ext"
+  [ -f "$config" ] || continue
+  # The same test as for configs below: without .git or .claude beside
+  # it, the config is a template (a package's own), not a live config.
+  [ -e "$dir/.git" ] || [ -d "$dir/.claude" ] || continue
+  # A text check, not a load of the config, so it can be wrong both
+  # ways. A screen turned off some other way (a quoted key, a variable,
+  # a spread) still gets the notice, which costs about 50 words. The
+  # text `shellWriteScreen: false` in a comment or a string hides the
+  # notice while the screen is on, which brings back the per-context
+  # denials; that is the direction that matters more. So a config that
+  # also names withShellWriteScreen (the documented way to screen custom
+  # blocks, with the preset's own screen off) still gets the notice.
+  if grep -Eq 'shellWriteScreen[[:space:]]*:[[:space:]]*false' "$config" 2>/dev/null &&
+    ! grep -q 'withShellWriteScreen' "$config" 2>/dev/null; then
+    exit 0
+  fi
+  emit "agent-skills: Probity is on in this project. It denies shell commands that write files its rules cover (a redirect, sed -i, tee, cp/mv, a patch, or a python/node script). Change those files with the Edit or Write tool, one call per file. A denied command runs none of its steps."
+  exit 0
 done
 
 # Only configs at a repository root (.git or .claude beside them)
@@ -37,12 +74,5 @@ $(find "$dir" -mindepth 2 -maxdepth 3 \
 FOUND
 [ -n "$list" ] || exit 0
 
-notice="agent-skills: Probity configs exist below this project but not at its root ($dir):$list
+emit "agent-skills: Probity configs exist below this project but not at its root ($dir):$list
 Probity rules are NOT enforced in this session: the hook and config are read from the folder Claude Code was opened on. To enforce them, open Claude Code in that repository's folder instead."
-
-if command -v jq >/dev/null 2>&1; then
-  jq -cn --arg notice "$notice" \
-    '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $notice}}'
-else
-  node -e 'process.stdout.write(JSON.stringify({hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: process.argv[1]}}))' "$notice" 2>/dev/null || true
-fi
