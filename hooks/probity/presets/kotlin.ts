@@ -25,6 +25,7 @@ import { withExtractionUnderGreen } from '../rules/gates.js'
 import {
   enforceAcceptanceLanguage,
   withAcceptanceLanguageFastPath,
+  withNoWordingChangeFastPath,
 } from '../rules/acceptance-language.js'
 import {
   enforceCharacterizationResolution,
@@ -370,12 +371,16 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
     // layer only. Point at wherever your executable specifications
     // live (e.g. an acceptance package under androidTest, or Gherkin
     // features); protocol drivers and test infrastructure must NOT
-    // match.
+    // match. A write that changes no wording (a Gherkin tag, comment or
+    // blank line, a Kotlin comment) passes unjudged; neither wrapper can
+    // deny, and the outer one names the narrower fact in the trace.
     {
       files: acceptanceLanguageGlobs,
       rules: [
-        withAcceptanceLanguageFastPath(
-          enforceAcceptanceLanguage({ glossaryPath: glossary, specsDir: join(root, 'docs/specs') }),
+        withNoWordingChangeFastPath(
+          withAcceptanceLanguageFastPath(
+            enforceAcceptanceLanguage({ glossaryPath: glossary, specsDir: join(root, 'docs/specs') }),
+          ),
         ),
       ],
     },

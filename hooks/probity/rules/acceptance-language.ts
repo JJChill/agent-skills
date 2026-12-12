@@ -3,6 +3,8 @@ import { dirname, join, relative, resolve } from 'node:path'
 
 import type { Action, Rule, RuleContext, RuleResult } from '@nizos/probity'
 
+import { gherkinEditFacts } from './gherkin-edit-facts.js'
+import { kotlinEditFacts } from './kotlin-edit-facts.js'
 type FileContent = Awaited<ReturnType<NonNullable<RuleContext['readFile']>>>
 
 // Large enough for a mature project's glossary whole (issue #146: one
@@ -386,8 +388,9 @@ function declaredNames(content: string, out: Set<string>): void {
  *      a brand-new DSL step name is exactly what the validator should
  *      judge.
  *
- * Markdown/Gherkin spec writes never fast-path — prose is where the
- * Language Test earns its keep.
+ * Markdown and Gherkin spec writes never take this fast path: prose is
+ * where the Language Test earns its keep. A Gherkin or Kotlin write that
+ * changes no wording at all is {@link withNoWordingChangeFastPath}'s.
  */
 export function withAcceptanceLanguageFastPath(rule: Rule): Rule {
   const wrapped = async function acceptanceLanguageFastPath(
@@ -440,6 +443,70 @@ export function withAcceptanceLanguageFastPath(rule: Rule): Rule {
     value: `acceptanceLanguageFastPath(${rule.name || 'rule'})`,
   })
   return wrapped
+}
+
+/**
+ * Deterministic pass for a spec-layer write that adds no specification
+ * wording, decided on the whole file before and after it:
+ *   - a Gherkin `.feature` write whose steps, titles, descriptions,
+ *     tables and `# language:` header are the same lines in the same
+ *     order ({@link gherkinEditFacts}), so it changes only tag, comment
+ *     or blank lines; removing `@wip` is the common one. A file with a
+ *     doc string anywhere, before or after, is always judged;
+ *   - a Kotlin `.kt` or `.kts` write that changes only comments or
+ *     whitespace, by both readings of {@link kotlinEditFacts}.
+ * A tag or comment the write adds is text a reader still sees, so one
+ * that names a mechanism (the fast path's screen) is judged. Deletions
+ * of code are judged. It passes with a `no-wording-change` note and no
+ * judge call; a new, unreadable or oversized file, or an error in the
+ * check, goes to the wrapped rule.
+ *
+ * It is for the Language Test only: scenario fidelity must see a `@wip`
+ * removal, which is what puts a scenario against its claiming tests.
+ */
+export function withNoWordingChangeFastPath(rule: Rule): Rule {
+  const wrapped = async function noWordingChangeFastPath(
+    action: Action,
+    ctx?: RuleContext,
+  ): Promise<RuleResult> {
+    if (action.kind !== 'write' || !/\.(?:feature|kts?)$/.test(action.path)) {
+      return rule(action, ctx)
+    }
+    let skip = false
+    try {
+      const before = await ctx?.readFile?.(action.path)
+      if (before?.kind === 'present') skip = addsNoWording(action.path, before.content, action.content)
+    } catch {
+      // Fail closed: a check that breaks must never pass a write.
+      skip = false
+    }
+    if (skip) return { kind: 'pass', notes: [{ kind: 'no-wording-change' }] }
+    return rule(action, ctx)
+  }
+  Object.defineProperty(wrapped, 'name', {
+    value: `noWordingChangeFastPath(${rule.name || 'rule'})`,
+  })
+  return wrapped
+}
+
+function addsNoWording(path: string, before: string, after: string): boolean {
+  if (path.endsWith('.feature')) {
+    const facts = gherkinEditFacts(before, after)
+    return (
+      facts !== null &&
+      facts.wordingUnchanged &&
+      ![...facts.tagsAdded, ...facts.commentsAdded].some((text) => MECHANISM_SCREEN.test(text))
+    )
+  }
+  const facts = kotlinEditFacts(before, after)
+  if (facts === null || !facts.codeUnchanged) return false
+  // The code is unchanged, so the new lines are comment text, screened
+  // as the single-test fast path screens what it adds.
+  const beforeLines = new Set(before.split('\n').map((line) => line.trim()))
+  return !after
+    .split('\n')
+    .map((line) => line.trim())
+    .some((line) => !beforeLines.has(line) && MECHANISM_SCREEN.test(line))
 }
 
 /**

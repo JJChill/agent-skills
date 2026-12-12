@@ -33,6 +33,7 @@ import type { Globs } from '../rules/scoping.js'
 import {
   enforceAcceptanceLanguage,
   withAcceptanceLanguageFastPath,
+  withNoWordingChangeFastPath,
 } from '../rules/acceptance-language.js'
 import { withExcludeGlobs } from '../rules/scoping.js'
 import { withShellWriteScreen } from '../rules/shell-writes.js'
@@ -517,10 +518,16 @@ export function kmpRuleEntries(root: string, options: KmpPresetOptions = {}): Ru
       // glossary has real coverage, not on day one. The fast-path
       // wrapper keeps a single-@Test write that only reuses existing
       // DSL vocabulary free of AI calls (Markdown specs always go to
-      // the validator).
+      // the validator). The outer wrapper passes a write that changes no
+      // wording (a Gherkin tag, comment or blank line, a Kotlin
+      // comment); neither can deny, and the outer one names the
+      // narrower fact in the trace. Scenario fidelity, below, still
+      // judges a `@wip` removal.
       rules: [
-        withAcceptanceLanguageFastPath(
-          enforceAcceptanceLanguage({ glossaryPath: glossary, specsDir }),
+        withNoWordingChangeFastPath(
+          withAcceptanceLanguageFastPath(
+            enforceAcceptanceLanguage({ glossaryPath: glossary, specsDir }),
+          ),
         ),
       ],
     },
