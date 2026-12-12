@@ -109,7 +109,7 @@ test('the task table reduces wrapper chains to their task and splits every evalu
   assert.match(res.stdout, /1 evaluation of rules that asked no judge and noted no skip is left out/)
   assert.match(res.stdout, /not decided: a pass with no note and no judge call, which was out of scope or decided by a check that leaves no note/)
   assert.match(res.stdout, /calls are counted by the task they name/)
-  assert.match(res.stdout, /1 hook call ran together before verdicts named their task: their judge time is counted under the rule that waited/)
+  assert.match(res.stdout, /1 hook call ran together with calls from a judge that names no task \(a log from before this release, or a judge other than kiroJudge and claudeJudge\): those calls' time is counted under the rule that waited/)
 })
 
 test('passes are counted by note kind with their share of the writes the rule decided', (t) => {
@@ -275,11 +275,20 @@ test('nothing from the log but counts, durations, dates and allowed names reache
     { kind: canary('trace kind'), rule: canary('rule2') },
     { kind: 'rule-failed', rule: 'enforceTdd', result: { kind: 'violation', reason: canary('fr'), notes: [{ kind: canary('failed note') }] }, durationMs: 1, agentCalls: [call(1, PASS, { judge: canary('failed judge') })] },
   ]
+  // Free text in meta.task: alone, beside a rule whose own calls name it, in a fully named hook call and a mixed one.
+  const freeTask = (where) => call(1, PASS, { ...KIRO, task: canary(`task ${where}`) })
+  const tasked = [
+    [rule('enforceTdd', PASS, 1, [freeTask('alone, named')])],
+    [rule('enforceTdd', PASS, 2, [call(1, PASS, TASK('enforceTdd')), freeTask('beside, named')])],
+    [rule('enforceTdd', PASS, 2, [freeTask('alone, mixed'), call(1, PASS, null)])],
+    [rule('enforceTdd', early(1), 3, [call(1, PASS, TASK('enforceTdd')), freeTask('beside, mixed'), call(1, PASS, null)])],
+  ]
   const log = [
     hook('2026-01-05T10:00:00.000Z', trace, { request, response }),
     hook('2026-01-06T10:00:00.000Z', trace, { request: JSON.stringify(request) }),
     JSON.stringify({ datetime: '2026-01-07T10:00:00.000Z', request, response: JSON.stringify(response), trace: wider, [canary('extra key')]: canary('extra') }),
     JSON.stringify({ datetime: `2026-01-08 ${canary('date')}`, request, response: {}, trace: wider }),
+    ...tasked.map((each) => hook('2026-01-09T10:00:00.000Z', each, { request })),
     JSON.stringify({ at: canary('at'), outcome: canary('outcome'), file: canary('shim file') }),
     canary('not json line'),
   ].join('\n') + '\n'

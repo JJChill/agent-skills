@@ -50,10 +50,10 @@ export function judgeReportLines(report: JudgeReport): string[] {
   }
   if (report.taggedTogether) out.push('  Some hook calls ran their judges together: calls are counted by the task they name, wherever the log filed them')
   if (report.unreachedCalls) {
-    out.push(`  ${plural(report.unreachedCalls, 'judge call')} named a task no rule of its hook call ran under (a rule started early that the engine never reached, or a second question such as extractionUnderGreen); counted in that task's calls and hours only`)
+    out.push(`  ${plural(report.unreachedCalls, 'judge call')} named a task no rule of its hook call ran under (a rule started early that the engine never reached, or a second question of a project's own rule); counted in that task's calls and hours only`)
   }
   if (report.untaggedTogether) {
-    out.push(`  ${plural(report.untaggedTogether, 'hook call')} ran together before verdicts named their task: their judge time is counted under the rule that waited`)
+    out.push(`  ${plural(report.untaggedTogether, 'hook call')} ran together with calls from a judge that names no task (a log from before this release, or a judge other than kiroJudge and claudeJudge): those calls' time is counted under the rule that waited`)
   }
   if (report.notes.length) {
     out.push('', 'Passes by note kind (skipped: no judge call; share: of the writes the rule decided; judged: the judge was asked too):')
