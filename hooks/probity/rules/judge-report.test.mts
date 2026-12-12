@@ -12,8 +12,8 @@ import test from 'node:test'
 
 import type { Action, Agent, Rule, RuleContext, RuleEntry, RuleResult } from '@nizos/probity'
 
-import { CONCURRENT_JUDGE_TASKS, concurrentJudges } from './concurrent-judges.ts'
-import { judgeReport } from './judge-report.ts'
+import { CONCURRENT_JUDGE_TASKS, STARTED_EARLY_NOTE, concurrentJudges } from './concurrent-judges.ts'
+import { NOTE_KINDS, judgeReport } from './judge-report.ts'
 import { withJudgeTasks } from './judge-task.ts'
 import { claudeJudge, judgeChain, kiroJudge, type KiroRun } from './kiro-judge.ts'
 import { anchorEntries } from './scoping.ts'
@@ -258,6 +258,31 @@ test('a judge is labelled from its meta, and a verdict logged before Claude name
     '(unlabelled)': 2,
     '(other)': 2,
   })
+})
+
+test('note kinds and decline reasons print only when this package defines them', () => {
+  const summary = summaryOf([
+    step(T, { kind: 'pass', notes: [{ kind: 'fast-path' }, { kind: 'com.example.billing.Ledger' }] }, 0),
+    step(A, { kind: 'pass', notes: [{ kind: 'kotlin-fast-path-declined:test-class-disabled' }, { kind: 'kotlin-fast-path-declined:CustomerLedger' }] }, 0),
+  ])
+  assert.deepEqual(summary.notes.map((note) => note.kind).sort(), ['(other)', 'fast-path'])
+  assert.deepEqual(summary.declines.map((decline) => decline.reason).sort(), ['(other)', 'test-class-disabled'])
+  assert.equal(summary.otherNames, 2)
+})
+
+test('every note kind a shipped rule can emit is on the list the report prints', async () => {
+  const { readdirSync, readFileSync } = await import('node:fs')
+  const here = new URL('.', import.meta.url)
+  const sources = readdirSync(here).filter((file) => file.endsWith('.ts') && !file.includes('.test.'))
+  const found = new Set<string>()
+  for (const file of sources) {
+    const text = readFileSync(new URL(file, here), 'utf8')
+    // A notes array literal, allowing one level of brackets inside it (`...(result.notes ?? [])`).
+    for (const [notes] of text.matchAll(/notes:\s*\[(?:[^[\]]|\[[^\]]*\])*\]/g)) for (const [, kind] of notes.matchAll(/kind:\s*'([^']+)'/g)) found.add(kind!)
+  }
+  assert.ok(found.size >= 8, `found ${[...found].join(', ')}`)
+  for (const kind of found) assert.ok(NOTE_KINDS.includes(kind), `${kind} is missing from NOTE_KINDS`)
+  assert.ok(NOTE_KINDS.includes(STARTED_EARLY_NOTE))
 })
 
 test('negative and non-finite durations count as 0', () => {
