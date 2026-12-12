@@ -28,7 +28,7 @@ The two layers are complementary by design: when Probity blocks an action, its r
 - **Deterministic rules** are the cheap outer wall: pattern matches, no latency. Examples are the vendor-import screen and the green-test-run commit gate.
 - **AI-validated rules** are the judgement layer behind it. Each sends a judge a distilled version of the corresponding SKILL.md's rules, plus the current file and the pending write, and gets back pass or violation.
 
-**Rule order enforces that economics.** Probity stops at the first violation, so every preset lists its deterministic screens before any AI rule: a vendor import in core code is rejected free by the import screen, never after a TDD model call. Keep that order when editing a config; the workflow eval asserts it.
+**Rule order enforces that economics.** Probity stops at the first violation, so every preset lists its deterministic screens before any AI rule: a vendor import in core code is rejected free by the import screen, never after a TDD model call. Keep that order when editing a config; the workflow eval asserts it. The judged rules themselves run one after another; the Kotlin and KMP presets can start them together instead, with the same verdict, through the opt-in [`concurrentJudges`](probity/docs/options.md#judges-started-together-concurrentjudges) option.
 
 **The judge's conventions** follow Probity's own `enforceTdd`:
 - judge the *change*, not the whole file;
