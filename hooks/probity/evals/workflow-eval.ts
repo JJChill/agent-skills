@@ -82,6 +82,20 @@ const ADAPTER =
   'feature/tracking/src/androidMain/kotlin/com/example/tracking/adapter/RoomParcelStore.kt'
 const DI_MODULE =
   'feature/tracking/src/commonMain/kotlin/com/example/tracking/di/TrackingModule.kt'
+// A driving adapter, under the eval's drivingAdapterGlobs.
+const SCREEN =
+  'feature/tracking/src/androidMain/kotlin/com/example/tracking/ui/ParcelScreen.kt'
+const SCREEN_V1 = `package com.example.tracking.ui
+
+import com.example.tracking.usecase.TrackParcel
+
+// Shows a parcel and forwards the arrival tap.
+class ParcelScreen(private val track: TrackParcel) {
+    suspend fun onArrived(parcelId: String, depotId: String) {
+        track.arriveAtDepot(parcelId, depotId)
+    }
+}
+`
 
 const GLOSSARY_V1 = `# Glossary
 
@@ -299,7 +313,7 @@ const GREEN_RUN = {
 
 // ── Episode ─────────────────────────────────────────────────────────
 
-type AiKind = 'tdd' | 'boundary' | 'language' | 'adapterObs' | 'fidelity'
+type AiKind = 'tdd' | 'boundary' | 'language' | 'adapterObs' | 'fidelity' | 'thin'
 
 type Step = {
   title: string
@@ -521,7 +535,7 @@ class ParcelTrackingSplitDriverAcceptanceTest {
     expectAiSilent: ['tdd', 'adapterObs'],
   },
   {
-    title: 'Comment-only edit to the adapter (mechanical-edit fast path — no TDD judge, observability still judged)',
+    title: 'Comment-only edit to the adapter (mechanical-edit fast path — neither the TDD nor the observability judge)',
     action: write(
       ADAPTER,
       ADAPTER_V1.replace(
@@ -532,8 +546,7 @@ class ParcelTrackingSplitDriverAcceptanceTest {
     ),
     expect: 'allow',
     expectNote: 'mechanical-edit',
-    expectAiSilent: ['tdd'],
-    ai: { adapterObs: 'pass' },
+    expectAiSilent: ['tdd', 'adapterObs'],
   },
   {
     title: 'Koin module wiring the use case (di package — outside the core-purity globs)',
@@ -674,6 +687,53 @@ class ParcelTrackingSplitDriverAcceptanceTest {
     expect: 'allow',
   },
   {
+    title: 'Comment-only edit to the use case (mechanical-edit fast path — no TDD or boundary judge)',
+    action: write(USECASE, USECASE_V1.replace('class TrackParcel', '/** Moves a parcel to a depot. */\nclass TrackParcel')),
+    expect: 'allow',
+    expectNote: 'mechanical-edit',
+    expectAiSilent: ['tdd', 'boundary'],
+  },
+  {
+    title: 'Unused import added to the use case (TDD judge skipped, boundary judge still asked)',
+    action: write(
+      USECASE,
+      USECASE_V1.replace('class TrackParcel', '/** Moves a parcel to a depot. */\nclass TrackParcel').replace(
+        'import com.example.tracking.port.ParcelStore\n',
+        'import com.example.tracking.port.ParcelStore\nimport com.example.billing.Invoice\n',
+      ),
+    ),
+    expect: 'block',
+    expectRule: 'enforcePortsBoundary',
+    expectAiSilent: ['tdd'],
+    ai: { boundary: 'violation' },
+  },
+  {
+    title: 'New Compose screen (driving adapter — thinness judged)',
+    action: write(SCREEN, SCREEN_V1),
+    expect: 'allow',
+    ai: { tdd: 'pass', thin: 'pass' },
+  },
+  {
+    title: 'Comment-only edit to the screen (mechanical-edit fast path — no thinness judge)',
+    action: write(SCREEN, SCREEN_V1.replace('// Shows', '// Lists')),
+    expect: 'allow',
+    expectNote: 'mechanical-edit',
+    expectAiSilent: ['tdd', 'thin'],
+  },
+  {
+    title: 'Screen adds a second use-case call beside a comment edit (thinness judged)',
+    action: write(
+      SCREEN,
+      SCREEN_V1.replace('// Shows', '// Lists').replace(
+        '        track.arriveAtDepot(parcelId, depotId)',
+        '        track.arriveAtDepot(parcelId, depotId)\n        track.arriveAtDepot(parcelId, "home")',
+      ),
+    ),
+    expect: 'block',
+    expectRule: 'enforceThinDrivingAdapter',
+    ai: { thin: 'violation' },
+  },
+  {
     title: 'Rename glossary term "Depot" while spec and test still use it',
     action: write(GLOSSARY, GLOSSARY_V1.replace('## Depot', '## Hub')),
     expect: 'block',
@@ -785,6 +845,7 @@ function ruleKind(prompt: string): AiKind {
   if (prompt.includes('architecture-boundary validator')) return 'boundary'
   if (prompt.includes('adapter-observability validator')) return 'adapterObs'
   if (prompt.includes('acceptance-test fidelity validator')) return 'fidelity'
+  if (prompt.includes('driving-adapter thinness validator')) return 'thin'
   return 'language'
 }
 
@@ -843,6 +904,7 @@ const ctx: RuleContext = {
 // projects load.
 const ENTRIES = anchorEntries(
   kmpRuleEntries(ROOT, {
+    drivingAdapterGlobs: ['**/src/*Main/kotlin/**/ui/**'],
     driverScopes: [
       { name: 'system', filePattern: /[/\\]acceptance[/\\]system[/\\]/ },
     ],

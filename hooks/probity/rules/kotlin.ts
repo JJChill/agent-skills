@@ -1060,14 +1060,14 @@ export function withTelemetryFastPath(
   return wrapped
 }
 
-/** Whether the TDD judge has nothing to decide about this write. */
-function tddNeedsNoJudge(facts: KotlinEditFacts): boolean {
+/** Whether the wrapped judge has nothing to decide about this write. */
+function needsNoJudge(facts: KotlinEditFacts, judgeImportChanges: boolean): boolean {
   // A marker turns a deliberate break or a born-green test on or off;
   // its round-trip wrappers and the judge must see that.
   if (facts.probityMarkersChanged) return false
   if (facts.unchanged) return true
   if (facts.importsUnchanged) return facts.codeUnchanged
-  return facts.importChangeIsInert && facts.codeOutsideImportsUnchanged
+  return !judgeImportChanges && facts.importChangeIsInert && facts.codeOutsideImportsUnchanged
 }
 
 /**
@@ -1084,8 +1084,18 @@ function tddNeedsNoJudge(facts: KotlinEditFacts): boolean {
  * Wrap it inside the characterization and mutation-probe wrappers:
  * they read their markers first, and this pass leaves any write that
  * touches a `probity:` marker to them and the judge.
+ *
+ * The presets also put it in front of the thin-driving-adapter,
+ * adapter-observability and ports-boundary judges. The boundary judge
+ * decides on imports, so it passes `judgeImportChanges: true`: any
+ * import added, removed or reordered then goes to the judge; spacing
+ * inside a directive, or a comment after one, is not a change.
  */
-export function withMechanicalEditFastPath(rule: Rule): Rule {
+export function withMechanicalEditFastPath(
+  rule: Rule,
+  options: { judgeImportChanges?: boolean } = {},
+): Rule {
+  const judgeImportChanges = options.judgeImportChanges ?? false
   const wrapped = async function mechanicalEditFastPath(
     action: Action,
     ctx?: RuleContext,
@@ -1098,7 +1108,7 @@ export function withMechanicalEditFastPath(rule: Rule): Rule {
       const before = await ctx?.readFile?.(action.path)
       if (before?.kind === 'present') {
         const facts = kotlinEditFacts(before.content, action.content)
-        skip = facts !== null && tddNeedsNoJudge(facts)
+        skip = facts !== null && needsNoJudge(facts, judgeImportChanges)
       }
     } catch {
       // Fail closed: a check that breaks must never pass a write.
