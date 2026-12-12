@@ -1316,6 +1316,16 @@ test('a second SIGTERM after the child died cannot cut short the stop of what is
   await assertGone(recorded(dir))
 })
 
+test('a SIGINT to the wrapper reaches the child as SIGINT (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(
+    t,
+    "for (const name of ['SIGINT', 'SIGTERM']) process.on(name, () => { appendFileSync(join(ROOT, 'got'), name); process.exit(1) }); record(process.pid); await sleep()",
+  )
+  const { signal } = await signalAfterRule(dir, [[300, 'SIGINT']])
+  assert.equal(signal, 'SIGINT')
+  assert.equal(readFileSync(join(dir, 'got'), 'utf8'), 'SIGINT')
+})
+
 test('a wrapper ended by a forwarded signal prints nothing to stdout (#289)', { skip: !POSIX }, async (t) => {
   // The child dies on the SIGTERM forwarded to it: no deny may blame Probity for the host's signal.
   const dir = ruleProject(t, 'record(process.pid); await sleep()')
