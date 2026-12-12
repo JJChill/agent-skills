@@ -777,6 +777,16 @@ test('a crash in a second tree blocks the call even when the first tree allows (
   assert.ok(res.reason.includes(sibling), res.reason)
 })
 
+test('when two trees crash, the block names the first (#289)', { skip: !POSIX }, (t) => {
+  const { project, sibling } = siblingLayout(t, { siblingConfig: 'export default { rules: [function crash() { process.exit(7) }] }\n' })
+  writeFileSync(join(project, 'probity.config.ts'), 'export default { rules: [function crash() { process.abort() }] }\n')
+  symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
+  const res = runHook(project, { payload: { tool_input: { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` } } })
+  assert.equal(res.status, 0, res.stderr)
+  assert.ok((res.reason ?? '').startsWith(`Probity: Probity in ${project} was killed by SIGABRT`), res.reason)
+  assert.doesNotMatch(res.reason, /status 7/)
+})
+
 test('an error inside the wrapper itself blocks the call (#289)', { skip: !POSIX || process.getuid?.() === 0 }, (t) => {
   // An oversized transcript the wrapper can't open: preparePayload throws.
   const dir = ruleProject(t, "return { kind: 'pass' }")
