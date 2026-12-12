@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { accessSync, appendFileSync, constants, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { accessSync, appendFileSync, constants, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
@@ -287,9 +287,19 @@ function writeJudgeAgent(cwd: string): void {
   if (current === KIRO_JUDGE_AGENT_CONFIG) return
   mkdirSync(dir, { recursive: true })
   // Renamed into place, so a kiro-cli another process starts never reads it half written.
+  writeRenamed(file, KIRO_JUDGE_AGENT_CONFIG)
+}
+
+/** Writes `file` through a scratch file renamed over it, and leaves no scratch file when that fails. */
+function writeRenamed(file: string, content: string): void {
   const scratch = `${file}.${process.pid}`
-  writeFileSync(scratch, KIRO_JUDGE_AGENT_CONFIG)
-  renameSync(scratch, file)
+  try {
+    writeFileSync(scratch, content)
+    renameSync(scratch, file)
+  } catch (error) {
+    rmSync(scratch, { force: true })
+    throw error
+  }
 }
 
 // kiro-cli runs in their own process groups. If the process running
@@ -656,9 +666,7 @@ function writeUnavailable(file: string, name: string, until: number | undefined)
       state[name] = until
     }
     mkdirSync(dirname(file), { recursive: true })
-    const scratch = `${file}.${process.pid}`
-    writeFileSync(scratch, JSON.stringify(state))
-    renameSync(scratch, file)
+    writeRenamed(file, JSON.stringify(state))
   } catch {
     // Fall back to this run's memory.
   }

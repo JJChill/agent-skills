@@ -2,9 +2,9 @@
 // judges, so judged writes keep working when the Claude login's spend
 // limit is reached (requested by a consuming project).
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
 
 import type { Agent, Rule, RuleContext } from '@nizos/probity'
@@ -66,6 +66,23 @@ test('a named agent is used as is, and no judge agent is written', async () => {
   await kiroJudge({ run, cwd: dir, agent: 'my-judge' }).reason('p')
   assert.equal(calls[0]!.args[3], 'my-judge')
   assert.equal(existsSync(join(dir, '.kiro', 'agents', `${KIRO_JUDGE_AGENT}.json`)), false)
+})
+
+test('a judge agent file or chain state that cannot be renamed into place leaves no scratch file', async () => {
+  // A non-empty directory where each file should go: the rename fails.
+  const dir = cwd()
+  const agents = join(dir, '.kiro', 'agents')
+  mkdirSync(join(agents, `${KIRO_JUDGE_AGENT}.json`, 'in-the-way'), { recursive: true })
+  const { run, calls } = fakeRun(ok('{"kind":"pass","reason":""}'))
+  const verdict = await kiroJudge({ run, cwd: dir }).reason('p')
+  assert.match(verdict.reason, /cannot prepare its working directory/)
+  assert.equal(calls.length, 0)
+  assert.deepEqual(readdirSync(agents), [`${KIRO_JUDGE_AGENT}.json`])
+  const state = join(cwd(), 'judge-chain.json')
+  mkdirSync(join(state, 'in-the-way'), { recursive: true })
+  const down = named('kiro', { kind: 'violation', reason: 'Kiro judge unavailable: down' })
+  await judgeChain([down.agent, named('claude', { kind: 'pass', reason: '' }).agent], { stateFile: state }).reason('p')
+  assert.deepEqual(readdirSync(dirname(state)), ['judge-chain.json'])
 })
 
 test('parses a fenced verdict, and the last verdict after prose and colour codes', async () => {
