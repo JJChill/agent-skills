@@ -213,7 +213,9 @@ export type KmpPresetOptions = {
    *  default glob would only be a dead scope. `coreGlobs` are always
    *  excluded (so `presentation/` ViewModels stay core). Starting
    *  points:
-   *  - UI in this repo: `['**\/composeApp/src/**', '**\/src/*Main/**\/ui/**', '!**\/*Preview*.kt']`
+   *  - UI in this repo: `['**\/composeApp/src/**', '**\/src/*Main/**\/ui/**', '!**\/*Preview*.kt', '!**\/*.xml']`
+   *    (the XML exclusion keeps resource and manifest files, which hold
+   *    no code, away from the judge)
    *  - a CLI module: `['cli/src/main/**\/commands/**']`
    *  - a UI-only app on a core SDK: its `ui/` packages, plus `coreApiPaths`.
    *  Every matching write costs an AI call, before the TDD judge. */
@@ -318,6 +320,7 @@ export function kmpRuleEntries(root: string, options: KmpPresetOptions = {}): Ru
       ? { paths: options.coreApiPaths, format: KOTLIN_API_DUMP, root }
       : undefined,
     instructions: (defaults) => defaults + KOTLIN_DRIVING_ADAPTER_ADDENDUM,
+    skipMechanicalKotlinEdits: true,
   })
 
   const tddSplit = splitReviewedGlobs(options.tddExemptions ?? [])
@@ -465,33 +468,42 @@ export function kmpRuleEntries(root: string, options: KmpPresetOptions = {}): Ru
 
     // Boundaries: ports-and-adapters. The Dependency Rule judgments
     // the import screen can't make — thin adapters, vendor types in
-    // port signatures, glossary-conflicting names.
+    // port signatures, glossary-conflicting names. A write that changes
+    // only comments or whitespace passes unjudged; any import change
+    // is judged, since imports are what this judge decides on.
     {
       files: coreGlobs,
       rules: [
-        enforcePortsBoundary({
-          instructions: (defaults) => defaults + KOTLIN_BOUNDARY_ADDENDUM,
-          glossaryPath: glossary,
-        }),
+        withMechanicalEditFastPath(
+          enforcePortsBoundary({
+            instructions: (defaults) => defaults + KOTLIN_BOUNDARY_ADDENDUM,
+            glossaryPath: glossary,
+          }),
+          { judgeImportChanges: true },
+        ),
       ],
     },
 
     // Adapters must be thin, but not blind: a new adapter path doing
     // external I/O carries boundary observability (structured event,
     // port tap, or span). Delta-based — legacy uninstrumented paths
-    // migrate incrementally.
+    // migrate incrementally. A write that changes no code (comments,
+    // whitespace, imports no code refers to) passes unjudged, as in
+    // the TDD block.
     {
       files: KMP_ADAPTER_GLOBS,
       rules: [
         withTelemetryFastPath(
-          enforceAdapterObservability({
-            conventionHint:
-              options.conventionHint ??
-              'This codebase uses structured Logger.event(tag, event, ' +
-              'level, fields) from :foundation (one greppable line: ' +
-              'event=<name> k=v), and/or a recording port-tap decorator ' +
-              'wired at the Koin composition root.',
-          }),
+          withMechanicalEditFastPath(
+            enforceAdapterObservability({
+              conventionHint:
+                options.conventionHint ??
+                'This codebase uses structured Logger.event(tag, event, ' +
+                'level, fields) from :foundation (one greppable line: ' +
+                'event=<name> k=v), and/or a recording port-tap decorator ' +
+                'wired at the Koin composition root.',
+            }),
+          ),
         ),
       ],
     },

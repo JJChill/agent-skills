@@ -24,6 +24,7 @@ import {
   listCoreExports,
   listPublishedApi,
 } from './ports-and-adapters.ts'
+import { taskOf } from './judge-task.ts'
 import { isRuleBlock } from './scoping.ts'
 
 function workspace(files: Record<string, string>): string {
@@ -253,7 +254,7 @@ test('listPublishedApi reads dump files and directories, skipping missing paths'
 
 function blockIndex(entries: readonly RuleEntry[], name: string): number {
   return entries.findIndex(
-    (entry) => isRuleBlock(entry) && (entry.rules ?? []).some((r: Rule) => r.name === name),
+    (entry) => isRuleBlock(entry) && (entry.rules ?? []).some((r: Rule) => taskOf(r.name) === name),
   )
 }
 
@@ -282,7 +283,7 @@ for (const preset of PRESETS) {
     const block = entries[index] as RuleBlock
     assert.equal(block.files?.[0], 'cli/src/main/**/commands/**')
     assert.ok(block.files?.includes('!**/core/**'), 'core globs are excluded')
-    assert.deepEqual(block.rules?.map((r) => r.name), ['enforceThinDrivingAdapter'])
+    assert.deepEqual(block.rules?.map((r) => r.name), ['mechanicalEditFastPath(enforceThinDrivingAdapter)'])
   })
 
   test(`${preset.name} uses Kotlin patterns for domainDiscriminants`, async () => {
