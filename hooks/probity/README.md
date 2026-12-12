@@ -2,9 +2,10 @@
 
 Versioned [Probity](https://github.com/nizos/probity) rule presets and CLI
 tooling for the [agent-skills](https://github.com/addyosmani/agent-skills)
-catalog. Turns three of the catalog's prose disciplines —
-test-driven-development, ports-and-adapters, acceptance-testing — into hard
-PreToolUse gates, plus spec-test parity and ubiquitous-language checks. See
+catalog. Turns five of the catalog's prose disciplines
+(test-driven-development, ports-and-adapters, acceptance-testing,
+ubiquitous-language, code-review-and-quality) into hard PreToolUse gates,
+plus spec-test parity and a review record on merges. See
 [`hooks/PROBITY.md`](../PROBITY.md) for full rule semantics.
 
 Rules and scripts live in this package now instead of being copied into a
@@ -35,8 +36,8 @@ the matching thin config template from the package root (`probity.config.ts`,
 | --- | --- | --- |
 | Plain JS/TS | `@jjchill/probity-rules/presets/js` — `jsRuleEntries(options?)` | `probity.config.ts` |
 | Kotlin/JVM/Android | `@jjchill/probity-rules/presets/kotlin` — `kotlinRuleEntries(root, options?)` | `probity.config.kotlin.ts` |
-| Kotlin Multiplatform | `@jjchill/probity-rules/presets/kmp` — `kmpRuleEntries(root, parity?)` | `probity.config.kmp.ts` |
-| Swift/iOS | `@jjchill/probity-rules/presets/swift` — `swiftRuleEntries(root)` | `probity.config.swift.ts` |
+| Kotlin Multiplatform | `@jjchill/probity-rules/presets/kmp` — `kmpRuleEntries(root, options?)` | `probity.config.kmp.ts` |
+| Swift/iOS | `@jjchill/probity-rules/presets/swift` — `swiftRuleEntries(root, options?)` | `probity.config.swift.ts` |
 
 Minimal example (plain JS/TS):
 
@@ -68,6 +69,15 @@ export default defineConfig({ rules: kmpRuleEntries(ROOT) })
 Every preset's options and their current defaults are documented at the top
 of its module in `presets/`.
 
+These examples show only the preset call. The shipped templates also use
+`probityConfig` in place of `defineConfig`, pin the judge with
+`ai: claudeJudge({ model: 'claude-opus-5-5' })`, and add the review record
+gate (`requireReviewRecord(review)` with a `review` export), so start from
+a template. The settings a project should add beyond the template (the
+hook's `--debug` log, `"onFailure": "block"`, the CI jobs, `AGENTS.md`)
+are listed under "Recommended settings" in the repository README's Quick
+Start, Part 2.
+
 The JS/TS preset leaves spec-first off until `specsDir` is set: no
 `Covers:` tag is required on acceptance tests, spec edits may orphan a
 test, and commits don't check spec↔test parity. `probity.config.ts` has
@@ -76,6 +86,12 @@ classic Kotlin preset has only the write-time `Covers:` gate.
 
 ## Bins
 
+- `probity-claude [--debug <path>]`: the Claude Code hook command
+  (`cd "$CLAUDE_PROJECT_DIR" && ./node_modules/.bin/probity-claude`). It
+  runs Probity with sub-agent transcripts, worktree configs and a guard on
+  config edits, and denies the call when Probity crashes or runs past its
+  deadline ([docs/claude-code-hook.md](docs/claude-code-hook.md)). The
+  Kiro shim runs it too.
 - `npx probity-scope-report [--config probity.config.ts] [--root .] [--strict]`
   — dry-runs your config's `{ files, rules }` blocks against your real repo
   and reports dead scopes (globs matching zero files) and suspicious claims
@@ -84,6 +100,13 @@ classic Kotlin preset has only the write-time `Covers:` gate.
 - `npx probity-spec-parity` — the CI mirror of the spec↔test traceability
   rule: checks that every non-`wip` scenario under `docs/specs` is claimed
   by an acceptance test.
+- `npx probity-review-record`, `npx probity-review-route` and
+  `npx probity-review-report` check that merges carry a review record,
+  list the reviewers a diff needs, and sum the records over a branch's
+  history ([options](docs/options.md#review-record-requirereviewrecord)).
+- `npx probity-shadow-report` and `npx probity-shadow-replay` compare
+  candidate judges against the primary on logged verdicts
+  ([options](docs/options.md#choosing-the-ai-judge-ai)).
 - `npx probity-judge-report <debug.jsonl> [--since <date>] [--until <date>] [--json]`
   — sums Probity's `--debug` log into judge calls and hours per judging
   task, skips per note kind, the wait of writes with several judges, per
@@ -95,14 +118,15 @@ classic Kotlin preset has only the write-time `Covers:` gate.
 
 Run `/probity-update` (a plugin slash command) from your project to update
 the package, migrate your config to new options, refresh the Kiro shim
-files, and re-verify scoping — see the command for the full procedure.
+files and the agent-skills block in `AGENTS.md`, and re-verify scoping.
+See the command for the full procedure.
 
 ## CI
 
 `ci/github-actions.yml` and `ci/gitlab-ci.yml` are copyable jobs that run
 `probity-scope-report --strict`, `probity-spec-parity` and, on pushes to
-the default branch, `probity-review-record` (see hooks/PROBITY.md, Setup
-step 4). A test checks that every bin and flag they call exists.
+the default branch, `probity-review-record` (see hooks/PROBITY.md, "CI").
+A test checks that every bin and flag they call exists.
 
 ## Kiro
 
