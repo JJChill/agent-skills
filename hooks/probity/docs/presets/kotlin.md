@@ -62,7 +62,7 @@ The preset ships `withKotlinFastPath(enforceKotlinTdd())`, because Probity's bui
   - `new-file-not-one-class` and `new-file-extra-functions`: a new file holds other than one class, or functions besides the test;
   - `new-test-class-extra-members`: an inserted new test class holds functions besides the test;
   - `new-class-placement-ambiguous`: the inserted text is a whole new test class, but it can be placed in the file in more than one way and the first way starts or ends inside neighbouring text. A class added directly above another class does this, because the inserted text ends with the `class ` that follows it; the same class added at the end of the file takes the fast path;
-  - `insertion-has-other-code`: an insertion into an existing file holds code besides the test, comments and whitespace, and isn't a whole new class.
+  - `insertion-has-other-code`: an insertion into an existing file holds code besides the test, comments and whitespace, and isn't a whole new class on its own. A new class with a comment or KDoc before it is counted here too.
 
   The `kotlin-fast-path-unavailable` note, for a missing parser, an unknown current file or a failed parse, is unchanged and never comes with a decline note.
 
