@@ -344,42 +344,48 @@ function existingFileInsertionFailure(
     if (onlyCommentsAndWhitespace(remainder)) return null
   }
 
-  const trimmed = insertion.text.trim()
   const priorIdentifiers = identifiersIn(beforeTests)
   const root = napi.parse('kotlin', after).root()
-  // The insertion may still be a whole new test class; report what the
-  // first class matching it lacked.
-  let failure: KotlinFastPathDeclineReason | undefined
   const classes = root.findAll({ rule: { kind: 'class_declaration' } })
-  for (const node of classes) {
-    if (node.text().trim() !== trimmed) continue
-    const name = nodeName(node)
-    if (name && priorIdentifiers.has(name)) {
-      // The class name would hide that identifier from the existing test.
-      failure ??= 'shadows-existing-test-identifier'
-      continue
+  // Whether `text` is a whole new test class: null when a class with
+  // that text passes, what the first such class lacked, or undefined
+  // when no class has that text.
+  const asNewTestClass = (text: string): KotlinFastPathDeclineReason | null | undefined => {
+    let failure: KotlinFastPathDeclineReason | undefined
+    for (const node of classes) {
+      if (node.text().trim() !== text) continue
+      const name = nodeName(node)
+      if (name && priorIdentifiers.has(name)) {
+        // The class name would hide that identifier from the existing test.
+        failure ??= 'shadows-existing-test-identifier'
+        continue
+      }
+      const tests = patterns.flatMap((pattern) => node.findAll(pattern))
+      const functions = node.findAll({ rule: { kind: 'function_declaration' } })
+      if (
+        tests.length === 1 &&
+        tests[0]!.range().start.index === addedTest.range().start.index &&
+        tests[0]!.range().end.index === addedTest.range().end.index &&
+        isRunnableTestNode(addedTest) &&
+        functions.length === 1
+      ) {
+        return null
+      }
+      failure ??= 'new-test-class-extra-members'
     }
-    const tests = patterns.flatMap((pattern) => node.findAll(pattern))
-    const functions = node.findAll({ rule: { kind: 'function_declaration' } })
-    if (
-      tests.length === 1 &&
-      tests[0]!.range().start.index === addedTest.range().start.index &&
-      tests[0]!.range().end.index === addedTest.range().end.index &&
-      isRunnableTestNode(addedTest) &&
-      functions.length === 1
-    ) {
-      return null
-    }
-    failure ??= 'new-test-class-extra-members'
+    return failure
   }
-  if (failure) return failure
+  const chosen = asNewTestClass(insertion.text.trim())
+  if (chosen !== undefined) return chosen
   // The same text placed another way can be a whole class: a class added
   // above another ends with the `class ` that follows it, so the first
-  // placement starts inside its own header.
-  const classTexts = classes.map((node) => node.text().trim())
-  return placements.some((other) => classTexts.includes(other.text.trim()))
-    ? 'new-class-placement-ambiguous'
-    : 'insertion-has-other-code'
+  // placement starts inside its own header. Only a class that would
+  // have passed was turned away by the placement.
+  for (const other of placements) {
+    const placed = asNewTestClass(other.text.trim())
+    if (placed !== undefined) return placed ?? 'new-class-placement-ambiguous'
+  }
+  return 'insertion-has-other-code'
 }
 
 function newTestFileFailure(
