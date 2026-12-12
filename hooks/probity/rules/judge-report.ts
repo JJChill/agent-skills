@@ -54,7 +54,16 @@ export type JudgeRow = {
   fallback: number
   deadlineLimited: number
 }
-export type WeekRow = { week: string; judgeMs: number; judgedEvaluations: number; skips: number }
+export type WeekRow = {
+  week: string
+  judgeMs: number
+  judgedEvaluations: number
+  skips: number
+  /** Denies by the rules in `noJudgeDenies` (#266). */
+  noJudgeDenies: number
+}
+/** A rule outside `tasks` that denied: it asked no judge and noted no skip (#266). */
+export type NoJudgeDenyRow = { rule: string; evaluations: number; denies: number; perThousandHookCalls: number }
 export type JudgeReport = {
   from: string | null
   to: string | null
@@ -74,8 +83,10 @@ export type JudgeReport = {
   /** Calls naming a task no rule of their hook call ran under. */
   unreachedCalls: number
   tasks: TaskRow[]
-  /** Evaluations of rules that asked no judge and noted no skip, left out of `tasks`. */
+  /** Evaluations of rules that asked no judge, noted no skip and never denied, left out of `tasks` and `noJudgeDenies`. */
   otherEvaluations: number
+  /** Rules outside `tasks` that denied at least once; a judging task's deny with no call stays in `tasks`. */
+  noJudgeDenies: NoJudgeDenyRow[]
   notes: NoteRow[]
   declines: DeclineRow[]
   multiJudge: { serial: MultiJudgeRow | null; together: MultiJudgeRow | null }
@@ -204,6 +215,8 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
   const declines = new Map<string, DeclineRow>()
   const judges = new Map<string, Omit<JudgeRow, 'p50Ms' | 'p90Ms'> & { times: number[] }>()
   const weeks = new Map<string, WeekRow>()
+  /** Denies with no judge call, per week and task: the week's column counts only the tasks the summary leaves out of `tasks`. */
+  const weekDenies = new Map<string, Map<string, number>>()
   const multi = (waited: boolean): MultiJudgeRow => ({ hookCalls: 0, judgeMs: 0, longestMs: 0, waitedMs: waited ? 0 : null, byJudges: {} })
   let serial: MultiJudgeRow | null = null
   let together: MultiJudgeRow | null = null
@@ -273,7 +286,7 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
     totals.hookCalls++
     from = Math.min(from, at)
     to = Math.max(to, at)
-    const week = row(weeks, isoWeek(at), () => ({ week: isoWeek(at), judgeMs: 0, judgedEvaluations: 0, skips: 0 }))
+    const week = row(weeks, isoWeek(at), () => ({ week: isoWeek(at), judgeMs: 0, judgedEvaluations: 0, skips: 0, noJudgeDenies: 0 }))
     let response = entry.response
     if (typeof response === 'string') {
       try {
@@ -323,8 +336,11 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
           else note.skipped++
         }
       } else if (rule.kind === 'violation') {
-        if (!rule.judged) taskStats.unjudgedDenies++
-        else if (isUnjudgedDeny(rule.reason)) taskStats.infraDenies++
+        if (!rule.judged) {
+          taskStats.unjudgedDenies++
+          const denies = row(weekDenies, week.week, () => new Map<string, number>())
+          denies.set(rule.task, (denies.get(rule.task) ?? 0) + 1)
+        } else if (isUnjudgedDeny(rule.reason)) taskStats.infraDenies++
         else taskStats.policyDenies++
       }
     }
@@ -372,6 +388,14 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
         const each = tasks.get(task)
         return each ? each.skipped + each.judgedPasses + each.policyDenies + each.infraDenies : 0
       }
+      const unshown = taskRows.filter((task) => !shown.includes(task))
+      // Outside the task table, every deny is one with no judge call (#266).
+      const denying = unshown
+        .filter((task) => task.unjudgedDenies > 0)
+        .sort((a, b) => b.unjudgedDenies - a.unjudgedDenies || a.task.localeCompare(b.task))
+      const denyingTasks = new Set(denying.map((task) => task.task))
+      const weekNoJudgeDenies = (week: string) =>
+        sum([...(weekDenies.get(week) ?? new Map<string, number>())].filter(([task]) => denyingTasks.has(task)).map(([, n]) => n))
       return {
         from: totals.hookCalls ? new Date(from).toISOString() : null,
         to: totals.hookCalls ? new Date(to).toISOString() : null,
@@ -380,12 +404,18 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
           const judged = task.judgedPasses + task.policyDenies + task.infraDenies
           return { ...task, p50Ms: quantile(times, 0.5), p90Ms: quantile(times, 0.9), passRate: judged ? task.judgedPasses / judged : null }
         }),
-        otherEvaluations: sum(taskRows.filter((task) => !shown.includes(task)).map((task) => task.evaluations)),
+        otherEvaluations: sum(unshown.filter((task) => !denyingTasks.has(task.task)).map((task) => task.evaluations)),
+        noJudgeDenies: denying.map((task) => ({
+          rule: task.task,
+          evaluations: task.evaluations,
+          denies: task.unjudgedDenies,
+          perThousandHookCalls: (task.unjudgedDenies / totals.hookCalls) * 1000,
+        })),
         notes: [...notes.values()].map((note) => ({ ...note, share: decided(note.task) ? note.skipped / decided(note.task) : 0 })),
         declines: [...declines.values()].sort((a, b) => b.writes - a.writes),
         multiJudge: { serial, together },
         judges: [...judges.values()].sort((a, b) => b.judgeMs - a.judgeMs).map(({ times, ...judge }) => ({ ...judge, p50Ms: quantile(times, 0.5), p90Ms: quantile(times, 0.9) })),
-        weeks: [...weeks.values()].sort((a, b) => a.week.localeCompare(b.week)),
+        weeks: [...weeks.values()].sort((a, b) => a.week.localeCompare(b.week)).map((week) => ({ ...week, noJudgeDenies: weekNoJudgeDenies(week.week) })),
       }
     },
   }
