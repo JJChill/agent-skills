@@ -19,6 +19,7 @@
     "probity-scope-report": "dist/scripts/scope-report.js",
     "probity-shadow-report": "dist/scripts/shadow-report.js",
     "probity-shadow-replay": "dist/scripts/shadow-replay.js",
+    "probity-judge-report": "dist/scripts/judge-report.js",
     "probity-review-record": "dist/scripts/review-record.js",
     "probity-review-route": "dist/scripts/review-route.js",
     "probity-review-report": "dist/scripts/review-report.js",
