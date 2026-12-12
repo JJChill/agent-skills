@@ -1,7 +1,6 @@
-import { AsyncLocalStorage } from 'node:async_hooks'
-
 import type { Action, Rule, RuleContext, RuleEntry, RuleResult } from '@nizos/probity'
 
+import { runInCall, type Call } from './judge-call.js'
 import { taskOf, withJudgeTask } from './judge-task.js'
 import { actionMatchesFilesScope, anchorGlob, isRuleBlock } from './scoping.js'
 
@@ -27,7 +26,7 @@ export const STARTED_EARLY_NOTE = 'started-early'
 /**
  * The judging tasks the Kotlin and KMP presets start early: every
  * judged rule. None writes state of its own or reads what another
- * rule did; their judges' state goes through {@link whenReached}.
+ * rule did; their judges' state goes through `whenReached` (`rules/judge-call`).
  */
 export const CONCURRENT_JUDGE_TASKS: readonly string[] = [
   'enforceThinDrivingAdapter',
@@ -55,26 +54,6 @@ export type ConcurrentJudgesOptions = {
 
 /** The preset option: `true`, or `{ limit }`. Off unless set. */
 export type ConcurrentJudgesOption = boolean | { limit?: number }
-
-type Call = { signal: AbortSignal; reached: boolean; writes: (() => void)[] }
-const calls = new AsyncLocalStorage<Call>()
-
-/** Aborts when the rule running now was started early and is no longer wanted. */
-export function judgeCancelSignal(): AbortSignal | undefined {
-  return calls.getStore()?.signal
-}
-
-/**
- * Runs `write` now, or, in a rule started early, once the engine
- * reaches that rule, and never if the call is cancelled first. For
- * state a later hook call reads: a call the serial engine would not
- * have made leaves none, and the writes land in preset order.
- */
-export function whenReached(write: () => void): void {
-  const call = calls.getStore()
-  if (!call || call.reached) write()
-  else if (!call.signal.aborted) call.writes.push(write)
-}
 
 const ROLE = Symbol('concurrentJudgeRole')
 type Role = 'managed' | 'watched'
@@ -170,8 +149,9 @@ export function concurrentJudges(entries: readonly RuleEntry[], options: Concurr
           if (controller.signal.aborted) return
           run.running++
           track(controller)
-          calls
-            .run(call, () => withJudgeTask(taskOf(rule.name), async () => rule(action, ctx)))
+          // The presets label every rule already; this labels an early
+          // call in an entry list that `withJudgeTasks` did not wrap.
+          runInCall(call, () => withJudgeTask(taskOf(rule.name), async () => rule(action, ctx)))
             .then((value): Settled => ({ value }), (error): Settled => ({ error }))
             .then((settled) => {
               run.running--
@@ -183,7 +163,7 @@ export function concurrentJudges(entries: readonly RuleEntry[], options: Concurr
             })
         }
       })
-      const slot: Slot = { call, controller, begin: () => begin(), result, early: i !== from }
+      const slot: Slot = { call, controller, begin, result, early: i !== from }
       run.slots.set(i, slot)
       run.queue.push(slot)
     }
