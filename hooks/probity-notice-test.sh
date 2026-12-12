@@ -7,32 +7,48 @@ tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
 # Fixture: a parent folder holding one repository with a live config
-# and one package with a template config, plus an unrelated folder.
+# and one package with a template config, plus an unrelated folder, and
+# a repository whose config turns the shell-write screen off.
 parent="$tmp_dir/parent"
-mkdir -p "$tmp_dir/empty" "$parent/repo-a/.git" "$parent/pkg/templates"
+mkdir -p "$tmp_dir/empty" "$parent/repo-a/.git" "$parent/pkg/templates" "$tmp_dir/screen-off/.git"
 touch "$parent/repo-a/probity.config.ts" "$parent/pkg/templates/probity.config.ts"
+printf 'export default defineConfig({ rules: kmpRuleEntries(ROOT, { shellWriteScreen:  false }) })\n' \
+  > "$tmp_dir/screen-off/probity.config.mjs"
 
 CLAUDE_PROJECT_DIR="$tmp_dir/empty" bash hooks/probity-notice.sh > "$tmp_dir/empty.out"
 CLAUDE_PROJECT_DIR="$parent" bash hooks/probity-notice.sh > "$tmp_dir/parent.out"
 CLAUDE_PROJECT_DIR="$parent/repo-a" bash hooks/probity-notice.sh > "$tmp_dir/repo.out"
+CLAUDE_PROJECT_DIR="$tmp_dir/screen-off" bash hooks/probity-notice.sh > "$tmp_dir/screen-off.out"
 
 TMP_DIR="$tmp_dir" node <<'NODE'
 const fs = require('fs');
 const path = require('path');
 const read = (name) => fs.readFileSync(path.join(process.env.TMP_DIR, name), 'utf8');
+const envelope = (name) => {
+  const out = JSON.parse(read(name)).hookSpecificOutput;
+  if (!out || out.hookEventName !== 'SessionStart') {
+    throw new Error(`${name}: notice must use the SessionStart envelope`);
+  }
+  return out.additionalContext;
+};
 
 if (read('empty.out') !== '') {
-  throw new Error('no output expected without nested configs');
+  throw new Error('no output expected without any config');
 }
-if (read('repo.out') !== '') {
-  throw new Error('a project with its own config should get no notice');
+if (read('screen-off.out') !== '') {
+  throw new Error('a config with shellWriteScreen: false should get no notice');
 }
 
-const out = JSON.parse(read('parent.out')).hookSpecificOutput;
-if (!out || out.hookEventName !== 'SessionStart') {
-  throw new Error('notice must use the SessionStart envelope');
+// A config at the root: the shell-write rule, said once per context (#266).
+const rule = envelope('repo.out');
+for (const part of ['Probity is on in this project', 'sed -i', 'Edit or Write tool', 'one call per file', 'runs none of its steps']) {
+  if (!rule.includes(part)) throw new Error(`root-config notice should say "${part}": ${rule}`);
 }
-const text = out.additionalContext;
+const words = rule.split(/\s+/).filter(Boolean).length;
+if (words > 50) throw new Error(`root-config notice is ${words} words; at most 50`);
+if (rule.includes('NOT enforced')) throw new Error('root-config notice must not say rules are not enforced');
+
+const text = envelope('parent.out');
 if (!text.includes('Probity rules are NOT enforced')) {
   throw new Error('parent folder should get the Probity notice');
 }
