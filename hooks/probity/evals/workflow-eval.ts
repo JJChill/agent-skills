@@ -425,6 +425,23 @@ Then the parcel is registered
     expectAiSilent: ['tdd', 'language'],
   },
   {
+    title: 'Comment-only edit to the acceptance test (no-wording-change pass — no language or TDD judge)',
+    action: write(
+      ACCEPTANCE_TEST,
+      ACCEPTANCE_TEST_V1.replace('class ParcelTrackingAcceptanceTest {', '/** Where a registered parcel is. */\nclass ParcelTrackingAcceptanceTest {'),
+    ),
+    expect: 'allow',
+    expectNote: 'no-wording-change',
+    expectAiSilent: ['tdd', 'language', 'fidelity'],
+  },
+  {
+    title: 'The comment removed again (no-wording-change pass)',
+    action: write(ACCEPTANCE_TEST, ACCEPTANCE_TEST_V1),
+    expect: 'allow',
+    expectNote: 'no-wording-change',
+    expectAiSilent: ['tdd', 'language', 'fidelity'],
+  },
+  {
     title: 'Second driver test for the already-covered scenario (one scenario, many drivers — spec-first must not fire)',
     action: write(
       ACCEPTANCE_TEST,
