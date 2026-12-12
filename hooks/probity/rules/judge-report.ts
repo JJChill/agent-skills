@@ -1,7 +1,7 @@
 import { CONCURRENT_JUDGE_TASKS, STARTED_EARLY_NOTE } from './concurrent-judges.js'
 import { isJudgeUnavailable, isUnjudgedDeny } from './gates.js'
 import { taskOf } from './judge-task.js'
-import { KOTLIN_FAST_PATH_DECLINED_NOTE } from './kotlin.js'
+import { KOTLIN_FAST_PATH_DECLINE_REASONS, KOTLIN_FAST_PATH_DECLINED_NOTE } from './kotlin.js'
 
 /**
  * Sums a Probity `--debug` log into where judge time goes: per judging
@@ -93,6 +93,23 @@ const AFTER_FALLBACK = '(after fallback)'
 /** One part of a judge label (`judge`, `model`, `effort`), checked before they are joined. */
 const PART = /^[A-Za-z][\w.-]{0,79}$/
 const EARLY_TASKS = new Set(CONCURRENT_JUDGE_TASKS)
+/**
+ * The note kinds this package's rules write. Only these print, since a
+ * kind from a project's own rule could name its code; the decline
+ * reasons are closed the same way.
+ */
+export const NOTE_KINDS: readonly string[] = [
+  'fast-path',
+  'mechanical-edit',
+  'no-wording-change',
+  'mutation-probe',
+  'characterization',
+  'characterization-resolved',
+  'extraction-under-green',
+  'kotlin-fast-path-unavailable',
+  STARTED_EARLY_NOTE,
+]
+const DECLINE_REASONS: readonly string[] = KOTLIN_FAST_PATH_DECLINE_REASONS
 
 type Json = Record<string, unknown>
 const isObject = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -194,8 +211,8 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
   let serial: MultiJudgeRow | null = null
   let together: MultiJudgeRow | null = null
 
-  const printable = (name: string) => {
-    if (NAME.test(name)) return name
+  const printable = (name: string, known?: readonly string[]) => {
+    if (known ? known.includes(name) : NAME.test(name)) return name
     totals.otherNames++
     return OTHER
   }
@@ -299,13 +316,13 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
         else taskStats.notDecided++
         for (const kind of new Set(kinds)) {
           if (kind.startsWith(KOTLIN_FAST_PATH_DECLINED_NOTE)) {
-            const reason = printable(kind.slice(KOTLIN_FAST_PATH_DECLINED_NOTE.length))
+            const reason = printable(kind.slice(KOTLIN_FAST_PATH_DECLINED_NOTE.length), DECLINE_REASONS)
             const decline = row(declines, reason, () => ({ reason, writes: 0, judgeMs: 0 }))
             decline.writes++
             decline.judgeMs += rule.ms
             continue
           }
-          const name = printable(kind)
+          const name = printable(kind, NOTE_KINDS)
           const note = row(notes, `${name}\n${rule.task}`, () => ({ kind: name, task: rule.task, skipped: 0, judged: 0, share: 0 }))
           if (rule.judged) note.judged++
           else note.skipped++
