@@ -11,6 +11,7 @@ import type { Agent, Rule, RuleContext } from '@nizos/probity'
 
 import { isJudgeUnavailable, withJudgeFailureDiagnostics } from './gates.ts'
 import { runInCall } from './judge-call.ts'
+import { withJudgeTask } from './judge-task.ts'
 import { KIRO_JUDGE_AGENT, claudeJudge, installedClaude, judgeChain, kiroJudge, type KiroRun, type KiroRunResult, type NamedJudge } from './kiro-judge.ts'
 
 const ok = (stdout: string, extra: Partial<KiroRunResult> = {}): KiroRunResult => ({
@@ -337,6 +338,26 @@ test('claudeJudge without a model leaves the choice to the Agent SDK', async () 
 
 test('a claudeJudge on a chosen model is remembered by judgeChain apart from the default one', () => {
   assert.equal((claudeJudge({ model: 'claude-haiku-5-5' }) as Agent & { name?: string }).name, 'claude:claude-haiku-5-5')
+})
+
+// The debug log files a call under whichever rule the engine was waiting
+// for, so each verdict names its own judge and judging task.
+test('kiroJudge and claudeJudge verdicts name their judge and the judging task they ran under', async () => {
+  const kiro = kiroJudge({ run: fakeRun(ok('{"kind":"pass","reason":""}')).run, cwd: cwd(), model: 'm1', effort: 'high' })
+  const inTask = await withJudgeTask('enforceTdd', () => kiro.reason('p'))
+  assert.deepEqual([inTask.meta?.judge, inTask.meta?.model, inTask.meta?.task], ['kiro', 'm1', 'enforceTdd'])
+  assert.equal('task' in (await kiro.reason('p')).meta!, false, 'no task key outside a task')
+
+  const sdk = sdkQuery('{"kind":"pass","reason":"ok"}')
+  const claude = await withJudgeTask('enforceAcceptanceLanguage', () => claudeJudge({ model: 'claude-haiku-5-5', query: sdk.query, executable: 'bundled' }).reason('p'))
+  assert.deepEqual([claude.meta?.judge, claude.meta?.model, claude.meta?.task], ['claude', 'claude-haiku-5-5', 'enforceAcceptanceLanguage'])
+  const unpinned = await claudeJudge({ query: sdk.query, executable: 'bundled' }).reason('p')
+  assert.deepEqual(unpinned.meta, { judge: 'claude' })
+
+  const down = await withEnv({ CLAUDE_CODE_EXECPATH: undefined, PATH: '' }, () =>
+    withJudgeTask('enforceTdd', () => claudeJudge({ executable: 'installed', query: sdk.query }).reason('p')))
+  assert.match(down.reason, /^Claude judge unavailable: /)
+  assert.deepEqual(down.meta, { judge: 'claude', task: 'enforceTdd' })
 })
 
 // A call started early, as concurrentJudges runs one, with its cancel in the test's hands.

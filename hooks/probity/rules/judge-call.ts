@@ -23,6 +23,16 @@ export function judgeCancelSignal(): AbortSignal | undefined {
 }
 
 /**
+ * Whether the judge asking now runs in a call {@link concurrentJudges}
+ * made, the first rule's included. The debug log needs it: with the
+ * option on, Probity can file a call under another rule, and only the
+ * call itself knows it ran there.
+ */
+export function inConcurrentJudges(): boolean {
+  return calls.getStore() !== undefined
+}
+
+/**
  * Runs `write` now, or, in a rule started early, once the engine
  * reaches that rule, and never if the call is cancelled first. For
  * state a later hook call reads: a call the serial engine would not
