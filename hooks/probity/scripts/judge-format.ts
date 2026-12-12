@@ -56,7 +56,7 @@ export function judgeReportLines(report: JudgeReport): string[] {
     out.push(`  ${plural(report.untaggedTogether, 'hook call')} ran together with calls from a judge that names no task (a log from before this release, or a judge other than kiroJudge and claudeJudge): those calls' time is counted under the rule that waited`)
   }
   if (report.noJudgeDenies.length) {
-    out.push('', "Denies with no judge call, by rule (rules outside the task table; a judging task's deny with no judge call stays in its deny no judge column):")
+    out.push('', 'Denies with no judge call, by rule (rules with no judge call or skip in the period read; a task that has one keeps its denies in the task table):')
     out.push(...table(['rule', 'evals', 'denies', 'per 1,000 hook calls'], report.noJudgeDenies.map((d) => [d.rule, d.evaluations, d.denies, d.perThousandHookCalls.toFixed(1)])))
   }
   if (report.notes.length) {
