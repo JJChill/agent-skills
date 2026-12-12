@@ -704,7 +704,7 @@ async function reasonOf(command: string): Promise<string> {
   assert.equal(result.kind, 'violation', command)
   return (result as { reason: string }).reason
 }
-const NOTHING_RAN = /Nothing in this command ran, so run its other steps \(a branch switch, a build, a test\) again without the write\./
+const NOTHING_RAN = /Nothing in this command ran, so any other steps in it \(a branch switch, a build, a test\) still need running, without the write\./
 const PER_FILE = /one call per file/
 const SCRIPT_TEXT = /A script that works out the new text can print it, or write it outside the covered paths, for the Edit or Write tool to put in\./
 const words = (text: string) => text.split(/\s+/).filter(Boolean).length
