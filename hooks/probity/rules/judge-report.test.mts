@@ -1,0 +1,260 @@
+// probity-judge-report reads the debug log Probity's engine and agent-call
+// collector write. These tests build that log with the real engine,
+// collector and concurrentJudges wrapper, so a change in where Probity
+// files a judge call shows up here, not in a project's figures.
+import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import test from 'node:test'
+
+import type { Action, Agent, Rule, RuleContext, RuleEntry, RuleResult } from '@nizos/probity'
+
+import { CONCURRENT_JUDGE_TASKS, concurrentJudges } from './concurrent-judges.ts'
+import { judgeReport } from './judge-report.ts'
+import { withJudgeTasks } from './judge-task.ts'
+import { claudeJudge, judgeChain, kiroJudge, type KiroRun } from './kiro-judge.ts'
+import { anchorEntries } from './scoping.ts'
+
+const base = pathToFileURL(createRequire(import.meta.url).resolve('@nizos/probity'))
+type EvaluateHooks = unknown
+const { evaluate } = (await import(new URL('./engine.js', base).href)) as {
+  evaluate: (action: Action, entries: readonly RuleEntry[], ctx?: RuleContext, hooks?: EvaluateHooks) => Promise<{ trace: unknown[] }>
+}
+const { createAgentCallCollector } = (await import(new URL('./agent-call-collector.js', base).href)) as {
+  createAgentCallCollector: (agent: Agent) => { agent: Agent; hooks: EvaluateHooks; enrichTrace: (trace: unknown[]) => unknown[] }
+}
+
+const ROOT = '/repo'
+const WRITE: Action = { kind: 'write', path: `${ROOT}/src/Main.kt`, content: 'x' }
+const T = 'enforceTdd'
+const A = 'enforceAcceptanceLanguage'
+const F = 'enforceScenarioFidelity'
+const P = 'enforcePortsBoundary'
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// Every judge here reads its prompt as `<judge> <ms> <pass|deny>`, waits that long and answers.
+const answer = (prompt: string) => {
+  const [, ms, kind] = prompt.split(' ')
+  return { ms: Number(ms), verdict: kind === 'deny' ? { kind: 'violation', reason: 'Adds two tests.' } : { kind: 'pass', reason: 'ok' } }
+}
+const kiroRun = (down = false): KiroRun => async (_command, _args, { input }) => {
+  const { ms, verdict } = answer(input)
+  await sleep(ms)
+  return down ? { exitCode: 1, stdout: '', stderr: 'down', timedOut: false } : { exitCode: 0, stdout: JSON.stringify(verdict), stderr: '', timedOut: false }
+}
+const sdkQuery = ({ prompt }: { prompt: string }) =>
+  (async function* () {
+    const { ms, verdict } = answer(prompt)
+    await sleep(ms)
+    yield { type: 'result', subtype: 'success', result: JSON.stringify(verdict), modelUsage: { 'some-model': { inputTokens: 1 } } }
+  })()
+const dir = mkdtempSync(join(tmpdir(), 'judge-report-trace-'))
+const claude = () => claudeJudge({ query: sdkQuery as never, executable: 'bundled' })
+const JUDGES: Record<string, Agent> = {
+  kiro: kiroJudge({ run: kiroRun(), cwd: dir }),
+  claude: claude(),
+  fallback: judgeChain([kiroJudge({ run: kiroRun(true), cwd: dir }), claude()], { stateFile: false }),
+  unavailable: claudeJudge({ executable: 'installed', query: sdkQuery as never }),
+}
+const judges: Agent = { reason: (prompt) => JUDGES[prompt.split(' ')[0]!]!.reason(prompt) }
+
+type Spec = { task: string; judge?: string; ms?: number; deny?: boolean; retries?: number; skip?: string; deterministicDeny?: boolean }
+function asRule(spec: Spec): Rule {
+  const rule: Rule = async (_action, ctx) => {
+    if (spec.skip) return { kind: 'pass', notes: [{ kind: spec.skip }] }
+    if (spec.deterministicDeny) return { kind: 'violation', reason: 'Adds two tests.' }
+    if (spec.ms === undefined) return { kind: 'pass' }
+    let verdict
+    for (let i = 0; i <= (spec.retries ?? 0); i++) verdict = await ctx!.agent!.reason(`${spec.judge ?? 'kiro'} ${spec.ms} ${spec.deny ? 'deny' : 'pass'}`)
+    return (verdict!.kind === 'violation' ? { kind: 'violation', reason: verdict!.reason } : { kind: 'pass' }) as RuleResult
+  }
+  Object.defineProperty(rule, 'name', { value: spec.task })
+  return rule
+}
+
+type Call = { durationMs: number; verdict: { kind: string; meta?: Record<string, unknown> } }
+type Step = { rule: string; result: RuleResult & { notes?: { kind: string }[] }; durationMs: number; agentCalls?: Call[] }
+
+/** The trace Probity's `--debug` log holds for one write, from the real engine. */
+async function traceOf(specs: Spec[], together: boolean): Promise<Step[]> {
+  const collector = createAgentCallCollector(judges)
+  const labelled = withJudgeTasks(specs.map((spec) => ({ files: ['src/**'], rules: [asRule(spec)] })))
+  const entries = together ? concurrentJudges(labelled, { tasks: CONCURRENT_JUDGE_TASKS, root: ROOT }) : labelled
+  const out = await evaluate(WRITE, anchorEntries(entries, ROOT), { agent: collector.agent } as RuleContext, collector.hooks)
+  return collector.enrichTrace(out.trace) as Step[]
+}
+
+function summaryOf(...traces: unknown[][]) {
+  const report = judgeReport()
+  for (const trace of traces) report.add(JSON.stringify({ datetime: '2026-01-05T10:00:00Z', request: {}, response: {}, trace }))
+  return report.summary()
+}
+const near = (actual: number, expected: number, what: string) => assert.ok(Math.abs(actual - expected) < 45, `${what}: ${actual} is not near ${expected}`)
+const taskRow = (summary: ReturnType<typeof summaryOf>, task: string) => summary.tasks.find((row) => row.task === task)
+
+test('every verdict in the debug trace names its judge and the task that asked, with the option off and on', async () => {
+  const saved = { PATH: process.env.PATH, CLAUDE_CODE_EXECPATH: process.env.CLAUDE_CODE_EXECPATH }
+  process.env.PATH = ''
+  delete process.env.CLAUDE_CODE_EXECPATH
+  try {
+    for (const together of [false, true]) {
+      // The first rule takes longest, so with the option on the others' calls end while the engine waits for it.
+      const trace = await traceOf([
+        { task: T, judge: 'kiro', ms: 250 },
+        { task: A, judge: 'claude', ms: 50 },
+        { task: F, judge: 'fallback', ms: 50 },
+        { task: P, judge: 'unavailable', ms: 0 },
+      ], together)
+      const calls = trace.flatMap((step) => (step.agentCalls ?? []).map((call) => ({ filedUnder: step.rule, meta: call.verdict.meta ?? {} })))
+      const byTask = Object.fromEntries(calls.map(({ meta }) => [meta.task, meta]))
+      assert.equal(calls.length, 4, `four calls (${together ? 'on' : 'off'})`)
+      assert.deepEqual(Object.keys(byTask).sort(), [T, A, F, P].sort())
+      assert.equal(byTask[T]!.judge, 'kiro')
+      assert.equal(byTask[A]!.judge, 'claude')
+      assert.equal(byTask[F]!.judge, 'claude')
+      assert.ok(Array.isArray(byTask[F]!.fallbackFrom), 'the fallback verdict keeps fallbackFrom')
+      assert.equal(byTask[P]!.judge, 'claude')
+      if (together) assert.ok(calls.some(({ filedUnder, meta }) => filedUnder !== meta.task), 'a call is filed under another rule')
+      else assert.ok(calls.every(({ filedUnder, meta }) => filedUnder === meta.task))
+    }
+  } finally {
+    process.env.PATH = saved.PATH
+    if (saved.CLAUDE_CODE_EXECPATH !== undefined) process.env.CLAUDE_CODE_EXECPATH = saved.CLAUDE_CODE_EXECPATH
+  }
+})
+
+test('option on, the first rule denies: its own time only, and the others are calls of rules never reached (case B)', async () => {
+  const trace = await traceOf([{ task: T, ms: 300, deny: true }, { task: A, ms: 100 }, { task: F, ms: 200 }], true)
+  assert.equal(trace.length, 1)
+  assert.equal(trace[0]!.agentCalls!.length, 3, 'Probity files all three calls under the rule it waited for')
+  const summary = summaryOf(trace)
+  const tdd = taskRow(summary, T)!
+  assert.deepEqual([tdd.evaluations, tdd.policyDenies, tdd.judgeCalls], [1, 1, 1])
+  near(tdd.judgeMs, 300, 'TDD time')
+  for (const [task, ms] of [[A, 100], [F, 200]] as const) {
+    const row = taskRow(summary, task)!
+    assert.deepEqual([row.evaluations, row.judgedPasses, row.judgeCalls], [0, 0, 1], task)
+    near(row.judgeMs, ms, task)
+  }
+  assert.equal(summary.unreachedCalls, 2)
+  assert.equal(summary.multiJudge.serial, null)
+  const together = summary.multiJudge.together!
+  assert.deepEqual([together.hookCalls, together.byJudges], [1, { 3: 1 }])
+  near(together.judgeMs, 600, 'summed')
+  near(together.longestMs, 300, 'longest')
+  near(together.waitedMs!, 300, 'waited')
+})
+
+test('option on, a rule started early denies after the first rule: read as together, each with its own time (case C2)', async () => {
+  const trace = await traceOf([{ task: T, ms: 100 }, { task: A, ms: 300, deny: true }, { task: F, ms: 400 }], true)
+  const summary = summaryOf(trace)
+  assert.equal(summary.multiJudge.serial, null)
+  const together = summary.multiJudge.together!
+  assert.deepEqual([together.hookCalls, together.byJudges], [1, { 2: 1 }])
+  near(together.judgeMs, 400, 'summed')
+  near(together.longestMs, 300, 'longest')
+  near(together.waitedMs!, 300, 'waited')
+  near(taskRow(summary, T)!.judgeMs, 100, 'TDD time')
+  const acceptance = taskRow(summary, A)!
+  assert.deepEqual([acceptance.policyDenies, acceptance.judgeCalls], [1, 1])
+  near(acceptance.judgeMs, 300, 'acceptance time')
+})
+
+test('option on, rules started early that asked no judge are not judged (case G)', async () => {
+  const specs: Spec[] = [{ task: T, ms: 300 }, { task: A }, { task: F }, { task: P }]
+  for (const together of [true, false]) {
+    const summary = summaryOf(await traceOf(specs, together))
+    assert.deepEqual(summary.tasks.map((row) => [row.task, row.judgedPasses, row.judgeCalls]), [[T, 1, 1]], `option ${together ? 'on' : 'off'}`)
+    assert.equal(summary.otherEvaluations, 3)
+    assert.equal(summary.multiJudge.serial, null)
+    assert.equal(summary.multiJudge.together, null)
+  }
+})
+
+test('option off, a retried judge before a deterministic deny reads as serial (case I)', async () => {
+  const summary = summaryOf(await traceOf([{ task: T, ms: 100, retries: 1 }, { task: A, ms: 50 }, { task: F, deterministicDeny: true }], false))
+  assert.equal(summary.multiJudge.together, null)
+  const serial = summary.multiJudge.serial!
+  assert.deepEqual([serial.hookCalls, serial.byJudges], [1, { 2: 1 }])
+  near(serial.judgeMs, 250, 'summed')
+  near(serial.longestMs, 200, 'longest')
+  const tdd = taskRow(summary, T)!
+  assert.deepEqual([tdd.judgedPasses, tdd.judgeCalls], [1, 2])
+  near(tdd.judgeMs, 200, 'TDD time')
+  near(taskRow(summary, A)!.judgeMs, 50, 'acceptance time')
+  const fidelity = taskRow(summary, F)
+  assert.equal(fidelity, undefined, 'a deterministic deny of a task that asked no judge is left out')
+  assert.equal(summary.otherEvaluations, 1)
+})
+
+// A log written before verdicts named their task.
+const untagged = (ms: number, verdict = { kind: 'pass', reason: '' }) => ({ durationMs: ms, verdict })
+const step = (rule: string, result: object, durationMs: number, agentCalls?: object[]) => ({ kind: 'rule-evaluated', rule, result, durationMs, ...(agentCalls && { agentCalls }) })
+
+test('a hook call logged before verdicts named their task is read where its calls are filed, and one that ran together is counted', () => {
+  const summary = summaryOf([
+    step(T, { kind: 'pass' }, 300, [untagged(300), untagged(100)]),
+    step(A, { kind: 'pass', notes: [{ kind: 'started-early', callMs: 100 }] }, 0),
+  ])
+  const tdd = taskRow(summary, T)!
+  assert.deepEqual([tdd.judgedPasses, tdd.judgeCalls, tdd.judgeMs], [1, 2, 400])
+  assert.equal(taskRow(summary, A), undefined, 'no call is filed under it, so it is not judged')
+  assert.equal(summary.untaggedTogether, 1)
+})
+
+test("a task's columns add up to its evaluations less the rules that failed", () => {
+  const tagged = (task: string, ms: number, kind = 'pass', reason = 'ok') => ({ durationMs: ms, verdict: { kind, reason, meta: { judge: 'kiro', task } } })
+  const summary = summaryOf(
+    [step(T, { kind: 'pass', notes: [{ kind: 'fast-path' }] }, 0)],
+    [step(T, { kind: 'pass' }, 0)],
+    [step(T, { kind: 'pass' }, 10, [tagged(T, 10)])],
+    [step(T, { kind: 'violation', reason: 'Adds two tests.' }, 0)],
+    [step(T, { kind: 'violation', reason: 'Adds two tests.' }, 10, [tagged(T, 10, 'violation', 'Adds two tests.')])],
+    [step(T, { kind: 'violation', reason: 'Kiro judge unavailable: down' }, 10, [tagged(T, 10, 'violation', 'Kiro judge unavailable: down')])],
+    [{ kind: 'rule-failed', rule: T, durationMs: 1 }],
+  )
+  const row = taskRow(summary, T)!
+  assert.deepEqual(
+    [row.evaluations, row.skipped, row.notDecided, row.judgedPasses, row.unjudgedDenies, row.policyDenies, row.infraDenies],
+    [7, 1, 1, 1, 1, 1, 1],
+  )
+  const failed = 1
+  assert.equal(row.skipped + row.notDecided + row.judgedPasses + row.unjudgedDenies + row.policyDenies + row.infraDenies, row.evaluations - failed)
+})
+
+test("a note's share is of the writes the rule decided, not of every write in its block", () => {
+  const tagged = (ms: number) => ({ durationMs: ms, verdict: { kind: 'pass', reason: '', meta: { judge: 'kiro', task: T } } })
+  const traces = [
+    ...Array.from({ length: 90 }, () => [step(T, { kind: 'pass' }, 0)]),
+    ...Array.from({ length: 2 }, () => [step(T, { kind: 'pass', notes: [{ kind: 'fast-path' }] }, 0)]),
+    ...Array.from({ length: 8 }, () => [step(T, { kind: 'pass' }, 10, [tagged(10)])]),
+  ]
+  const note = summaryOf(...traces).notes.find((row) => row.kind === 'fast-path')!
+  assert.equal(note.skipped, 2)
+  assert.equal(note.share, 0.2)
+})
+
+test('negative and non-finite durations count as 0', () => {
+  const summary = summaryOf([step(T, { kind: 'pass' }, -5000, [untagged(-5000), untagged(Number.NaN), { durationMs: 1e400, verdict: { kind: 'pass' } }])])
+  assert.equal(summary.judgeMs, 0)
+  assert.equal(taskRow(summary, T)!.judgeMs, 0)
+})
+
+test('a second question a rule asks under its own task counts in that task, and two entries of one rule count their calls once', () => {
+  const named = (task: string, durationMs: number) => ({ durationMs, verdict: { kind: 'pass', reason: '', meta: { judge: 'kiro', task } } })
+  const summary = summaryOf(
+    [step(T, { kind: 'pass', notes: [{ kind: 'extraction-under-green' }] }, 20, [named('extractionUnderGreen', 20)])],
+    [step(A, { kind: 'pass' }, 10, [named(A, 10)]), step(A, { kind: 'pass' }, 10, [named(A, 10)])],
+  )
+  // The TDD judge was not asked, so for its task the write was a skip.
+  assert.deepEqual([taskRow(summary, T)!.skipped, taskRow(summary, T)!.judgeCalls], [1, 0])
+  assert.deepEqual([taskRow(summary, 'extractionUnderGreen')!.evaluations, taskRow(summary, 'extractionUnderGreen')!.judgeCalls], [0, 1])
+  assert.equal(summary.unreachedCalls, 1)
+  assert.equal(summary.taggedTogether, 0, 'a second question does not make a hook call look as if it ran together')
+  const acceptance = taskRow(summary, A)!
+  assert.deepEqual([acceptance.evaluations, acceptance.judgedPasses, acceptance.notDecided, acceptance.judgeCalls], [2, 1, 1, 1])
+  assert.equal(summary.judgeCalls, 2)
+})
