@@ -676,13 +676,15 @@ function processGone(pid) {
  * Removes the scratch copies beside `config` that an earlier wrapper,
  * killed or signalled during its check, left behind: exactly
  * `.probity-config-check-<pid><the config's extension>`, for a pid
- * that is not this process and no longer running. The check installs
- * no signal listener of its own, since one would keep a config that
- * loops synchronously from being ended by a signal.
+ * that is not this process and no longer running. An entry it cannot
+ * remove (a directory of that name, say) is left: a throw here would
+ * keep every later check from running. The check installs no signal
+ * listener of its own, since one would keep a config that loops
+ * synchronously from being ended by a signal.
  */
 function removeStaleCopies(config) {
   const ext = extname(config).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const pattern = new RegExp(`^\\.probity-config-check-(\\d+)${ext}$`)
+  const pattern = new RegExp(`^\\.probity-config-check-([1-9]\\d*)${ext}$`)
   const dir = dirname(config)
   let names
   try {
@@ -693,7 +695,11 @@ function removeStaleCopies(config) {
   for (const name of names) {
     const pid = pattern.exec(name)?.[1]
     if (pid === undefined || Number(pid) === process.pid || !processGone(Number(pid))) continue
-    rmSync(join(dir, name), { force: true })
+    try {
+      rmSync(join(dir, name), { force: true })
+    } catch {
+      // Not removable: leave it and go on to the check.
+    }
   }
 }
 
