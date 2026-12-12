@@ -1125,9 +1125,12 @@ test('the stale-copy sweep leaves a live process\'s copy and files with similar 
   const dead = spawnSync(process.execPath, ['-e', '']).pid
   const kept = [
     `.probity-config-check-${process.pid}.mjs`,
+    // Pid 1 runs as another user: signalling it is refused, which is not "gone".
+    '.probity-config-check-1.mjs',
     `.probity-config-check-${dead}.mjs.bak`,
     `.probity-config-check-${dead}-1.mjs`,
     `.probity-config-check-x${dead}.mjs`,
+    `.probity-config-check-0x${dead.toString(16)}.mjs`,
     `.probity-config-check-${dead}.ts`,
     '.probity-config-check-.mjs',
     `probity-config-check-${dead}.mjs`,
