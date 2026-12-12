@@ -329,6 +329,7 @@ function existingFileInsertionFailure(
   napi: AstGrepModule,
   after: string,
   insertion: Insertion,
+  placements: Insertion[],
   addedTest: AstGrepNode,
   beforeTests: string[],
   patterns: unknown[],
@@ -349,7 +350,8 @@ function existingFileInsertionFailure(
   // The insertion may still be a whole new test class; report what the
   // first class matching it lacked.
   let failure: KotlinFastPathDeclineReason | undefined
-  for (const node of root.findAll({ rule: { kind: 'class_declaration' } })) {
+  const classes = root.findAll({ rule: { kind: 'class_declaration' } })
+  for (const node of classes) {
     if (node.text().trim() !== trimmed) continue
     const name = nodeName(node)
     if (name && priorIdentifiers.has(name)) {
@@ -370,7 +372,14 @@ function existingFileInsertionFailure(
     }
     failure ??= 'new-test-class-extra-members'
   }
-  return failure ?? 'insertion-has-other-code'
+  if (failure) return failure
+  // The same text placed another way can be a whole class: a class added
+  // above another ends with the `class ` that follows it, so the first
+  // placement starts inside its own header.
+  const classTexts = classes.map((node) => node.text().trim())
+  return placements.some((other) => classTexts.includes(other.text.trim()))
+    ? 'new-class-placement-ambiguous'
+    : 'insertion-has-other-code'
 }
 
 function newTestFileFailure(
@@ -587,8 +596,9 @@ export const KOTLIN_FAST_PATH_DECLINE_REASONS = [
   'test-class-disabled',
   'new-file-not-one-class',
   'new-file-extra-functions',
-  'insertion-has-other-code',
   'new-test-class-extra-members',
+  'new-class-placement-ambiguous',
+  'insertion-has-other-code',
 ] as const
 
 export type KotlinFastPathDeclineReason = (typeof KOTLIN_FAST_PATH_DECLINE_REASONS)[number]
@@ -763,6 +773,7 @@ export function withKotlinFastPath(
                 napi,
                 action.content,
                 insertion,
+                placements,
                 added,
                 beforeTests,
                 patterns,

@@ -139,12 +139,18 @@ const DECLINES: { reason: string; after: string; previous?: Before | string }[] 
     after: `import kotlin.test.Test\n\nclass NewTest {${addedTest}\n  private fun helper() = 1\n}\n`,
   },
   {
-    reason: 'insertion-has-other-code',
-    after: insertInClass(before, `\n  private val expected = true\n${addedTest}`),
-  },
-  {
     reason: 'new-test-class-extra-members',
     after: `${before}\nclass AddedTest {${addedTest}\n  private fun helper() = 1\n}\n`,
+  },
+  {
+    // The inserted text ends with the `class ` that follows it, so the
+    // first way to place it starts inside the new class's header.
+    reason: 'new-class-placement-ambiguous',
+    after: before.replace('class ExampleTest {', `class AddedTest {${addedTest}}\n\nclass ExampleTest {`),
+  },
+  {
+    reason: 'insertion-has-other-code',
+    after: insertInClass(before, `\n  private val expected = true\n${addedTest}`),
   },
 ]
 
@@ -184,6 +190,13 @@ test('a new test file that takes the fast path carries no decline note', async (
     `import kotlin.test.Test\n\nclass NewTest {${addedTest}}\n`,
     { kind: 'absent' },
   )
+
+  assert.equal(calls, 0)
+  assert.deepEqual(noteKinds(result), ['fast-path'])
+})
+
+test('a whole new test class added to an existing file takes the fast path', async () => {
+  const { result, calls } = await run(`${before}\nclass AddedTest {${addedTest}}\n`)
 
   assert.equal(calls, 0)
   assert.deepEqual(noteKinds(result), ['fast-path'])
@@ -233,6 +246,9 @@ test('the fast-path-unavailable cases carry no decline note', async () => {
   assert.deepEqual(declineNotes(failing), [])
 })
 
+// In the presets `concurrentJudges` wraps the whole chain, so its
+// `started-early` note comes after the decline note; here it stands in
+// for any note the wrapped rule returns.
 test('notes already on the judge pass are kept, with the decline note last', async () => {
   const { result } = await run(
     insertInClass(before, addedTest + addedTest.replace('added', 'another')),
