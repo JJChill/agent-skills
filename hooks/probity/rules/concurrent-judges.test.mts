@@ -1,0 +1,435 @@
+// The judges of one write, run at the same time instead of one after
+// another (issue #265), with the engine's verdict unchanged.
+import assert from 'node:assert/strict'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import test from 'node:test'
+
+import type { Action, Rule, RuleContext, RuleEntry, RuleResult } from '@nizos/probity'
+
+import { kmpRuleEntries } from '../presets/kmp.ts'
+import { kotlinRuleEntries } from '../presets/kotlin.ts'
+import {
+  CONCURRENT_JUDGE_TASKS,
+  STARTED_EARLY_NOTE,
+  concurrentJudges,
+  concurrentRole,
+  judgeCancelSignal,
+  whenReached,
+} from './concurrent-judges.ts'
+import { taskOf } from './judge-task.ts'
+import { judgeChain, kiroJudge } from './kiro-judge.ts'
+import { anchorEntries } from './scoping.ts'
+
+// Probity's own engine, which the package does not export.
+type Outcome = {
+  decision: { kind: 'allow' } | { kind: 'block'; reason: string }
+  trace: { kind: string; rule: string; result?: RuleResult; reason?: string }[]
+}
+const engineUrl = new URL('./engine.js', pathToFileURL(createRequire(import.meta.url).resolve('@nizos/probity')))
+const { evaluate: engineEvaluate } = (await import(engineUrl.href)) as {
+  evaluate: (action: Action, entries: readonly RuleEntry[], ctx?: RuleContext) => Promise<Outcome>
+}
+// As Probity loads a config: block globs anchored at the config's directory.
+const evaluate = (action: Action, entries: readonly RuleEntry[], ctx?: RuleContext) =>
+  engineEvaluate(action, anchorEntries(entries, ROOT), ctx)
+
+const ROOT = '/repo'
+const write = (path = `${ROOT}/src/Main.kt`): Action => ({ kind: 'write', path, content: 'x' })
+
+// A clock the test advances: a rule that "takes 30 ms" resolves when
+// the clock reaches 30, so timings are exact and no test sleeps.
+function virtualClock() {
+  let now = 0
+  const timers: { at: number; fire: () => void }[] = []
+  return {
+    now: () => now,
+    sleep: (ms: number) => new Promise<void>((fire) => timers.push({ at: now + ms, fire })),
+    async run<T>(work: Promise<T>): Promise<T> {
+      let done = false
+      work.then(() => (done = true), () => (done = true))
+      for (let idle = 0; !done; ) {
+        await new Promise((resolve) => setImmediate(resolve))
+        if (done) break
+        timers.sort((a, b) => a.at - b.at)
+        const next = timers.shift()
+        if (next) {
+          now = next.at
+          next.fire()
+          idle = 0
+        } else if (++idle > 50) throw new Error('nothing left to run, but the work has not finished')
+      }
+      return work
+    },
+  }
+}
+
+type Log = { started: string[]; finished: string[]; aborted: string[]; running: number; most: number }
+const newLog = (): Log => ({ started: [], finished: [], aborted: [], running: 0, most: 0 })
+
+// A judged rule named after a task the wrapper manages.
+function judged(
+  name: string,
+  ms: number,
+  clock: ReturnType<typeof virtualClock>,
+  log: Log,
+  outcome: RuleResult | 'throw' | 'off-contract' = { kind: 'pass' },
+): Rule {
+  const rule = async () => {
+    log.started.push(name)
+    log.running++
+    log.most = Math.max(log.most, log.running)
+    judgeCancelSignal()?.addEventListener('abort', () => log.aborted.push(name))
+    try {
+      await clock.sleep(ms)
+    } finally {
+      log.running--
+      log.finished.push(name)
+    }
+    if (outcome === 'throw') throw new Error(`${name} broke`)
+    if (outcome === 'off-contract') return { kind: 'maybe' } as unknown as RuleResult
+    return outcome
+  }
+  Object.defineProperty(rule, 'name', { value: name })
+  return rule
+}
+
+function screen(name: string, log: Log, outcome: RuleResult = { kind: 'pass' }): Rule {
+  const rule = () => {
+    log.started.push(name)
+    return outcome
+  }
+  Object.defineProperty(rule, 'name', { value: name })
+  return rule
+}
+
+const deny = (reason: string): RuleResult => ({ kind: 'violation', reason })
+const TASKS = ['judgeA', 'judgeB', 'judgeC']
+
+// The engine's outcome with the wrapper off and on, and how long each waited.
+async function bothWays(build: (clock: ReturnType<typeof virtualClock>, log: Log) => RuleEntry[], limit?: number) {
+  const offClock = virtualClock()
+  const offLog = newLog()
+  const off = await offClock.run(evaluate(write(), build(offClock, offLog)))
+  const onClock = virtualClock()
+  const onLog = newLog()
+  const entries = concurrentJudges(build(onClock, onLog), { tasks: TASKS, root: ROOT, limit })
+  const on = await onClock.run(evaluate(write(), entries))
+  return { off, on, offMs: offClock.now(), onMs: onClock.now(), offLog, onLog }
+}
+
+// The trace without the started-early note, which is the one thing the option adds.
+const withoutNote = (outcome: Outcome) =>
+  outcome.trace.map((entry) => {
+    if (entry.result?.kind !== 'pass') return entry
+    const notes = (entry.result.notes ?? []).filter((note) => note.kind !== STARTED_EARLY_NOTE)
+    const { notes: _, ...rest } = entry.result
+    return { ...entry, result: notes.length ? { ...rest, notes } : rest, durationMs: 0 }
+  })
+const comparable = (outcome: Outcome) => ({
+  decision: outcome.decision,
+  trace: withoutNote(outcome).map((entry) => ({ ...entry, durationMs: 0 })),
+})
+
+test('three slow judges: the engine waits about as long as the slowest, and all start before the first ends', async () => {
+  const { off, on, offMs, onMs, onLog } = await bothWays((clock, log) => [
+    { files: ['src/**'], rules: [judged('judgeA', 30, clock, log)] },
+    { files: ['src/**'], rules: [judged('judgeB', 50, clock, log)] },
+    { files: ['src/**'], rules: [judged('judgeC', 40, clock, log)] },
+  ])
+  assert.equal(offMs, 120)
+  assert.equal(onMs, 50)
+  assert.deepEqual(onLog.started, ['judgeA', 'judgeB', 'judgeC'])
+  assert.equal(onLog.most, 3, 'all three were running at once')
+  assert.deepEqual(comparable(on), comparable(off))
+  assert.deepEqual(
+    on.trace.map((entry) => entry.result?.kind === 'pass' && entry.result.notes?.map((note) => note.kind)),
+    [undefined, [STARTED_EARLY_NOTE], [STARTED_EARLY_NOTE]],
+    'only the rules started before the engine reached them carry the note',
+  )
+})
+
+const scenarios: [string, (RuleResult | 'throw' | 'off-contract')[]][] = [
+  ['all pass', [{ kind: 'pass' }, { kind: 'pass' }, { kind: 'pass' }]],
+  ['the first denies', [deny('A says no'), { kind: 'pass' }, { kind: 'pass' }]],
+  // The later judge finishes first: the engine must still report the middle one.
+  ['the middle denies while a later one would also deny', [{ kind: 'pass' }, deny('B says no'), deny('C says no')]],
+  ['the last denies', [{ kind: 'pass' }, { kind: 'pass' }, deny('C says no')]],
+  ['a rule throws', [{ kind: 'pass' }, 'throw', { kind: 'pass' }]],
+  ['a rule returns something off the contract', [{ kind: 'pass' }, 'off-contract', deny('C says no')]],
+]
+for (const [title, outcomes] of scenarios) {
+  test(`same decision, reason, violator and trace order with the option on and off: ${title}`, async () => {
+    const { off, on } = await bothWays((clock, log) => [
+      { files: ['src/**'], rules: [judged('judgeA', 30, clock, log, outcomes[0])] },
+      { files: ['src/**'], rules: [judged('judgeB', 50, clock, log, outcomes[1])] },
+      { files: ['src/**'], rules: [judged('judgeC', 10, clock, log, outcomes[2])] },
+    ])
+    assert.deepEqual(comparable(on), comparable(off))
+  })
+}
+
+test('a deterministic rule before the first managed rule denies: no managed rule is started', async () => {
+  const clock = virtualClock()
+  const log = newLog()
+  const entries = concurrentJudges(
+    [
+      { files: ['src/**'], rules: [screen('wall', log, deny('wall says no'))] },
+      { files: ['src/**'], rules: [judged('judgeA', 30, clock, log)] },
+      { files: ['src/**'], rules: [judged('judgeB', 30, clock, log)] },
+    ],
+    { tasks: TASKS, root: ROOT },
+  )
+  const outcome = await clock.run(evaluate(write(), entries))
+  assert.deepEqual(outcome.decision, { kind: 'block', reason: 'wall says no' })
+  assert.deepEqual(log.started, ['wall'])
+})
+
+test('a deterministic rule between two managed rules denies: its violation is reported and the later early call is cancelled', async () => {
+  const clock = virtualClock()
+  const log = newLog()
+  const entries = concurrentJudges(
+    [
+      { files: ['src/**'], rules: [judged('judgeA', 30, clock, log)] },
+      { files: ['src/**'], rules: [screen('between', log, deny('between says no'))] },
+      { files: ['src/**'], rules: [judged('judgeB', 100, clock, log, deny('B says no'))] },
+    ],
+    { tasks: TASKS, root: ROOT },
+  )
+  const outcome = await clock.run(evaluate(write(), entries))
+  assert.deepEqual(outcome.decision, { kind: 'block', reason: 'between says no' })
+  assert.equal(outcome.trace.at(-1)?.rule, 'between')
+  assert.deepEqual(log.aborted, ['judgeB'])
+})
+
+test('a rule whose block does not match the write is not started', async () => {
+  const clock = virtualClock()
+  const log = newLog()
+  const entries = concurrentJudges(
+    [
+      { files: ['src/**'], rules: [judged('judgeA', 30, clock, log)] },
+      { files: ['docs/**'], rules: [judged('judgeB', 30, clock, log)] },
+      { files: ['src/**', '!src/Main.kt'], rules: [judged('judgeC', 30, clock, log)] },
+      // Anchored at the root, as Probity's loadConfig anchors it: it matches.
+      { files: ['src/*.kt'], rules: [judged('judgeC', 30, clock, log)] },
+    ],
+    { tasks: TASKS, root: ROOT },
+  )
+  await clock.run(evaluate(write(), entries))
+  assert.deepEqual(log.started, ['judgeA', 'judgeC'])
+})
+
+test('an early call that rejects, for a rule the engine never reaches, is no unhandled rejection', async () => {
+  const unhandled: unknown[] = []
+  const listener = (reason: unknown) => unhandled.push(reason)
+  process.on('unhandledRejection', listener)
+  try {
+    const clock = virtualClock()
+    const log = newLog()
+    const entries = concurrentJudges(
+      [
+        { files: ['src/**'], rules: [judged('judgeA', 30, clock, log, deny('A says no'))] },
+        { files: ['src/**'], rules: [judged('judgeB', 5, clock, log, 'throw')] },
+      ],
+      { tasks: TASKS, root: ROOT },
+    )
+    const outcome = await clock.run(evaluate(write(), entries))
+    assert.deepEqual(outcome.decision, { kind: 'block', reason: 'A says no' })
+    assert.deepEqual(log.finished, ['judgeB', 'judgeA'], 'the rejection happened before the deny')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.deepEqual(unhandled, [])
+  } finally {
+    process.off('unhandledRejection', listener)
+  }
+})
+
+test('after a deny, every early call still running is cancelled', async () => {
+  const clock = virtualClock()
+  const log = newLog()
+  const entries = concurrentJudges(
+    [
+      { files: ['src/**'], rules: [judged('judgeA', 10, clock, log, deny('A says no'))] },
+      { files: ['src/**'], rules: [judged('judgeB', 100, clock, log)] },
+      { files: ['src/**'], rules: [judged('judgeC', 100, clock, log)] },
+    ],
+    { tasks: TASKS, root: ROOT },
+  )
+  await clock.run(evaluate(write(), entries))
+  assert.deepEqual(log.aborted, ['judgeB', 'judgeC'])
+})
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+test('a cancelled kiro-cli run leaves no live process and no judge state', { skip: process.platform === 'win32' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'concurrent-judges-'))
+  const pids = join(dir, 'pids')
+  // A stand-in for kiro-cli that starts a grandchild and answers late.
+  const fake = join(dir, 'fake-judge')
+  writeFileSync(fake, `#!/bin/sh\nsleep 30 &\necho "$$ $!" > '${pids}'\nwait\n`)
+  chmodSync(fake, 0o755)
+  const stateFile = join(dir, 'judge-chain.json')
+  const status = join(dir, 'status.jsonl')
+  const savedDeadline = process.env.PROBITY_HOOK_DEADLINE_MS
+  const savedStatus = process.env.PROBITY_JUDGE_STATUS
+  delete process.env.PROBITY_HOOK_DEADLINE_MS
+  process.env.PROBITY_JUDGE_STATUS = status
+  try {
+    const agent = judgeChain([kiroJudge({ command: fake, cwd: join(dir, 'cwd'), timeoutMs: 20_000 })], { stateFile })
+    const askJudge: Rule = async function judgeB(_action, ctx) {
+      const verdict = await ctx!.agent!.reason('PROMPT')
+      return verdict.kind === 'pass' ? { kind: 'pass' } : { kind: 'violation', reason: verdict.reason }
+    }
+    const denyOnceStarted: Rule = async function judgeA() {
+      for (let i = 0; i < 200 && !existsSync(pids); i++) await new Promise((resolve) => setTimeout(resolve, 10))
+      return deny('A says no')
+    }
+    const entries = concurrentJudges(
+      [
+        { files: ['src/**'], rules: [denyOnceStarted] },
+        { files: ['src/**'], rules: [askJudge] },
+      ],
+      { tasks: TASKS, root: ROOT },
+    )
+    const outcome = await evaluate(write(), entries, { agent })
+    assert.deepEqual(outcome.decision, { kind: 'block', reason: 'A says no' })
+    const [shell, sleeper] = readFileSync(pids, 'utf8').trim().split(' ').map(Number)
+    for (let i = 0; i < 100 && (alive(shell!) || alive(sleeper!)); i++) await new Promise((resolve) => setTimeout(resolve, 10))
+    assert.equal(alive(shell!), false, 'the stand-in is gone')
+    assert.equal(alive(sleeper!), false, 'the process it started is gone')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(existsSync(stateFile), false, 'no judge-unavailable state was written')
+    assert.doesNotMatch(readFileSync(status, 'utf8'), /"event":"answer"/, 'no answer was recorded')
+  } finally {
+    if (savedDeadline === undefined) delete process.env.PROBITY_HOOK_DEADLINE_MS
+    else process.env.PROBITY_HOOK_DEADLINE_MS = savedDeadline
+    if (savedStatus === undefined) delete process.env.PROBITY_JUDGE_STATUS
+    else process.env.PROBITY_JUDGE_STATUS = savedStatus
+  }
+})
+
+test('a state write in an early call waits until the engine reaches the rule, and is dropped if it never does', async () => {
+  const clock = virtualClock()
+  const writes: string[] = []
+  const recording = (name: string, ms: number, outcome: RuleResult): Rule => {
+    const rule = async () => {
+      await clock.sleep(ms)
+      whenReached(() => writes.push(name))
+      return outcome
+    }
+    Object.defineProperty(rule, 'name', { value: name })
+    return rule
+  }
+  const entries = (outcomeA: RuleResult) =>
+    concurrentJudges(
+      [
+        { files: ['src/**'], rules: [recording('judgeA', 30, outcomeA)] },
+        { files: ['src/**'], rules: [recording('judgeB', 10, { kind: 'pass' })] },
+      ],
+      { tasks: TASKS, root: ROOT },
+    )
+  await clock.run(evaluate(write(), entries({ kind: 'pass' })))
+  assert.deepEqual(writes, ['judgeA', 'judgeB'], 'in preset order, as serially')
+  writes.length = 0
+  await clock.run(evaluate(write(), entries(deny('A says no'))))
+  assert.deepEqual(writes, ['judgeA'])
+})
+
+test('with a limit of 1 the calls run one at a time and the results are the same', async () => {
+  const build = (clock: ReturnType<typeof virtualClock>, log: Log): RuleEntry[] => [
+    { files: ['src/**'], rules: [judged('judgeA', 30, clock, log)] },
+    { files: ['src/**'], rules: [judged('judgeB', 50, clock, log, deny('B says no'))] },
+    { files: ['src/**'], rules: [judged('judgeC', 40, clock, log)] },
+  ]
+  const { off, on, onLog } = await bothWays(build, 1)
+  assert.equal(onLog.most, 1)
+  assert.deepEqual(onLog.started, ['judgeA', 'judgeB'], 'judgeC was queued, then dropped by the deny')
+  assert.deepEqual(comparable(on), comparable(off))
+  const two = await bothWays(build, 2)
+  assert.equal(two.onLog.most, 2)
+})
+
+test('a rule outside the managed tasks is never started early', async () => {
+  const clock = virtualClock()
+  const log = newLog()
+  const entries = concurrentJudges(
+    [
+      { files: ['src/**'], rules: [judged('judgeA', 30, clock, log)] },
+      { files: ['src/**'], rules: [judged('serialJudge', 10, clock, log)] },
+      { files: ['src/**'], rules: [judged('judgeB', 10, clock, log)] },
+    ],
+    { tasks: TASKS, root: ROOT },
+  )
+  await clock.run(evaluate(write(), entries))
+  assert.deepEqual(log.started, ['judgeA', 'judgeB', 'serialJudge'])
+})
+
+test('commands run every rule as before', async () => {
+  const clock = virtualClock()
+  const log = newLog()
+  const entries = concurrentJudges(
+    [
+      { files: ['src/**'], rules: [judged('judgeA', 30, clock, log)] },
+      { files: ['src/**'], rules: [judged('judgeB', 30, clock, log)] },
+    ],
+    { tasks: TASKS, root: ROOT },
+  )
+  await clock.run(evaluate({ kind: 'command', command: 'ls' }, entries))
+  assert.equal(log.most, 1)
+})
+
+const OPT_INS = {
+  drivingAdapterGlobs: ['**/ui/**'],
+  vendorAdapterGlobs: ['**/adapter/Vendor*.kt'],
+  dslIsolationGlobs: ['**/acceptance/**/*Dsl.kt'],
+}
+
+function shape(entries: readonly RuleEntry[]) {
+  return entries.map((entry) =>
+    typeof entry === 'function' ? entry.name : { files: entry.files, rules: entry.rules.map((rule) => rule.name) },
+  )
+}
+const roles = (entries: readonly RuleEntry[]) =>
+  entries.flatMap((entry) => (typeof entry === 'function' ? [entry] : entry.rules)).map((rule) => [taskOf(rule.name), concurrentRole(rule)])
+
+for (const [preset, build] of [
+  ['kmp', kmpRuleEntries],
+  ['kotlin', kotlinRuleEntries],
+] as const) {
+  test(`${preset} preset: off by default, and off leaves every rule as it was`, () => {
+    for (const entries of [build(ROOT, OPT_INS), build(ROOT, { ...OPT_INS, concurrentJudges: false })]) {
+      assert.deepEqual(roles(entries).filter(([, role]) => role !== undefined), [])
+    }
+    assert.deepEqual(shape(build(ROOT, { ...OPT_INS, concurrentJudges: true })), shape(build(ROOT, OPT_INS)))
+  })
+
+  test(`${preset} preset: with the option on, the judged rules start early and the screens stay serial`, () => {
+    const all = roles(build(ROOT, { ...OPT_INS, concurrentJudges: true }))
+    const early = all.filter(([, role]) => role === 'managed').map(([task]) => task)
+    const judgedTasks =
+      preset === 'kmp'
+        ? ['enforceThinDrivingAdapter', 'enforceForwardingOnlyAdapter', 'enforceTdd', 'enforcePortsBoundary',
+           'enforceAdapterObservability', 'enforceAcceptanceLanguage', 'enforceTestIsolation', 'enforceScenarioFidelity']
+        : ['enforceThinDrivingAdapter', 'enforceForwardingOnlyAdapter', 'enforceTdd', 'enforcePortsBoundary',
+           'enforceAdapterObservability', 'enforceAcceptanceLanguage', 'enforceTestIsolation']
+    assert.deepEqual(early, judgedTasks)
+    assert.ok(early.every((task) => CONCURRENT_JUDGE_TASKS.includes(task!)))
+    const firstJudged = all.findIndex(([, role]) => role === 'managed')
+    assert.deepEqual(all.slice(0, firstJudged).map(([, role]) => role), all.slice(0, firstJudged).map(() => undefined),
+      'the screens before the first judge are the preset\'s own rules')
+  })
+}
+
+test('the limit must be a whole number of at least 1', () => {
+  assert.throws(() => concurrentJudges([], { tasks: TASKS, limit: 0 }), /limit/)
+  assert.throws(() => concurrentJudges([], { tasks: TASKS, limit: 1.5 }), /limit/)
+})

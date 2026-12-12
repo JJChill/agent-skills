@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url'
 
 import type { Agent, Verdict } from '@nizos/probity'
 
+import { judgeCancelSignal, whenReached } from './concurrent-judges.js'
 import { isJudgeUnavailable } from './gates.js'
 
 /**
@@ -138,7 +139,7 @@ function isDeadlineLimited(verdict: Verdict): boolean {
 export type KiroRun = (
   command: string,
   args: string[],
-  options: { cwd: string; input: string; timeoutMs: number },
+  options: { cwd: string; input: string; timeoutMs: number; signal?: AbortSignal },
 ) => Promise<KiroRunResult>
 
 export type KiroJudgeOptions = {
@@ -247,7 +248,10 @@ export function kiroJudge(options: KiroJudgeOptions = {}): NamedJudge {
           meta({ deadlineLimited: true }),
         )
       }
-      const result = await run(command, args, { cwd, input: prompt, timeoutMs: limit })
+      const signal = judgeCancelSignal()
+      const result = await run(command, args, { cwd, input: prompt, timeoutMs: limit, ...(signal && { signal }) })
+      // A cancelled call answers nothing, so nothing records it as unavailable.
+      if (signal?.aborted) throw signal.reason
       if (result.error) {
         const cause =
           result.error.code === 'ENOENT'
@@ -282,7 +286,10 @@ function writeJudgeAgent(cwd: string): void {
   }
   if (current === KIRO_JUDGE_AGENT_CONFIG) return
   mkdirSync(dir, { recursive: true })
-  writeFileSync(file, KIRO_JUDGE_AGENT_CONFIG)
+  // Renamed into place, so a kiro-cli another process starts never reads it half written.
+  const scratch = `${file}.${process.pid}`
+  writeFileSync(scratch, KIRO_JUDGE_AGENT_CONFIG)
+  renameSync(scratch, file)
 }
 
 // kiro-cli runs in their own process groups. If the process running
@@ -319,7 +326,7 @@ function isCompleteVerdict(stdout: string): boolean {
   return text !== '' && !/^(could not parse verdict|validator returned unexpected shape)/.test(parseVerdict(text).reason)
 }
 
-const spawnKiro: KiroRun = (command, args, { cwd, input, timeoutMs }) =>
+const spawnKiro: KiroRun = (command, args, { cwd, input, timeoutMs, signal }) =>
   new Promise((resolve) => {
     // Its own process group, so a timeout can stop kiro-cli and the
     // processes it starts, which otherwise hold the output pipes open.
@@ -339,20 +346,27 @@ const spawnKiro: KiroRun = (command, args, { cwd, input, timeoutMs }) =>
       settled = true
       clearTimeout(timer)
       clearTimeout(settle)
+      signal?.removeEventListener('abort', cancel)
       untrack(child)
       resolve(result)
     }
     // Stop the run and answer now: waiting for the pipes to close can
     // take as long as the run itself.
-    const stop = (result: Omit<KiroRunResult, 'stdout' | 'stderr'>) => {
-      killRun(child, 'SIGTERM')
-      setTimeout(() => killRun(child, 'SIGKILL'), 2_000).unref()
+    const stop = (result: Omit<KiroRunResult, 'stdout' | 'stderr'>, kill: NodeJS.Signals = 'SIGTERM') => {
+      killRun(child, kill)
+      if (kill !== 'SIGKILL') setTimeout(() => killRun(child, 'SIGKILL'), 2_000).unref()
       child.stdout?.destroy()
       child.stderr?.destroy()
       child.unref()
       finish({ ...result, stdout, stderr })
     }
+    // A cancel can come at process exit, when no later timer would run.
+    function cancel() {
+      stop({ exitCode: null, timedOut: false }, 'SIGKILL')
+    }
     const timer = setTimeout(() => stop({ exitCode: null, timedOut: true }), timeoutMs)
+    if (signal?.aborted) cancel()
+    else signal?.addEventListener('abort', cancel, { once: true })
     child.stdout?.on('data', (chunk: Buffer) => {
       if (stdout.length < OUTPUT_LIMIT) stdout += chunk.toString('utf8')
       // kiro-cli can keep running for many seconds after it has answered
@@ -557,7 +571,10 @@ export function claudeJudge(options: ClaudeJudgeOptions = {}): NamedJudge {
             : `Claude judge unavailable: cannot load Probity's Claude Code judge (${message(error)})`,
         }
       }
-      return agent.reason(prompt)
+      const verdict = await agent.reason(prompt)
+      const signal = judgeCancelSignal()
+      if (signal?.aborted) throw signal.reason
+      return verdict
     }),
   }
 }
@@ -576,11 +593,22 @@ async function loadClaudeCodeAgent({ model, query, executable }: ClaudeJudgeOpti
     query ??
     ((await import(pathToFileURL(createRequire(index).resolve('@anthropic-ai/claude-agent-sdk')).href)) as { query: ClaudeQuery }).query
   return module.claudeCode({
-    queryFn: (args) =>
-      sdkQuery({
+    queryFn: (args) => {
+      // The SDK stops its Claude Code process when a call started early is cancelled.
+      const signal = judgeCancelSignal()
+      const abortController = signal && new AbortController()
+      if (signal?.aborted) abortController!.abort()
+      else signal?.addEventListener('abort', () => abortController!.abort(), { once: true })
+      return sdkQuery({
         ...args,
-        options: { ...args.options, ...(model && { model }), ...(binary && { pathToClaudeCodeExecutable: binary }) },
-      }),
+        options: {
+          ...args.options,
+          ...(model && { model }),
+          ...(binary && { pathToClaudeCodeExecutable: binary }),
+          ...(abortController && { abortController }),
+        },
+      })
+    },
   })
 }
 
@@ -673,17 +701,21 @@ export function judgeChain(judges: readonly NamedJudge[], options: JudgeChainOpt
           continue
         }
         const verdict = await judge.reason(prompt)
+        const signal = judgeCancelSignal()
+        if (signal?.aborted) throw signal.reason
         if (verdict.kind === 'pass' || !isJudgeUnavailable(verdict.reason)) {
           unavailableUntil.delete(index)
-          if (name) writeUnavailable(stateFile!, name, undefined)
+          if (name) whenReached(() => writeUnavailable(stateFile!, name, undefined))
           return fallbackFrom.length ? { ...verdict, meta: { ...verdict.meta, fallbackFrom } } : verdict
         }
         fallbackFrom.push({ judge: label, reason: verdict.reason })
         // A judge cut short by the hook's deadline isn't known to be down,
         // so later verdicts still ask it.
         if (!isDeadlineLimited(verdict)) {
-          unavailableUntil.set(index, Date.now() + skipMs)
-          if (name) writeUnavailable(stateFile!, name, Date.now() + skipMs)
+          const until = Date.now() + skipMs
+          unavailableUntil.set(index, until)
+          // Kept back until the engine reaches the rule, so a call it never wanted leaves no state.
+          if (name) whenReached(() => writeUnavailable(stateFile!, name, until))
         }
         failures.push(verdict)
       }
