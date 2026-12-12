@@ -13,6 +13,7 @@ const TSX = join(HERE, '..', 'node_modules', '.bin', 'tsx')
 // One unit is 0.01 hours, so every figure below reads as a round number.
 const U = 36_000
 const KIRO = { judge: 'kiro', model: 'claude-sonnet-4.5', effort: 'high' }
+const TASK = (task) => ({ ...KIRO, task })
 const DENY = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Probity: no' } }
 const REQUEST = { tool_name: 'Edit', session_id: 's1', tool_input: { file_path: '/repo/src/A.kt', old_string: 'a', new_string: 'b' } }
 
@@ -55,14 +56,14 @@ const LOG = [
       call(5, { kind: 'violation', reason: 'Kiro judge unavailable: no answer within 5 s' }, { ...KIRO, deadlineLimited: true }),
     ]),
   ], { response: DENY }),
-  // Started together: the second call is listed under the rule the engine waited for.
+  // Started together: each call names its task, wherever the log filed it.
   hook('2026-01-13T10:00:00.000Z', [
-    rule('enforceTdd', PASS, 25, [call(25), call(12)]),
+    rule('enforceTdd', PASS, 25, [call(25, PASS, TASK('enforceTdd')), call(12, PASS, TASK('enforceAcceptanceLanguage'))]),
     rule('enforceAcceptanceLanguage', early(12), 0),
     rule('mechanicalEditFastPath(enforcePortsBoundary)', early(0, { kind: 'mechanical-edit' }), 0),
   ]),
   hook('2026-01-13T11:00:00.000Z', [
-    rule('enforceTdd', PASS, 8, [call(8), call(6, { kind: 'violation', reason: 'drift' })]),
+    rule('enforceTdd', PASS, 8, [call(8, PASS, TASK('enforceTdd')), call(6, { kind: 'violation', reason: 'drift' }, TASK('enforceAcceptanceLanguage'))]),
     rule('enforceAcceptanceLanguage', { kind: 'violation', reason: 'Wording drifts.' }, 0),
   ], { response: DENY }),
   // Serial, three judges, no judge label.
@@ -70,6 +71,11 @@ const LOG = [
     rule('enforceTdd', PASS, 1, [call(1, PASS, null)]),
     rule('enforceAcceptanceLanguage', PASS, 2, [call(2, PASS, null)]),
     rule('enforceScenarioFidelity', PASS, 3, [call(3, PASS, null)]),
+  ]),
+  // Started together, logged before verdicts named their task.
+  hook('2026-01-14T11:00:00.000Z', [
+    rule('enforceTdd', PASS, 10, [call(10), call(4)]),
+    rule('enforceAcceptanceLanguage', early(4), 0),
   ]),
 ].join('\n') + '\n'
 
@@ -86,25 +92,30 @@ const row = (stdout, first) => stdout.split('\n').find((line) => line.trim().sta
 test('totals count hook calls, skipped lines, judge calls, judge hours and denies', (t) => {
   const res = report(t, LOG)
   assert.equal(res.status, 0, res.stderr)
-  assert.match(res.stdout, /^Period: 2026-01-05T10:00:00\.000Z to 2026-01-14T10:00:00\.000Z$/m)
-  assert.match(res.stdout, /^Hook calls read: 8; lines skipped: 4 \(1 from the Kiro shim's own log, which has no rule trace\)$/m)
-  assert.match(res.stdout, /^Hook calls that asked a judge: 7; judge calls: 12; judge hours: 1\.62; hook calls denied: 3$/m)
+  assert.match(res.stdout, /^Period: 2026-01-05T10:00:00\.000Z to 2026-01-14T11:00:00\.000Z$/m)
+  assert.match(res.stdout, /^Hook calls read: 9; lines skipped: 4 \(1 from the Kiro shim's own log, which has no rule trace\)$/m)
+  assert.match(res.stdout, /^Hook calls that asked a judge: 8; judge calls: 14; judge hours: 1\.76; hook calls denied: 3$/m)
 })
 
-test('the task table reduces wrapper chains to their task and splits policy from infrastructure denies', (t) => {
+test('the task table reduces wrapper chains to their task and splits every evaluation into one column', (t) => {
   const res = report(t, LOG)
   assert.equal(res.status, 0, res.stderr)
-  assert.deepEqual(row(res.stdout, 'enforceTdd'), ['enforceTdd', '8', '1', '5', '1', '1', '7', '1.29', '720.0', '1440.0', '71.4%'])
-  assert.deepEqual(row(res.stdout, 'enforceAcceptanceLanguage'), ['enforceAcceptanceLanguage', '4', '0', '3', '1', '0', '4', '0.24', '360.0', '432.0', '75.0%'])
-  assert.deepEqual(row(res.stdout, 'enforcePortsBoundary'), ['enforcePortsBoundary', '1', '1', '0', '0', '0', '0', '0.00', '-', '-', '-'])
-  assert.deepEqual(row(res.stdout, 'enforceScenarioFidelity'), ['enforceScenarioFidelity', '1', '0', '1', '0', '0', '1', '0.03', '108.0', '108.0', '100.0%'])
+  assert.match(res.stdout, /^ {2}task +evals +skipped +not decided +judged pass +deny no judge +deny policy +deny infra +calls +hours +p50 s +p90 s +pass rate$/m)
+  assert.deepEqual(row(res.stdout, 'enforceTdd'), ['enforceTdd', '9', '1', '0', '6', '0', '1', '1', '9', '1.43', '504.0', '1440.0', '75.0%'])
+  assert.deepEqual(row(res.stdout, 'enforceAcceptanceLanguage'), ['enforceAcceptanceLanguage', '5', '0', '1', '3', '0', '1', '0', '4', '0.30', '216.0', '432.0', '75.0%'])
+  assert.deepEqual(row(res.stdout, 'enforcePortsBoundary'), ['enforcePortsBoundary', '1', '1', '0', '0', '0', '0', '0', '0', '0.00', '-', '-', '-'])
+  assert.deepEqual(row(res.stdout, 'enforceScenarioFidelity'), ['enforceScenarioFidelity', '1', '0', '0', '1', '0', '0', '0', '1', '0.03', '108.0', '108.0', '100.0%'])
   assert.doesNotMatch(res.stdout, /mutationProbe|characterizationTest|shellWriteScreen/)
   assert.match(res.stdout, /1 evaluation of rules that asked no judge and noted no skip is left out/)
+  assert.match(res.stdout, /not decided: a pass with no note and no judge call, which was out of scope or decided by a check that leaves no note/)
+  assert.match(res.stdout, /calls are counted by the task they name/)
+  assert.match(res.stdout, /1 hook call ran together before verdicts named their task: their judge time is counted under the rule that waited/)
 })
 
-test('deterministic passes are counted by note kind with their share of the task', (t) => {
+test('passes are counted by note kind with their share of the writes the rule decided', (t) => {
   const res = report(t, LOG)
-  assert.deepEqual(row(res.stdout, 'fast-path'), ['fast-path', 'enforceTdd', '1', '12.5%', '0'])
+  assert.match(res.stdout, /share: of the writes the rule decided/)
+  assert.deepEqual(row(res.stdout, 'fast-path'), ['fast-path', 'enforceTdd', '1', '11.1%', '0'])
   assert.deepEqual(row(res.stdout, 'mechanical-edit'), ['mechanical-edit', 'enforcePortsBoundary', '1', '100.0%', '0'])
 })
 
@@ -116,8 +127,7 @@ test('fast-path declines are counted with the judge hours of those writes', (t) 
 test('hook calls with several judges give the serial wait and the wait if run together', (t) => {
   const res = report(t, LOG)
   assert.deepEqual(row(res.stdout, 'serial'), ['serial', '2', '0.36', '0.23', '0.13', '-', '2:1 3:1'])
-  assert.deepEqual(row(res.stdout, 'together'), ['together', '2', '0.45', '0.33', '0.12', '0.33', '2:2'])
-  assert.match(res.stdout, /1 hook call that ran together had a deny from a rule started early, whose own time is unknown/)
+  assert.deepEqual(row(res.stdout, 'together'), ['together', '2', '0.51', '0.33', '0.18', '0.33', '2:2'])
 })
 
 test('a log without started-early notes has no together row', (t) => {
@@ -126,26 +136,35 @@ test('a log without started-early notes has no together row', (t) => {
   assert.equal(res.status, 0, res.stderr)
   assert.ok(row(res.stdout, 'serial'))
   assert.equal(row(res.stdout, 'together'), undefined)
+  assert.doesNotMatch(res.stdout, /calls are counted by the task they name|ran together/)
+})
+
+test('a log where only hook calls that ran together had several judges prints no serial row', (t) => {
+  const togetherOnly = LOG.split('\n').filter((line) => line.includes('2026-01-13T')).join('\n')
+  const res = report(t, togetherOnly)
+  assert.equal(res.status, 0, res.stderr)
+  assert.ok(row(res.stdout, 'together'))
+  assert.equal(row(res.stdout, 'serial'), undefined)
 })
 
 test('the judges table labels each judge by its verdict meta', (t) => {
   const res = report(t, LOG)
-  assert.deepEqual(row(res.stdout, 'kiro:claude-sonnet-4.5(high)'), ['kiro:claude-sonnet-4.5(high)', '9', '1.56', '432.0', '1440.0', '1', '1', '1'])
+  assert.deepEqual(row(res.stdout, 'kiro:claude-sonnet-4.5(high)'), ['kiro:claude-sonnet-4.5(high)', '11', '1.70', '360.0', '1080.0', '1', '1', '1'])
   assert.deepEqual(row(res.stdout, '(unlabelled)'), ['(unlabelled)', '3', '0.06', '72.0', '108.0', '0', '0', '0'])
 })
 
 test('weeks are ISO weeks', (t) => {
   const res = report(t, LOG)
   assert.deepEqual(row(res.stdout, '2026-W02'), ['2026-W02', '0.60', '3', '1'])
-  assert.deepEqual(row(res.stdout, '2026-W03'), ['2026-W03', '1.02', '9', '1'])
+  assert.deepEqual(row(res.stdout, '2026-W03'), ['2026-W03', '1.16', '10', '1'])
 })
 
 test('--since and --until keep the hook calls in that period', (t) => {
   const since = report(t, LOG, ['--since', '2026-01-12'])
   assert.equal(since.status, 0, since.stderr)
-  assert.match(since.stdout, /Hook calls read: 5; lines skipped: 4 .*; outside the period: 3$/m)
+  assert.match(since.stdout, /Hook calls read: 6; lines skipped: 4 .*; outside the period: 3$/m)
   const until = report(t, LOG, ['--until', '2026-01-12'])
-  assert.match(until.stdout, /Hook calls read: 3; lines skipped: 4 .*; outside the period: 5$/m)
+  assert.match(until.stdout, /Hook calls read: 3; lines skipped: 4 .*; outside the period: 6$/m)
   assert.equal(report(t, LOG, ['--since', 'soon']).status, 1)
 })
 
@@ -157,8 +176,8 @@ test('--json prints the same figures as the text', (t) => {
   const hours = (ms) => (ms / 3_600_000).toFixed(2)
   assert.match(text, new RegExp(`judge calls: ${json.judgeCalls}; judge hours: ${hours(json.judgeMs)}; hook calls denied: ${json.deniedHookCalls}`))
   const tdd = json.tasks.find((each) => each.task === 'enforceTdd')
-  assert.deepEqual(row(text, 'enforceTdd').slice(1, 8), [tdd.evaluations, tdd.deterministicPasses, tdd.judgedPasses, tdd.policyDenies, tdd.infraDenies, tdd.judgeCalls, hours(tdd.judgeMs)].map(String))
-  assert.equal(json.multiJudge.together.unknownTime, 1)
+  assert.deepEqual(row(text, 'enforceTdd').slice(1, 10), [tdd.evaluations, tdd.skipped, tdd.notDecided, tdd.judgedPasses, tdd.unjudgedDenies, tdd.policyDenies, tdd.infraDenies, tdd.judgeCalls, hours(tdd.judgeMs)].map(String))
+  assert.deepEqual([json.taggedTogether, json.untaggedTogether, json.unreachedCalls], [2, 1, 0])
   assert.deepEqual(json.weeks.map((week) => week.week), ['2026-W02', '2026-W03'])
 })
 

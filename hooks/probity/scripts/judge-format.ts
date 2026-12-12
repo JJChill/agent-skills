@@ -36,33 +36,38 @@ export function judgeReportLines(report: JudgeReport): string[] {
   if (report.otherNames) out.push(`${plural(report.otherNames, 'name')} not of the allowed form printed as (other)`)
 
   if (report.tasks.length) {
-    out.push('', 'By judging task (hours and seconds are judge time; denies are of judged writes):')
+    out.push('', 'By judging task (hours and seconds are judge time):')
     out.push(
       ...table(
-        ['task', 'evals', 'no-judge pass', 'judged pass', 'deny policy', 'deny infra', 'calls', 'hours', 'p50 s', 'p90 s', 'pass rate'],
-        report.tasks.map((t) => [t.task, t.evaluations, t.deterministicPasses, t.judgedPasses, t.policyDenies, t.infraDenies, t.judgeCalls, hours(t.judgeMs), seconds(t.p50Ms), seconds(t.p90Ms), percent(t.passRate)]),
+        ['task', 'evals', 'skipped', 'not decided', 'judged pass', 'deny no judge', 'deny policy', 'deny infra', 'calls', 'hours', 'p50 s', 'p90 s', 'pass rate'],
+        report.tasks.map((t) => [t.task, t.evaluations, t.skipped, t.notDecided, t.judgedPasses, t.unjudgedDenies, t.policyDenies, t.infraDenies, t.judgeCalls, hours(t.judgeMs), seconds(t.p50Ms), seconds(t.p90Ms), percent(t.passRate)]),
       ),
     )
+    out.push('  not decided: a pass with no note and no judge call, which was out of scope or decided by a check that leaves no note; the log cannot tell which')
   }
   if (report.otherEvaluations) {
     out.push(`  ${plural(report.otherEvaluations, 'evaluation')} of rules that asked no judge and noted no skip ${report.otherEvaluations === 1 ? 'is' : 'are'} left out`)
   }
+  if (report.taggedTogether) out.push('  Some hook calls ran their judges together: calls are counted by the task they name, wherever the log filed them')
+  if (report.unreachedCalls) {
+    out.push(`  ${plural(report.unreachedCalls, 'judge call')} named a task no rule of its hook call ran under (a rule started early that the engine never reached, or a second question such as extractionUnderGreen); counted in that task's calls and hours only`)
+  }
+  if (report.untaggedTogether) {
+    out.push(`  ${plural(report.untaggedTogether, 'hook call')} ran together before verdicts named their task: their judge time is counted under the rule that waited`)
+  }
   if (report.notes.length) {
-    out.push('', "Passes by note kind (skipped: no judge call; share: of the task's evaluations; judged: the judge was asked too):")
-    out.push(...table(['note', 'task', 'skipped', 'share', 'judged'], report.notes.map((n) => [n.kind, n.task, n.deterministic, percent(n.share), n.judged]), 2))
+    out.push('', 'Passes by note kind (skipped: no judge call; share: of the writes the rule decided; judged: the judge was asked too):')
+    out.push(...table(['note', 'task', 'skipped', 'share', 'judged'], report.notes.map((n) => [n.kind, n.task, n.skipped, percent(n.share), n.judged]), 2))
   }
   if (report.declines.length) {
     out.push('', 'Kotlin fast-path declines (judged writes the single-test fast path turned away):')
     out.push(...table(['reason', 'writes', 'hours'], report.declines.map((d) => [d.reason, d.writes, hours(d.judgeMs)])))
   }
   const { serial, together } = report.multiJudge
-  if (serial.hookCalls || together) {
-    out.push('', 'Hook calls with two or more judged rules (summed: one after another; longest: all at once):')
-    const rows = [multiRow('serial', serial), ...(together ? [multiRow('together', together)] : [])]
+  if (serial || together) {
+    out.push('', 'Hook calls with two or more judged tasks (summed: one after another; longest: all at once):')
+    const rows = [...(serial ? [multiRow('serial', serial)] : []), ...(together ? [multiRow('together', together)] : [])]
     out.push(...table(['run', 'hook calls', 'summed h', 'longest h', 'difference h', 'waited h', 'by judges'], rows))
-    if (together?.unknownTime) {
-      out.push(`  ${plural(together.unknownTime, 'hook call')} that ran together had a deny from a rule started early, whose own time is unknown; its figures count the other rules`)
-    }
   }
   if (report.judges.length) {
     out.push('', 'Judges (by the label in each verdict):')
