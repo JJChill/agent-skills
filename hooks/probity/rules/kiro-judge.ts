@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url'
 import type { Agent, Verdict } from '@nizos/probity'
 
 import { judgeCancelSignal, whenReached } from './judge-call.js'
+import { judgeTask } from './judge-task.js'
 import { isJudgeUnavailable } from './gates.js'
 
 /**
@@ -231,7 +232,9 @@ export function kiroJudge(options: KiroJudgeOptions = {}): NamedJudge {
     name: 'kiro',
     reason: (prompt) => noted('kiro', async () => {
       const started = Date.now()
-      const meta = (extra: { deadlineLimited?: true } = {}) => ({ judge: 'kiro', model, effort, durationMs: Date.now() - started, ...extra })
+      // The debug log files a call under the rule the engine waited for, so the call names its own task.
+      const task = judgeTask()
+      const meta = (extra: { deadlineLimited?: true } = {}) => ({ judge: 'kiro', model, effort, durationMs: Date.now() - started, ...(task && { task }), ...extra })
       try {
         if (agent === KIRO_JUDGE_AGENT) writeJudgeAgent(cwd)
         else mkdirSync(cwd, { recursive: true })
@@ -568,23 +571,29 @@ export function claudeJudge(options: ClaudeJudgeOptions = {}): NamedJudge {
   return {
     name: options.model ? `claude:${options.model}` : 'claude',
     reason: (prompt) => noted(options.model ? `claude:${options.model}` : 'claude', async () => {
+      // Probity's own meta (`models`) names no judge; the debug log needs it and the task, as kiroJudge gives.
+      const task = judgeTask()
+      const named = (verdict: Verdict): Verdict => ({
+        ...verdict,
+        meta: { ...verdict.meta, judge: 'claude', ...(options.model && { model: options.model }), ...(task && { task }) },
+      })
       let agent: Agent
       try {
         loading ??= loadClaudeCodeAgent(options)
         agent = await loading
       } catch (error) {
         loading = undefined
-        return {
+        return named({
           kind: 'violation',
           reason: error instanceof NoInstalledClaude
             ? `Claude judge unavailable: ${error.message}`
             : `Claude judge unavailable: cannot load Probity's Claude Code judge (${message(error)})`,
-        }
+        })
       }
       const verdict = await agent.reason(prompt)
       const signal = judgeCancelSignal()
       if (signal?.aborted) throw signal.reason
-      return verdict
+      return named(verdict)
     }),
   }
 }
