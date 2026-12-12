@@ -195,6 +195,43 @@ test('a missing log is an error with usage', () => {
   assert.equal(spawnSync(TSX, [SCRIPT], { encoding: 'utf8' }).status, 1)
 })
 
+test('an unknown option, a second path, a directory or a period that ends before it starts is refused with usage', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'judge-report-args-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const log = join(dir, 'debug.jsonl')
+  writeFileSync(log, LOG)
+  const cases = [
+    [[log, '--jsno'], /unknown option --jsno/],
+    [[log, '-j'], /unknown option -j/],
+    [[log, log], /one debug log/],
+    [[dir], /is a directory/],
+    [[log, '--since', '2026-02-01', '--until', '2026-01-01'], /--since must be before --until/],
+    [[log, '--since', '2026-01-01', '--until', '2026-01-01'], /--since must be before --until/],
+    [[log, '--since'], /--since takes/],
+    [[log, '--since', '5'], /--since takes/],
+    [[log, '--since', '2026-01-05T20:00'], /--since takes/],
+    [[log, '--until', '2026-02-30'], /--until takes/],
+  ]
+  for (const [args, message] of cases) {
+    const res = spawnSync(TSX, [SCRIPT, ...args], { encoding: 'utf8' })
+    assert.equal(res.status, 1, args.join(' '))
+    assert.match(res.stderr, message, args.join(' '))
+    assert.match(res.stderr, /usage: probity-judge-report/)
+    assert.doesNotMatch(res.stderr, /\n\s+at /, 'no stack trace')
+    assert.equal(res.stdout, '')
+  }
+  const zoned = spawnSync(TSX, [SCRIPT, log, '--since', '2026-01-12T10:30:00+00:00', '--until', '2026-01-14T10:00Z'], { encoding: 'utf8' })
+  assert.equal(zoned.status, 0, zoned.stderr)
+  assert.match(zoned.stdout, /Hook calls read: 3;/)
+})
+
+test('a file in which no line is a hook call gets a hint that it may be compressed or not a debug log', (t) => {
+  const res = report(t, '\u001f\u008b\u0008 binary\n')
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.stderr, /no line was a Probity hook call: the file may be compressed or not a Probity debug log/)
+  assert.equal(report(t, '').stderr, '', 'an empty file gets no hint')
+})
+
 test('a line of several megabytes is read', (t) => {
   const big = { ...REQUEST, tool_input: { file_path: '/repo/A.kt', content: 'x'.repeat(6_000_000) } }
   const res = report(t, hook('2026-01-05T10:00:00.000Z', [rule('enforceTdd', PASS, 1, [call(1)])], { request: big }) + '\n')
