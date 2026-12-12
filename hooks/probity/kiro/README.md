@@ -13,7 +13,8 @@ contract.
 | `skill-activation-forced-eval.sh` | userPromptSubmit skill-activation hook |
 | `kiro-agent.template.json` | agent config template (skills, permission rules, both hooks) |
 
-The shim still asks Probity's default judge, on the Claude login. To judge
+The shim asks the judge the config's `ai` sets. The templates set
+`claudeJudge({ model: 'claude-opus-5-5' })`, which runs on the Claude login. To judge
 on kiro-cli as well, set `ai: judgeChain([kiroJudge(), claudeJudge({ model: 'claude-opus-5-5' })])` in
 `probity.config.ts` (see `hooks/PROBITY.md`, "Choosing the AI judge"). The
 judge runs a no-tool, no-hook agent, so it never triggers this shim.

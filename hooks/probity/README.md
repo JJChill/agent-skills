@@ -2,9 +2,10 @@
 
 Versioned [Probity](https://github.com/nizos/probity) rule presets and CLI
 tooling for the [agent-skills](https://github.com/addyosmani/agent-skills)
-catalog. Turns three of the catalog's prose disciplines —
-test-driven-development, ports-and-adapters, acceptance-testing — into hard
-PreToolUse gates, plus spec-test parity and ubiquitous-language checks. See
+catalog. Turns five of the catalog's prose disciplines
+(test-driven-development, ports-and-adapters, acceptance-testing,
+ubiquitous-language, code-review-and-quality) into hard PreToolUse gates,
+plus spec-test parity and a review record on merges. See
 [`hooks/PROBITY.md`](../PROBITY.md) for full rule semantics.
 
 Rules and scripts live in this package now instead of being copied into a
