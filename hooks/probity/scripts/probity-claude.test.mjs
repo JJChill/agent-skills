@@ -907,10 +907,16 @@ test('timeoutReason never gives zero or negative seconds (#289)', async () => {
   const { timeoutReason } = await import('./probity-claude.mjs')
   assert.match(timeoutReason(['/t'], 2, false, false), /took longer than 2 seconds in \/t, and Claude Code lets/)
   assert.match(timeoutReason(['/t'], 1, true, false), /took longer than 1 second in \/t, and the host lets/)
-  for (const [seconds, fromHost] of [[0.01, true], [0, false], [-5, true], [30, false]]) {
-    const reason = timeoutReason(['/t'], seconds, fromHost, seconds === 30)
+  for (const [seconds, fromHost] of [[30, false], [0, true]]) {
+    const reason = timeoutReason(['/t'], seconds, fromHost, true)
     assert.match(reason, /deadline had already passed before Probity could run in \/t/, `${seconds}`)
     assert.doesNotMatch(reason, /seconds?/)
+  }
+  // Probity did run: a deadline moments after the wrapper's start passed while it ran.
+  for (const [seconds, fromHost] of [[0.04, true], [0, false], [-5, true], [Number.NaN, false]]) {
+    const reason = timeoutReason(['/t'], seconds, fromHost, false)
+    assert.match(reason, /^Probity: Probity was still running in \/t when the (host's )?hook deadline passed/, `${seconds}`)
+    assert.doesNotMatch(reason, /before Probity could run|seconds?/, `${seconds}`)
   }
 })
 

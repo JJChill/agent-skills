@@ -544,20 +544,24 @@ export function noAnswerReason(run, command) {
 /**
  * The deny reason for runs still going at the deadline. When the
  * deadline had already passed before the runs could start (`passed`),
- * or `seconds` is not positive, it says so instead of a duration.
+ * it says so instead of a duration; when `seconds` rounds to nothing
+ * positive (a host deadline moments after the wrapper's start), it says
+ * the deadline passed while Probity ran. It never gives zero or
+ * negative seconds.
  */
 export function timeoutReason(dirs, seconds, fromHost, passed = false) {
   const where = dirs.join(', ')
+  const deadline = fromHost ? "the host's hook deadline" : 'the hook deadline'
   const rounded = Math.round(seconds * 10) / 10
-  if (passed || !(rounded > 0)) {
-    return (
-      `Probity: ${fromHost ? "the host's hook deadline" : 'the hook deadline'} had already passed before Probity could run in ${where}, ` +
-      'so probity-claude blocks this call. Retry the call.'
-    )
+  if (passed) {
+    return `Probity: ${deadline} had already passed before Probity could run in ${where}, so probity-claude blocks this call. Retry the call.`
+  }
+  const lets = fromHost ? 'the host lets a call through when its hook deadline passes' : 'Claude Code lets a call through when its hook times out'
+  if (!(rounded > 0)) {
+    return `Probity: Probity was still running in ${where} when ${deadline} passed, and ${lets}, so probity-claude blocks it. Retry the call.`
   }
   return (
-    `Probity: Probity took longer than ${rounded} second${rounded === 1 ? '' : 's'} in ${where}, and ` +
-    `${fromHost ? 'the host lets a call through when its hook deadline passes' : 'Claude Code lets a call through when its hook times out'}, ` +
+    `Probity: Probity took longer than ${rounded} second${rounded === 1 ? '' : 's'} in ${where}, and ${lets}, ` +
     'so probity-claude blocks it. Retry the call.'
   )
 }
