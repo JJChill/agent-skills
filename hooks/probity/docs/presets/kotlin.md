@@ -78,7 +78,7 @@ The preset ships `withKotlinFastPath(enforceKotlinTdd())`, because Probity's bui
 - **One cohesive green write** may span all the methods or branches those visible assertions require, without artificial reruns in between.
 - **Git staging and index state** are ignored.
 
-**The Language Test on acceptance files.** Both presets wrap the language judge in `withNoWordingChangeFastPath`, outside the single-test fast path above, so a Gherkin write that changes only tag, comment or blank lines, or an acceptance test write that changes only comments or whitespace (by the same two readings as `withMechanicalEditFastPath`), passes with a `no-wording-change` note and no AI call. An added tag or comment naming a mechanism is judged. Details in [`enforceAcceptanceLanguage()`](../rules.md#enforceacceptancelanguage).
+**The Language Test on acceptance files.** Both presets wrap the language judge in `withNoWordingChangeFastPath`, outside the single-test fast path above, so a Gherkin write that changes only tag, comment or blank lines, or an acceptance test write that changes only comments or whitespace (by the same two readings as `withMechanicalEditFastPath`), passes with a `no-wording-change` note and no AI call. An added tag or comment naming a mechanism is judged, and so is any feature file with a doc string. Details in [`enforceAcceptanceLanguage()`](../rules.md#enforceacceptancelanguage).
 
 ## KMP options
 
