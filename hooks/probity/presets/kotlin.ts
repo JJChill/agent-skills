@@ -230,6 +230,7 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
       ? { paths: options.coreApiPaths, format: KOTLIN_API_DUMP, root }
       : undefined,
     instructions: (defaults) => defaults + KOTLIN_DRIVING_ADAPTER_ADDENDUM,
+    skipMechanicalKotlinEdits: true,
   })
 
   const tddFiles = [tddGlobs[0], ...tddGlobs.slice(1), ...harnessExclusions, ...vendorAdapterExclusions(options.vendorAdapterGlobs)] as Globs
@@ -343,26 +344,35 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
 
     // Boundaries: ports-and-adapters. The Dependency Rule judgments
     // the import screen can't make — thin adapters, vendor types in
-    // port signatures, glossary-conflicting names.
+    // port signatures, glossary-conflicting names. A write that changes
+    // only comments or whitespace passes unjudged; any import change
+    // is judged, since imports are what this judge decides on.
     {
       files: coreGlobs,
       rules: [
-        enforcePortsBoundary({
-          instructions: (defaults) => defaults + KOTLIN_BOUNDARY_ADDENDUM,
-          glossaryPath: glossary,
-        }),
+        withMechanicalEditFastPath(
+          enforcePortsBoundary({
+            instructions: (defaults) => defaults + KOTLIN_BOUNDARY_ADDENDUM,
+            glossaryPath: glossary,
+          }),
+          { judgeImportChanges: true },
+        ),
       ],
     },
 
     // Adapters must be thin, but not blind: a new adapter path doing
     // external I/O carries boundary observability (structured event,
     // port tap, or span). Point the globs at your adapter/data
-    // packages. Delta-based — legacy paths migrate incrementally.
+    // packages. Delta-based — legacy paths migrate incrementally. A
+    // write that changes no code (comments, whitespace, imports no code
+    // refers to) passes unjudged, as in the TDD block.
     {
       files: adapterGlobs,
       rules: [
         withTelemetryFastPath(
-          enforceAdapterObservability({ conventionHint: options.conventionHint }),
+          withMechanicalEditFastPath(
+            enforceAdapterObservability({ conventionHint: options.conventionHint }),
+          ),
         ),
       ],
     },

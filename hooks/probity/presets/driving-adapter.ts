@@ -10,6 +10,7 @@ import type { RuleEntry } from '@nizos/probity'
 
 import type { NamedPattern } from '../rules/gates.js'
 import { withContradictionRetry, withJudgeFailureDiagnostics } from '../rules/gates.js'
+import { withMechanicalEditFastPath } from '../rules/kotlin.js'
 import {
   enforceThinDrivingAdapter,
   forbidNewDomainDiscriminantChecks,
@@ -38,6 +39,9 @@ export type DrivingAdapterBlockOptions = {
   publishedApi?: { paths: readonly string[]; format: ApiDumpFormat; root?: string }
   /** Extends or replaces the judge's rules text. */
   instructions?: string | ((defaults: string) => string)
+  /** Pass a `.kt` or `.kts` write that changes no code without the
+   *  judge (`withMechanicalEditFastPath`). The Kotlin presets set it. */
+  skipMechanicalKotlinEdits?: boolean
 }
 
 export function drivingAdapterBlock(options: DrivingAdapterBlockOptions): RuleEntry | undefined {
@@ -47,6 +51,18 @@ export function drivingAdapterBlock(options: DrivingAdapterBlockOptions): RuleEn
       ? []
       : options.coreGlobs.filter((glob) => !glob.startsWith('!')).map((glob) => `!${glob}`)
   const [first, ...rest] = [...options.globs, ...coreExclusions]
+  const judge = withJudgeFailureDiagnostics(
+    withContradictionRetry(
+      enforceThinDrivingAdapter({
+        coreExports: options.coreExports && {
+          globs: options.coreGlobs,
+          ...options.coreExports,
+        },
+        publishedApi: options.publishedApi,
+        instructions: options.instructions,
+      }),
+    ),
+  )
   return {
     files: [first!, ...rest],
     rules: [
@@ -59,18 +75,9 @@ export function drivingAdapterBlock(options: DrivingAdapterBlockOptions): RuleEn
             }),
           ]
         : []),
-      withJudgeFailureDiagnostics(
-        withContradictionRetry(
-          enforceThinDrivingAdapter({
-            coreExports: options.coreExports && {
-              globs: options.coreGlobs,
-              ...options.coreExports,
-            },
-            publishedApi: options.publishedApi,
-            instructions: options.instructions,
-          }),
-        ),
-      ),
+      // Outermost, so a skipped write costs no judge call at all. The
+      // discriminant screen is its own rule and still sees every write.
+      options.skipMechanicalKotlinEdits ? withMechanicalEditFastPath(judge) : judge,
     ],
   }
 }
