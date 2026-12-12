@@ -128,8 +128,8 @@ export function isoWeek(at: number): string {
 
 /** One rule result of a hook call, as the tables need it. */
 type RuleFacts = { task: string; failed: boolean; kind: unknown; reason: string; notes: string[]; judged: boolean; ms: number }
-/** One hook call: its rules, and the judge time of each task that asked. */
-type HookFacts = { rules: RuleFacts[]; taskTimes: Map<string, { ms: number; calls: number }>; together: boolean; unreached: number; named: boolean; unnamed: boolean }
+/** One hook call: its rules, the judge time of each task that asked, and of each judged task, a second question counted with its owner. */
+type HookFacts = { rules: RuleFacts[]; taskTimes: Map<string, { ms: number; calls: number }>; judgedTimes: number[]; together: boolean; unreached: number; named: boolean; unnamed: boolean }
 type Filed = { call: Json; under: number; task: string | undefined }
 
 /** A task and the second questions its rule asks under tasks of their own, such as `extractionUnderGreen` inside the TDD rule. */
@@ -165,30 +165,34 @@ function timesOf(filed: Filed[], taskFor: (each: Filed) => string) {
  * concurrentJudges on, Probity files a call under the rule the engine was
  * waiting for when it ended. A call naming no task (a log from before
  * verdicts named their task, or a judge other than kiroJudge and
- * claudeJudge) belongs to the rule it is filed under.
+ * claudeJudge) belongs to the rule it is filed under. The multi-judge
+ * figures count a second question's time with its owner's task, since
+ * one rule asks them one after the other.
  */
 function readCalls(steps: Json[], tasks: string[], filed: Filed[]): HookFacts {
   const taskTimes = timesOf(filed, (each) => each.task ?? tasks[each.under]!)
   const namedTimes = timesOf(filed.filter((each) => each.task !== undefined), (each) => each.task!)
-  const claimed = new Set<string>()
+  const claimed = new Map<string, string>()
   const rules = steps.map((step, i) => {
     const task = tasks[i]!
     const evaluated = step.kind === 'rule-evaluated'
     const unnamed = filed.filter((each) => each.under === i && each.task === undefined)
     const mine = evaluated ? ownedBy(task).filter((owned) => !claimed.has(owned) && namedTimes.has(owned)) : []
-    for (const owned of mine) claimed.add(owned)
+    for (const owned of mine) claimed.set(owned, task)
     const judgeMs = sum(unnamed.map((each) => ms(each.call.durationMs))) + sum(mine.map((owned) => namedTimes.get(owned)!.ms))
     return ruleFacts(step, task, evaluated && (unnamed.length > 0 || mine.length > 0), judgeMs)
   })
   const unreached = filed.filter(({ task }) => task !== undefined && !claimed.has(task)).length
+  const judgedTimes = new Map<string, number>()
+  for (const [task, time] of taskTimes) {
+    const owner = claimed.get(task) ?? task
+    judgedTimes.set(owner, (judgedTimes.get(owner) ?? 0) + time.ms)
+  }
+  // kiroJudge and claudeJudge mark a call made inside concurrentJudges; a rule started early carries a note.
   const together =
     steps.some((step) => notesOf(step).some((note) => note.kind === STARTED_EARLY_NOTE)) ||
-    // A call naming a task neither of the rule it is filed under nor a second question that rule asks: it started early.
-    filed.some(({ under, task }) => task !== undefined && !ownedBy(tasks[under]!).includes(task)) ||
-    // A rule whose own calls outlasted the engine's wait for it. A rule asking its judge two questions
-    // at once with the option off would trip this too; no shipped rule does.
-    steps.some((step, i) => sum(filed.filter((each) => each.under === i && each.task === tasks[i]).map((each) => ms(each.call.durationMs))) > ms(step.durationMs) + 1)
-  return { rules, taskTimes, together, unreached, named: filed.some(({ task }) => task !== undefined), unnamed: filed.some(({ task }) => task === undefined) }
+    filed.some(({ call }) => isObject(call.verdict) && isObject(call.verdict.meta) && call.verdict.meta.concurrent === true)
+  return { rules, taskTimes, judgedTimes: [...judgedTimes.values()], together, unreached, named: filed.some(({ task }) => task !== undefined), unnamed: filed.some(({ task }) => task === undefined) }
 }
 
 export function judgeReport({ since, until }: { since?: number; until?: number } = {}) {
@@ -325,7 +329,7 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
       }
     }
 
-    const times = [...facts.taskTimes.values()].map((time) => time.ms)
+    const times = facts.judgedTimes
     if (times.length < 2) return
     const group = facts.together ? (together ??= multi(true)) : (serial ??= multi(false))
     group.hookCalls++

@@ -14,6 +14,8 @@ const TSX = join(HERE, '..', 'node_modules', '.bin', 'tsx')
 const U = 36_000
 const KIRO = { judge: 'kiro', model: 'claude-sonnet-4.5', effort: 'high' }
 const TASK = (task) => ({ ...KIRO, task })
+// A call made inside concurrentJudges, as kiroJudge and claudeJudge log it.
+const TOGETHER = (task) => ({ ...TASK(task), concurrent: true })
 const DENY = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Probity: no' } }
 const REQUEST = { tool_name: 'Edit', session_id: 's1', tool_input: { file_path: '/repo/src/A.kt', old_string: 'a', new_string: 'b' } }
 
@@ -58,12 +60,12 @@ const LOG = [
   ], { response: DENY }),
   // Started together: each call names its task, wherever the log filed it.
   hook('2026-01-13T10:00:00.000Z', [
-    rule('enforceTdd', PASS, 25, [call(25, PASS, TASK('enforceTdd')), call(12, PASS, TASK('enforceAcceptanceLanguage'))]),
+    rule('enforceTdd', PASS, 25, [call(25, PASS, TOGETHER('enforceTdd')), call(12, PASS, TOGETHER('enforceAcceptanceLanguage'))]),
     rule('enforceAcceptanceLanguage', early(12), 0),
     rule('mechanicalEditFastPath(enforcePortsBoundary)', early(0, { kind: 'mechanical-edit' }), 0),
   ]),
   hook('2026-01-13T11:00:00.000Z', [
-    rule('enforceTdd', PASS, 8, [call(8, PASS, TASK('enforceTdd')), call(6, { kind: 'violation', reason: 'drift' }, TASK('enforceAcceptanceLanguage'))]),
+    rule('enforceTdd', PASS, 8, [call(8, PASS, TOGETHER('enforceTdd')), call(6, { kind: 'violation', reason: 'drift' }, TOGETHER('enforceAcceptanceLanguage'))]),
     rule('enforceAcceptanceLanguage', { kind: 'violation', reason: 'Wording drifts.' }, 0),
   ], { response: DENY }),
   // Serial, three judges, no judge label.
@@ -267,7 +269,7 @@ test('nothing from the log but counts, durations, dates and allowed names reache
     { kind: 'rule-failed', rule: 'enforceTdd', reason: canary('failure'), durationMs: 1 },
   ]
   const response = { hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: canary('response') } }
-  const meta2 = [{ judge: 'kiro', model: canary('model only') }, { judge: 'kiro', effort: canary('effort only') }, { judge: 'kiro', model: 'm', effort: 'e', deadlineLimited: canary('deadline') }]
+  const meta2 = [{ judge: 'kiro', model: canary('model only'), concurrent: canary('concurrent') }, { judge: 'kiro', effort: canary('effort only') }, { judge: 'kiro', model: 'm', effort: 'e', deadlineLimited: canary('deadline') }]
   const wider = [
     { ...rule('enforceTdd', { kind: 'pass', notes: [{ kind: 'started-early', callMs: canary('callMs') }, { kind: 'CANARYNOTE_shaped_like_a_name' }, { kind: 'kotlin-fast-path-declined:CANARYDECLINE_shaped' }] }, 1, [call(1, PASS, meta2[0])]), durationMs: canary('durationMs') },
     rule('enforceTdd', { kind: canary('result kind'), reason: canary('r') }, 1, [call(1, { kind: canary('verdict kind'), reason: canary('v') }, meta2[1])]),

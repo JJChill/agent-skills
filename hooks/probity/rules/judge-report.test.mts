@@ -74,20 +74,27 @@ const JUDGES: Record<string, Agent> = {
 }
 const judges: Agent = { reason: (prompt) => JUDGES[prompt.split(' ')[0]!]!.reason(prompt) }
 
-/** `second`: the rule first asks that question under its own task, as the extraction check does, and decides on its answer. */
-type Spec = { task: string; judge?: string; ms?: number; deny?: boolean; retries?: number; skip?: string; deterministicDeny?: boolean; second?: string }
+/**
+ * `second`: the rule first asks that question under its own task, as the extraction check does, and decides on its answer;
+ * with `secondMs`, that question takes that long, finds nothing, and the rule goes on to ask its own judge.
+ * `parallel`: the rule asks its judge that many times at once.
+ */
+type Spec = { task: string; judge?: string; ms?: number; deny?: boolean; retries?: number; skip?: string; deterministicDeny?: boolean; second?: string; secondMs?: number; parallel?: number }
 function asRule(spec: Spec): Rule {
   const rule: Rule = async (_action, ctx) => {
     if (spec.skip) return { kind: 'pass', notes: [{ kind: spec.skip }] }
     if (spec.deterministicDeny) return { kind: 'violation', reason: 'Adds two tests.' }
     if (spec.ms === undefined) return { kind: 'pass' }
     const ask = () => ctx!.agent!.reason(`${spec.judge ?? 'kiro'} ${spec.ms} ${spec.deny ? 'deny' : 'pass'}`)
-    if (spec.second) {
+    if (spec.second && spec.secondMs !== undefined) {
+      await withJudgeTask(spec.second, () => ctx!.agent!.reason(`${spec.judge ?? 'kiro'} ${spec.secondMs} pass`))
+    } else if (spec.second) {
       const second = await withJudgeTask(spec.second, ask)
       return (second.kind === 'pass' ? { kind: 'pass', notes: [{ kind: 'extraction-under-green' }] } : { kind: 'violation', reason: second.reason }) as RuleResult
     }
     let verdict
-    for (let i = 0; i <= (spec.retries ?? 0); i++) verdict = await ask()
+    if (spec.parallel) verdict = (await Promise.all(Array.from({ length: spec.parallel }, ask)))[0]
+    else for (let i = 0; i <= (spec.retries ?? 0); i++) verdict = await ask()
     return (verdict!.kind === 'violation' ? { kind: 'violation', reason: verdict!.reason } : { kind: 'pass' }) as RuleResult
   }
   Object.defineProperty(rule, 'name', { value: spec.task })
@@ -98,10 +105,10 @@ type Call = { durationMs: number; verdict: { kind: string; meta?: Record<string,
 type Step = { rule: string; result: RuleResult & { notes?: { kind: string }[] }; durationMs: number; agentCalls?: Call[] }
 
 /** The trace Probity's `--debug` log holds for one write, from the real engine. */
-async function traceOf(specs: Spec[], together: boolean, tasks: readonly string[] = CONCURRENT_JUDGE_TASKS): Promise<Step[]> {
+async function traceOf(specs: Spec[], together: boolean, { tasks = CONCURRENT_JUDGE_TASKS, limit }: { tasks?: readonly string[]; limit?: number } = {}): Promise<Step[]> {
   const collector = createAgentCallCollector(judges)
   const labelled = withJudgeTasks(specs.map((spec) => ({ files: ['src/**'], rules: [asRule(spec)] })))
-  const entries = together ? concurrentJudges(labelled, { tasks, root: ROOT }) : labelled
+  const entries = together ? concurrentJudges(labelled, { tasks, root: ROOT, ...(limit && { limit }) }) : labelled
   const out = await evaluate(WRITE, anchorEntries(entries, ROOT), { agent: collector.agent } as RuleContext, collector.hooks)
   return collector.enrichTrace(out.trace) as Step[]
 }
@@ -426,7 +433,7 @@ test('option on, Kiro down and a fallback to a judge that names no task: the unn
 
 test("option on with a project's own tasks list, the first rule denies: read as together (case 2a)", async () => {
   const [X, Y] = ['enforceProjectRule', 'enforceOtherProjectRule']
-  const summary = summaryOf(await traceOf([{ task: X, ms: 300, deny: true }, { task: Y, ms: 100 }], true, [X, Y]))
+  const summary = summaryOf(await traceOf([{ task: X, ms: 300, deny: true }, { task: Y, ms: 100 }], true, { tasks: [X, Y] }))
   assert.equal(summary.multiJudge.serial, null)
   const together = summary.multiJudge.together!
   assert.equal(together.hookCalls, 1)
@@ -434,4 +441,75 @@ test("option on with a project's own tasks list, the first rule denies: read as 
   near(together.waitedMs!, 300, 'waited')
   near(taskRow(summary, X)!.judgeMs, 300, 'first rule time')
   assert.deepEqual([summary.taggedTogether, summary.unreachedCalls], [1, 1])
+})
+
+test('a verdict says it ran inside concurrentJudges: the first rule, a rule started early, a fallback answer and a limit of 1, and never with the option off', async () => {
+  const specs: Spec[] = [{ task: T, judge: 'kiro', ms: 200 }, { task: A, judge: 'claude', ms: 50 }, { task: F, judge: 'fallback', ms: 50 }]
+  for (const [label, together, limit] of [['on', true, undefined], ['limit 1', true, 1], ['off', false, undefined]] as const) {
+    const trace = await traceOf(specs, together, { limit })
+    const calls = trace.flatMap((step) => step.agentCalls ?? [])
+    assert.deepEqual(calls.map((call) => call.verdict.meta?.task).sort(), [T, A, F].sort(), label)
+    assert.ok(Array.isArray(calls.find((call) => call.verdict.meta?.task === F)!.verdict.meta!.fallbackFrom), `${label}: the fallback answer`)
+    if (together) {
+      assert.ok(trace.some((step) => step.result.notes?.some((note) => note.kind === STARTED_EARLY_NOTE)), `${label}: a rule started early`)
+      for (const call of calls) assert.equal(call.verdict.meta!.concurrent, true, `${label}: ${call.verdict.meta!.task}`)
+    } else {
+      for (const call of calls) assert.ok(!('concurrent' in call.verdict.meta!), `${label}: ${call.verdict.meta!.task}`)
+    }
+  }
+})
+
+test("option off, a project rule's second question under its own task reads as serial (case 5a)", async () => {
+  const summary = summaryOf(await traceOf([{ task: 'enforceProjectRule', ms: 80, second: 'projectSecondQuestion' }, { task: A, ms: 50 }], false))
+  assert.equal(summary.multiJudge.together, null)
+  assert.equal(summary.taggedTogether, 0)
+  const serial = summary.multiJudge.serial!
+  assert.deepEqual([serial.hookCalls, serial.byJudges], [1, { 2: 1 }])
+  near(serial.judgeMs, 130, 'summed')
+  near(serial.longestMs, 80, 'longest')
+  assert.equal(summary.unreachedCalls, 1)
+  assert.ok(judgeReportLines(summary).some((line) => line.includes('no rule of its hook call ran under') && line.includes("a second question of a project's own rule")))
+})
+
+test('option off, a rule asking its judge two questions at once reads as serial (case 1d)', async () => {
+  const summary = summaryOf(await traceOf([{ task: T, ms: 100, parallel: 2 }, { task: A, ms: 50 }], false))
+  assert.equal(summary.multiJudge.together, null)
+  assert.equal(summary.taggedTogether, 0)
+  const serial = summary.multiJudge.serial!
+  near(serial.judgeMs, 250, 'summed')
+  near(serial.longestMs, 200, 'longest')
+})
+
+test('option on with a limit of 1, the middle rule denies: read as together (case 1e)', async () => {
+  const summary = summaryOf(await traceOf([{ task: T, ms: 100 }, { task: A, ms: 300, deny: true }, { task: F, ms: 200 }], true, { limit: 1 }))
+  assert.equal(summary.multiJudge.serial, null)
+  const together = summary.multiJudge.together!
+  assert.deepEqual([together.hookCalls, together.byJudges], [1, { 2: 1 }])
+  near(together.judgeMs, 400, 'summed')
+  near(together.longestMs, 300, 'longest')
+  near(together.waitedMs!, 400, 'waited')
+  assert.deepEqual([summary.taggedTogether, summary.unreachedCalls], [1, 0])
+})
+
+test('option on, only judges that set no meta and the first rule denies: neither signal is there, so it reads as serial (the stated limit)', async () => {
+  const summary = summaryOf(await traceOf([{ task: T, ms: 300, deny: true, judge: 'custom' }, { task: A, ms: 100, judge: 'custom' }], true))
+  assert.deepEqual([summary.taggedTogether, summary.untaggedTogether], [0, 0])
+  assert.equal(summary.multiJudge.together, null)
+  const tdd = taskRow(summary, T)!
+  assert.deepEqual([tdd.policyDenies, tdd.judgeCalls], [1, 2], 'both calls are filed under the rule that waited')
+})
+
+test('a TDD rule asking the extraction judge and then the TDD judge is one judged task in the multi-judge figures (cases 4e, 4f)', async () => {
+  const tdd: Spec = { task: T, ms: 100, second: EXTRACTION, secondMs: 60 }
+  let summary = summaryOf(await traceOf([tdd], false))
+  assert.deepEqual([summary.multiJudge.serial, summary.multiJudge.together], [null, null], 'case 4e is not a multi-judge hook call')
+  near(taskRow(summary, EXTRACTION)!.judgeMs, 60, 'the extraction row keeps its time')
+  near(taskRow(summary, T)!.judgeMs, 100, 'TDD time')
+  summary = summaryOf(await traceOf([tdd, { task: A, ms: 50 }], false))
+  assert.equal(summary.multiJudge.together, null)
+  const serial = summary.multiJudge.serial!
+  assert.deepEqual([serial.hookCalls, serial.byJudges], [1, { 2: 1 }])
+  near(serial.judgeMs, 210, 'summed')
+  near(serial.longestMs, 160, 'longest')
+  assert.ok(taskRow(summary, EXTRACTION), 'the task table keeps the extraction row')
 })
