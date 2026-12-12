@@ -2,7 +2,7 @@
 // another (issue #265), with the engine's verdict unchanged.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -22,7 +22,7 @@ import {
 import { judgeCancelSignal, whenReached } from './judge-call.ts'
 import { taskOf } from './judge-task.ts'
 import { judgeChain, kiroJudge } from './kiro-judge.ts'
-import { anchorEntries } from './scoping.ts'
+import { anchorEntries, anchorGlob } from './scoping.ts'
 
 // Probity's own engine, which the package does not export.
 type Outcome = {
@@ -629,17 +629,49 @@ for (const [preset, build] of [
   test(`${preset} preset: with the option on, the judged rules start early and the screens stay serial`, () => {
     const all = roles(build(ROOT, { ...OPT_INS, concurrentJudges: true }))
     const early = all.filter(([, role]) => role === 'managed').map(([task]) => task)
-    const judgedTasks =
-      preset === 'kmp'
-        ? ['enforceThinDrivingAdapter', 'enforceForwardingOnlyAdapter', 'enforceTdd', 'enforcePortsBoundary',
-           'enforceAdapterObservability', 'enforceAcceptanceLanguage', 'enforceTestIsolation', 'enforceScenarioFidelity']
-        : ['enforceThinDrivingAdapter', 'enforceForwardingOnlyAdapter', 'enforceTdd', 'enforcePortsBoundary',
-           'enforceAdapterObservability', 'enforceAcceptanceLanguage', 'enforceTestIsolation']
-    assert.deepEqual(early, judgedTasks)
+    assert.ok(early.length > 0)
     assert.ok(early.every((task) => CONCURRENT_JUDGE_TASKS.includes(task!)))
     const firstJudged = all.findIndex(([, role]) => role === 'managed')
     assert.deepEqual(all.slice(0, firstJudged).map(([, role]) => role), all.slice(0, firstJudged).map(() => undefined),
       'the screens before the first judge are the preset\'s own rules')
+  })
+
+  // Each rule is given one write its block matches, with a judge that
+  // records being asked: the rules that ask are the ones started early.
+  test(`${preset} preset: every rule that asks a judge is started early, and no other`, async () => {
+    const root = mkdtempSync(join(tmpdir(), 'concurrent-judges-preset-'))
+    mkdirSync(join(root, 'docs/specs'), { recursive: true })
+    writeFileSync(join(root, 'docs/specs/s.feature.md'), '# S\n\n## Scenario: Placing an order\nGiven a basket\nWhen it is ordered\nThen it is confirmed\n')
+    const content = 'package a\n\nimport kotlin.test.Test\n\nclass XSpec {\n    // Covers: s.feature.md :: Scenario: Placing an order\n    @Test\n    fun placing() { basket.order(); check(basket.confirmed) }\n}\n'
+    // A path the first glob of a block matches.
+    const pathFor = (glob: string) => {
+      const path = anchorGlob(glob, root)
+        .replace(/\{([^,}]*)[^}]*\}/g, '$1')
+        .replace(/\*\*\//g, 'a/')
+        .replace(/\*\*/g, 'a/X.kt')
+        .replace(/\*/g, 'X')
+      return path.startsWith('/') ? path : join(root, path)
+    }
+    const flat = (entries: readonly RuleEntry[]) =>
+      entries.flatMap((entry) => (typeof entry === 'function' ? [{ rule: entry, files: ['**/X.kt'] }] : entry.rules.map((rule) => ({ rule, files: entry.files ?? ['**/X.kt'] }))))
+    const asking: string[] = []
+    for (const { rule, files } of flat(build(root, OPT_INS))) {
+      let asked = false
+      const agent = { reason: async () => ((asked = true), { kind: 'pass' as const, reason: '' }) }
+      const ctx = { agent, history: async () => [], readFile: async () => ({ kind: 'absent' }) } as unknown as RuleContext
+      const path = pathFor(files.find((glob) => !glob.startsWith('!'))!)
+      try {
+        await rule({ kind: 'write', path, content }, ctx)
+      } catch {
+        // A rule that throws here asked no judge.
+      }
+      if (asked) asking.push(taskOf(rule.name))
+    }
+    const managed = flat(build(root, { ...OPT_INS, concurrentJudges: true }))
+      .filter(({ rule }) => concurrentRole(rule) === 'managed')
+      .map(({ rule }) => taskOf(rule.name))
+    assert.ok(asking.length >= 7, `asked: ${asking.join(', ')}`)
+    assert.deepEqual(managed, asking)
   })
 }
 
