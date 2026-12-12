@@ -21,6 +21,7 @@ Back to the [overview](../../PROBITY.md).
 - [Choosing the AI judge (`ai`)](#choosing-the-ai-judge-ai)
 - [Judge prompt size (`compactJudgeFiles`)](#judge-prompt-size-compactjudgefiles)
 - [Judges started together (`concurrentJudges`)](#judges-started-together-concurrentjudges)
+- [Judge time report (`probity-judge-report`)](#judge-time-report-probity-judge-report)
 
 ## Excluding paths from every rule (`excludeGlobs`)
 
@@ -754,7 +755,7 @@ Probity's engine runs a config's rules one after another and stops at the first 
 
 **Traces.** A rule's `durationMs` is now how long the engine waited for it, so the durations of one hook call no longer add up to its wall time. The pass of a rule started before the engine reached it carries a `started-early` note whose `callMs` is that rule's own time, from when its call began (not when it was queued under a limit) to when it ended. A judge call is listed in `agentCalls` under the rule the engine was waiting for when the call ended, which for a call started early can be an earlier rule, so with the option on `agentCalls` can't give judge time per rule. When an earlier rule denies, the calls started early that ended before the deny are listed under the rule the engine was waiting for, so that hook call lists more calls than the serial run would. Read per-rule time from `callMs` where the note is, and from `durationMs` for the first judged rule of a write, which carries no note because it is not started early. A rule started early that denies carries no time of its own, because Probity's violation result has no notes; its trace entry's `durationMs` is only the time the engine waited for it.
 
-**What to measure before turning it on**, for a week or so each way, from the Probity debug log or the Kiro shim's log:
+**What to measure before turning it on**, for a week or so each way, from the Probity debug log or the Kiro shim's log. [`probity-judge-report`](#judge-time-report-probity-judge-report) prints the first two from the debug log, split by ISO week:
 
 - judge durations per call and the wall time of hook calls that ran two or more judges. With the option off, read per-rule judge time from each trace entry's `agentCalls`; with it on, from the `started-early` note's `callMs` (see Traces);
 - how often a judge was unavailable, timed out or reported a rate limit, and how often the chain fell back. Several kiro-cli or Claude Code processes at once can slow each other or reach a provider's rate limit, which the saving above does not account for;
@@ -767,3 +768,28 @@ Three things can still come out differently with the option on, all from timing 
 - **A judge going down mid-call:** serially, a rule after the one that found a judge down skips it and is answered by the next judge of the chain; started together, both may be answered by the first judge.
 
 The same project's replay, with stand-in judges that take each logged call's time, gave 9.8 hours of waiting in place of 17.2, or 8.5 in place of 14.1 once the judge skips of the same release are counted.
+
+## Judge time report (`probity-judge-report`)
+
+Where a project's judge time goes, read from its own Probity debug log, so a judge skip, `concurrentJudges` or a judge change can be measured where it runs ([#265](https://github.com/JJChill/agent-skills/issues/265)).
+
+```sh
+npx probity-judge-report .probity/debug.jsonl [--since 2026-01-05] [--until 2026-02-02] [--json]
+```
+
+- **The log.** Add `--debug .probity/debug.jsonl` to the hook command (`./node_modules/.bin/probity-claude --debug .probity/debug.jsonl`; a relative path is kept in the project directory): Probity appends one line per hook call, with the payload, the response and each rule's trace. Under Kiro, the shim runs Probity without it; add the same flag after `--agent claude-code` in `probity-kiro.sh`, and the log has the same shape, since the shim passes Probity a Claude Code payload. The shim's own log (`PROBITY_KIRO_LOG`) has no rule trace: the report counts its lines as skipped and says how many there were.
+- **Reading.** Line by line, so a log of hundreds of megabytes fits. Lines that aren't a hook call with a trace and a date are counted and skipped. `--since` and `--until` keep the hook calls from the first date up to, not including, the second.
+
+What it prints:
+
+- **Totals:** the period, hook calls read, lines skipped, hook calls that asked a judge, judge calls, judge hours and hook calls denied.
+- **By judging task** (the innermost rule name, `taskOf`): evaluations, passes with no judge call, judged passes, judged denies split into policy and infrastructure (the judge was unavailable or gave no verdict that parsed; `isUnjudgedDeny` in `rules/gates`), judge calls and hours, median and 90th percentile seconds, and the pass rate of judged evaluations. Tasks that never asked a judge or noted a skip are summed in one line.
+- **Passes by note kind and task:** how many skipped the judge, as a share of the task's evaluations, and how many carried the note but were judged.
+- **Kotlin fast-path declines:** writes per `kotlin-fast-path-declined:<reason>`, with their judge hours.
+- **Hook calls with two or more judged rules:** their summed judge time (the wait one after another), the longest per hook call summed (the wait all at once), the difference, and how many had two, three or more judges. Hook calls that ran together get their own row, with what the engine waited. Their per-rule time comes from the `started-early` note's `callMs` and the first judged rule's `durationMs`, never from `agentCalls` (see Traces above). A rule started early that denies has no time of its own; the report counts those hook calls. A hook call whose only early rule denied carries no note, so it is told by its shape: a judged task's deny with no call of its own after a rule that lists two or more calls. In a hook call that ran together, a pass of a judged task counts as judged unless it carries a skip note.
+- **Judges,** by the label in each verdict's `meta` (`kiro:<model>(<effort>)` for `kiroJudge`; `(unlabelled)` when there is none): calls, hours, median and 90th percentile seconds, and how many were unavailable, answered after a fallback, or cut short by the hook deadline.
+- **By ISO week:** judge hours, judged evaluations and skips, to compare the weeks before and after a change.
+
+**What it never prints.** The debug log holds source, file paths, prompts, judge reasons and fallback messages. The report prints counts, durations, percentages, dates and three kinds of name: judging tasks, note kinds and judge labels. A name is printed only when it matches `^[A-Za-z][\w.:()-]{0,79}$`, and a rule name only when it is a wrapper chain of word characters and brackets; anything else is printed as `(other)` and counted. There is no option that prints a log entry.
+
+**Left out.** The report doesn't classify a judged write by what it changed (comments only, imports only, one added test), which would find new skip candidates: that needs the whole file before the write and a Kotlin lexer.
