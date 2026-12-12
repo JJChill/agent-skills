@@ -90,7 +90,7 @@ const stops = (value: unknown) => !isRuleResult(value) || value.kind === 'violat
 
 type Settled = { value: unknown } | { error: unknown } | { cancelled: true }
 type Slot = { call: Call; controller: AbortController; begin: () => void; result: Promise<Settled>; early: boolean }
-type Run = { slots: Map<number, Slot>; queue: Slot[]; running: number }
+type Run = { ctx: RuleContext | undefined; slots: Map<number, Slot>; queue: Slot[]; running: number }
 
 function named(rule: Rule, role: Role, body: Rule): Rule {
   // Probity names a rule in its trace and deny text by `name`; the
@@ -135,10 +135,22 @@ export function concurrentJudges(entries: readonly RuleEntry[], options: Concurr
   }
   const cancel = (action: Action, run: Run, after = -1) => {
     if (after < 0) {
-      runs.delete(action)
+      forget(action, run)
       run.queue.length = 0
     }
     drop(run, [...run.slots].filter(([index]) => index > after).map(([, slot]) => slot))
+  }
+  // Another evaluation may have replaced this run with its own.
+  const forget = (action: Action, run: Run) => {
+    if (runs.get(action) === run) runs.delete(action)
+  }
+  // The action's run, unless it was started for another evaluation of
+  // the same action object: those calls were made with another context.
+  const current = (action: Action, ctx: RuleContext | undefined): Run | undefined => {
+    const run = runs.get(action)
+    if (!run || run.ctx === ctx) return run
+    cancel(action, run)
+    return undefined
   }
   // Calls before `index` that the engine went past: their block did not match after all.
   const passedBy = (run: Run, index: number) => {
@@ -152,7 +164,7 @@ export function concurrentJudges(entries: readonly RuleEntry[], options: Concurr
   }
 
   const start = (action: Action, ctx: RuleContext | undefined, from: number): Run => {
-    const run: Run = { slots: new Map(), queue: [], running: 0 }
+    const run: Run = { ctx, slots: new Map(), queue: [], running: 0 }
     for (let i = from; i < flat.length; i++) {
       const { rule, files } = flat[i]!
       if (!managed[i] || (files && !actionMatchesFilesScope(files, action))) continue
@@ -219,13 +231,13 @@ export function concurrentJudges(entries: readonly RuleEntry[], options: Concurr
   const managedRule = (i: number, rule: Rule): Rule =>
     named(rule, 'managed', async (action, ctx) => {
       if (action.kind !== 'write') return rule(action, ctx)
-      let run = runs.get(action)
+      let run = current(action, ctx)
       if (!run) runs.set(action, (run = start(action, ctx, i)))
       passedBy(run, i)
       const slot = run.slots.get(i)
       if (!slot) return watch(action, run, () => rule(action, ctx))
       run.slots.delete(i)
-      if (run.slots.size === 0) runs.delete(action)
+      if (run.slots.size === 0) forget(action, run)
       slot.call.reached = true
       slot.call.writes.splice(0).forEach((write) => write())
       const settled = await slot.result
@@ -240,7 +252,7 @@ export function concurrentJudges(entries: readonly RuleEntry[], options: Concurr
 
   const watchedRule = (i: number, rule: Rule): Rule =>
     named(rule, 'watched', async (action, ctx) => {
-      const run = runs.get(action)
+      const run = current(action, ctx)
       if (!run) return rule(action, ctx)
       passedBy(run, i)
       return watch(action, run, () => rule(action, ctx))

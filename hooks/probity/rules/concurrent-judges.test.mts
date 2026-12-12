@@ -312,6 +312,33 @@ test('under a limit, a call the engine went past frees its place even if it runs
   assert.equal(clock.now(), 110, 'the serial time: the write does not wait for the 1,000 ms call')
 })
 
+test('the same action evaluated again with another context starts its calls again', async () => {
+  const clock = virtualClock()
+  const log = newLog()
+  const action = write()
+  // Answers with the context it was given, so the result shows which evaluation's call it is.
+  const fromContext: Rule = async function judgeC(_action, ctx) {
+    log.started.push('judgeC')
+    await clock.sleep(100)
+    const verdict = await ctx!.agent!.reason('PROMPT')
+    return { kind: 'violation', reason: verdict.reason }
+  }
+  const answering = (reason: string): RuleContext => ({ agent: { reason: async () => ({ kind: 'violation', reason }) } })
+  const entries = concurrentJudges(
+    [
+      { files: ['**/*.kt'], rules: [judged('judgeA', 30, clock, log)] },
+      { files: ['src/**'], rules: [fromContext] },
+    ],
+    { tasks: TASKS, root: ROOT },
+  )
+  // The trailing block is predicted to match and the engine skips it, so its call is left running.
+  const first = await clock.run(evaluateMispredicted(action, entries, answering('first')))
+  assert.deepEqual(first.decision, { kind: 'allow' })
+  const second = await clock.run(evaluate(action, entries, answering('second')))
+  assert.deepEqual(second.decision, { kind: 'block', reason: 'second' })
+  assert.deepEqual(log.started, ['judgeA', 'judgeC', 'judgeA', 'judgeC'])
+})
+
 test('a state write queued by a call that is then cancelled never lands', async () => {
   const run = async (concurrent: boolean) => {
     const clock = virtualClock()
