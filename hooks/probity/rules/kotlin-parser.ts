@@ -71,14 +71,75 @@ export function isSafeToParseKotlin(text: string): boolean {
   return withinCommentCost(text)
 }
 
+/**
+ * A parse that takes longer than this, in milliseconds, makes every
+ * later parse of a text not already parsed throw in this process. One
+ * hook call is one process, and the single-test fast path parses the
+ * same two texts several times, so one slow text would otherwise cost
+ * the write several slow parses before it reached the judge.
+ */
+export const KOTLIN_PARSE_BUDGET_MS = 1_000
+
+/** How many trees {@link guardKotlinParse} keeps, oldest dropped first. */
+export const KOTLIN_PARSE_CACHE_ENTRIES = 4
+
+export type KotlinParseOptions = {
+  /** Milliseconds from a monotonic clock; `performance.now` by default. */
+  clock?: () => number
+}
+
+/**
+ * Wraps the grammar's `parse` the way {@link loadKotlinAstGrep} uses
+ * it. Text that {@link isSafeToParseKotlin} rejects throws before
+ * anything else is looked at. The same language and text return the
+ * same tree, from a cache of {@link KOTLIN_PARSE_CACHE_ENTRIES} trees;
+ * callers only read the trees, never edit them. Once one parse has
+ * taken longer than {@link KOTLIN_PARSE_BUDGET_MS}, a text not in the
+ * cache throws instead of being parsed, so the callers ask the judge,
+ * while the slow parse's own tree stays usable.
+ */
+export function guardKotlinParse(
+  grammarParse: AstGrepModule['parse'],
+  options: KotlinParseOptions = {},
+): AstGrepModule['parse'] {
+  const clock = options.clock ?? (() => performance.now())
+  const trees = new Map<string, ReturnType<AstGrepModule['parse']>>()
+  let overBudget = false
+  return (language, code) => {
+    if (!isSafeToParseKotlin(code)) throw new Error('Kotlin source not safe to parse')
+    const key = `${language}\u0000${code}`
+    const cached = trees.get(key)
+    if (cached) return cached
+    if (overBudget) throw new Error('Kotlin parsing ran over its time budget in this process')
+    const started = clock()
+    const tree = grammarParse(language, code)
+    if (clock() - started > KOTLIN_PARSE_BUDGET_MS) overBudget = true
+    trees.set(key, tree)
+    if (trees.size > KOTLIN_PARSE_CACHE_ENTRIES) trees.delete(trees.keys().next().value!)
+    return tree
+  }
+}
+
 let astGrep: AstGrepModule | null | undefined
+let parseOptions: KotlinParseOptions = {}
+
+/**
+ * Drops the loaded module with its trees and its budget state, so the
+ * next {@link loadKotlinAstGrep} starts afresh with `options`. For tests,
+ * and for a long-lived process that runs many hook calls.
+ */
+export function resetKotlinAstGrep(options: KotlinParseOptions = {}): void {
+  astGrep = undefined
+  parseOptions = options
+}
 
 /**
  * The ast-grep module with the Kotlin grammar registered, or null when
  * the optional parser packages are not installed on this platform.
- * Callers that get null must fall back to the judge. Its `parse` throws
- * for text that {@link isSafeToParseKotlin} rejects, so no caller can
- * hand such text to the grammar.
+ * Callers that get null must fall back to the judge. Its `parse` is
+ * {@link guardKotlinParse} around the grammar's: it throws for text that
+ * {@link isSafeToParseKotlin} rejects, so no caller can hand such text
+ * to the grammar, and for new text once a parse has run over budget.
  */
 export function loadKotlinAstGrep(): AstGrepModule | null {
   if (astGrep !== undefined) return astGrep
@@ -89,10 +150,7 @@ export function loadKotlinAstGrep(): AstGrepModule | null {
     napi.registerDynamicLanguage({ kotlin: lang.default ?? lang })
     astGrep = {
       registerDynamicLanguage: (langs) => napi.registerDynamicLanguage(langs),
-      parse: (language, code) => {
-        if (!isSafeToParseKotlin(code)) throw new Error('Kotlin source not safe to parse')
-        return napi.parse(language, code)
-      },
+      parse: guardKotlinParse((language, code) => napi.parse(language, code), parseOptions),
     }
   } catch {
     // Optional dependencies unavailable on this install or platform.

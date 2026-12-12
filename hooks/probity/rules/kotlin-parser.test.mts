@@ -5,7 +5,15 @@ import type { Rule } from '@nizos/probity'
 
 import { withKotlinFastPath } from './kotlin.ts'
 import { kotlinEditFacts } from './kotlin-edit-facts.ts'
-import { isSafeToParseKotlin, loadKotlinAstGrep } from './kotlin-parser.ts'
+import {
+  guardKotlinParse,
+  isSafeToParseKotlin,
+  KOTLIN_PARSE_BUDGET_MS,
+  KOTLIN_PARSE_CACHE_ENTRIES,
+  loadKotlinAstGrep,
+  resetKotlinAstGrep,
+  type AstGrepModule,
+} from './kotlin-parser.ts'
 
 // No test here hands an unsafe text to the real parser: past 1,024 open
 // strings the grammar's scanner aborts the whole process. A refusal by
@@ -160,4 +168,103 @@ test('the single-test fast path sends text that is not safe to parse to the judg
   const started = performance.now()
   assert.equal((await fastPath(slow, oneMoreTest(slow, 'check(true)'))).judged, true)
   assert.ok(performance.now() - started < 1000, `took ${Math.round(performance.now() - started)} ms`)
+})
+
+// A stand-in for the grammar's parse that counts its calls and, on a
+// fake clock, takes `cost(code)` milliseconds per parse. No test below
+// depends on how fast the real grammar is.
+function standIn(cost: (code: string) => number = () => 1) {
+  let now = 0
+  const parsed: string[] = []
+  const grammar: AstGrepModule['parse'] = (_language, code) => {
+    parsed.push(code)
+    now += cost(code)
+    return { root: () => ({ kind: () => code }) as never }
+  }
+  return { grammar, parsed, clock: () => now }
+}
+
+test('the same text parsed twice reaches the grammar once and gets the same tree', () => {
+  const { grammar, parsed, clock } = standIn()
+  const parse = guardKotlinParse(grammar, { clock })
+  const first = parse('kotlin', 'val a = 1\n')
+  assert.equal(parse('kotlin', 'val a = 1\n'), first)
+  assert.deepEqual(parsed, ['val a = 1\n'])
+})
+
+test('different texts each reach the grammar', () => {
+  const { grammar, parsed, clock } = standIn()
+  const parse = guardKotlinParse(grammar, { clock })
+  const a = parse('kotlin', 'val a = 1\n')
+  const b = parse('kotlin', 'val b = 2\n')
+  assert.notEqual(a, b)
+  assert.equal(b.root().kind(), 'val b = 2\n')
+  assert.deepEqual(parsed, ['val a = 1\n', 'val b = 2\n'])
+})
+
+test('the cache keeps the newest trees and drops the oldest first', () => {
+  const { grammar, parsed, clock } = standIn()
+  const parse = guardKotlinParse(grammar, { clock })
+  const texts = Array.from({ length: KOTLIN_PARSE_CACHE_ENTRIES + 1 }, (_, i) => `val v${i} = ${i}\n`)
+  for (const text of texts) parse('kotlin', text)
+  // The second to the last are still kept.
+  for (const text of texts.slice(1)) parse('kotlin', text)
+  assert.equal(parsed.length, texts.length)
+  // The first was dropped, so it is parsed again.
+  parse('kotlin', texts[0]!)
+  assert.equal(parsed.length, texts.length + 1)
+})
+
+test('after a parse over the budget, new text throws and the slow tree is still returned', () => {
+  const slow = 'val slow = 1\n'
+  const { grammar, parsed, clock } = standIn((code) => (code === slow ? KOTLIN_PARSE_BUDGET_MS + 1 : KOTLIN_PARSE_BUDGET_MS))
+  const parse = guardKotlinParse(grammar, { clock })
+  // A parse that takes the whole budget, and no more, is within it.
+  parse('kotlin', 'val fast = 1\n')
+  parse('kotlin', 'val next = 1\n')
+  const tree = parse('kotlin', slow)
+  assert.equal(parse('kotlin', slow), tree)
+  assert.equal(parse('kotlin', 'val fast = 1\n').root().kind(), 'val fast = 1\n')
+  assert.throws(() => parse('kotlin', 'val later = 1\n'), /time budget/)
+  assert.deepEqual(parsed, ['val fast = 1\n', 'val next = 1\n', slow])
+})
+
+test('text that is not safe to parse throws before the cache or the budget is looked at', () => {
+  const { grammar, parsed, clock } = standIn(() => KOTLIN_PARSE_BUDGET_MS + 1)
+  const parse = guardKotlinParse(grammar, { clock })
+  assert.throws(() => parse('kotlin', nested(1001)), /not safe to parse/)
+  parse('kotlin', 'val a = 1\n')
+  assert.throws(() => parse('kotlin', nested(1001)), /not safe to parse/)
+  assert.deepEqual(parsed, ['val a = 1\n'])
+})
+
+test('the loader returns the same tree for the same text', () => {
+  const text = `${BEFORE}\nval reused = 1\n`
+  const parser = loadKotlinAstGrep()!
+  assert.equal(parser.parse('kotlin', text), parser.parse('kotlin', text))
+})
+
+test('the single-test fast path sends a write to the judge when its first parse runs over the budget', async () => {
+  const after = oneMoreTest(BEFORE, 'check(true)')
+  try {
+    // Each reading of the clock is a budget and a bit later than the last,
+    // so the first parse runs over it.
+    let now = 0
+    resetKotlinAstGrep({ clock: () => (now += KOTLIN_PARSE_BUDGET_MS + 1) })
+    let calls = 0
+    const result = await withKotlinFastPath(async () => {
+      calls++
+      return { kind: 'pass' }
+    })(
+      { kind: 'write', path: '/project/src/commonTest/kotlin/ExampleTest.kt', content: after },
+      { readFile: async () => ({ kind: 'present', content: BEFORE }) },
+    )
+    assert.equal(calls, 1)
+    assert.deepEqual(result.kind === 'pass' ? result.notes : undefined, [{ kind: 'kotlin-fast-path-unavailable' }])
+    assert.match(result.kind === 'pass' ? (result.reason ?? '') : '', /Kotlin fast path unavailable \(parsing failed\)/)
+  } finally {
+    resetKotlinAstGrep()
+  }
+  // With the real clock the same write gets the fast path.
+  assert.deepEqual((await fastPath(BEFORE, after)).notes, [{ kind: 'fast-path' }])
 })
