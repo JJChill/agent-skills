@@ -4,12 +4,13 @@
 // repoints transcript_path so history-based rules see the sub-agent's
 // work.
 import assert from 'node:assert/strict'
-import { execFileSync, spawnSync } from 'node:child_process'
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { PROBITY_MAX_TRANSCRIPT_BYTES, activeConfig, afterState, debugArgs, isInstallCommand, landedInput, preparePayload, probityDirectory, subagentTranscript, targetsConfig, transcriptTail, withoutRequestBlobs } from './probity-claude.mjs'
 import { landedWithin } from '../rules/landing.ts'
@@ -639,4 +640,862 @@ test('landedInput keeps the spelling of a symlinked project root (#221)', (t) =>
   assert.equal(JSON.parse(landedInput(JSON.stringify(payload), alias, landedWithin)).tool_input.file_path, join(alias, 'src/A.kt'))
   const plain = JSON.stringify({ ...payload, tool_input: { ...payload.tool_input, file_path: join(alias, 'src/A.kt') } })
   assert.equal(landedInput(plain, alias, landedWithin), plain)
+})
+
+// Issue #289: Claude Code lets a call through when its hook exits with a
+// status other than 0 or 2, or runs past the hook timeout. Probity dying
+// without a verdict, or running long, skipped every rule.
+const POSIX = process.platform !== 'win32'
+
+/** The environment for a wrapper run, with no deadline from outside the test unless given. */
+function hookEnv(extra = {}) {
+  const env = { ...process.env }
+  delete env.PROBITY_HOOK_DEADLINE_MS
+  delete env.PROBITY_CLAUDE_TIMEOUT_S
+  return { ...env, ...extra }
+}
+
+/** A config whose one rule runs `body`, with `record(pid)` and a `sleep()` that never ends. */
+function ruleConfig(body) {
+  return `import { spawn } from 'node:child_process'
+import { appendFileSync, writeSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+const ROOT = dirname(fileURLToPath(import.meta.url))
+const record = (pid) => appendFileSync(join(ROOT, 'pids'), pid + '\\n')
+const sleep = () => new Promise(() => setInterval(() => {}, 1000))
+export default { rules: [async function probe() { ${body} }] }
+`
+}
+
+const recorded = (dir) =>
+  existsSync(join(dir, 'pids')) ? readFileSync(join(dir, 'pids'), 'utf8').split('\n').filter(Boolean).map(Number) : []
+
+function alive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error.code === 'EPERM'
+  }
+}
+
+async function waitFor(condition, ms) {
+  for (const end = Date.now() + ms; Date.now() < end; await new Promise((done) => setTimeout(done, 50))) {
+    if (condition()) return true
+  }
+  return condition()
+}
+
+/** Asserts every pid is gone, allowing a moment for an orphan to be reaped. */
+async function assertGone(pids) {
+  await waitFor(() => !pids.some(alive), 3000)
+  assert.deepEqual(pids.filter(alive), [], 'still running')
+}
+
+function ruleProject(t, body) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'probity-claude-crash-')))
+  t.after(() => {
+    for (const pid of recorded(dir).filter(alive)) process.kill(pid, 'SIGKILL')
+    rmSync(dir, { recursive: true, force: true })
+  })
+  symlinkSync(join(HERE, '..', 'node_modules'), join(dir, 'node_modules'), 'dir')
+  writeFileSync(join(dir, 'probity.config.mjs'), ruleConfig(body))
+  return dir
+}
+
+const reasonOf = (stdout) => {
+  try {
+    return JSON.parse(stdout).hookSpecificOutput.permissionDecisionReason
+  } catch {
+    return null
+  }
+}
+
+function runHook(dir, { env = hookEnv(), payload = {} } = {}) {
+  const started = Date.now()
+  const res = spawnSync(process.execPath, [WRAPPER], {
+    cwd: dir,
+    env,
+    encoding: 'utf8',
+    timeout: 15_000,
+    killSignal: 'SIGKILL',
+    input: JSON.stringify({ session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: dir, tool_name: 'Bash', tool_input: { command: 'ls' }, ...payload }),
+  })
+  return { ...res, ms: Date.now() - started, reason: reasonOf(res.stdout) }
+}
+
+test('a Probity child killed by a signal blocks the call, naming the signal (#289)', { skip: !POSIX }, (t) => {
+  const dir = ruleProject(t, 'process.abort()')
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /^Probity: /)
+  assert.match(res.reason, /SIGABRT/)
+  assert.match(res.reason, /no rule judged this call/)
+  assert.ok(res.reason.includes(dir), res.reason)
+})
+
+test('a Probity child that exits 1 with no output blocks the call, naming the status (#289)', (t) => {
+  const dir = ruleProject(t, 'process.exit(1)')
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /^Probity: .*status 1/)
+})
+
+test('the block carries at most the last 500 characters of the child\'s stderr (#289)', (t) => {
+  const dir = ruleProject(t, "writeSync(2, 'head-' + '#'.repeat(2000) + '-tail'); process.exit(1)")
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /-tail/)
+  assert.doesNotMatch(res.reason, /head-/)
+  assert.equal(res.reason.split('#').length - 1, 495)
+})
+
+test('a deny printed before a non-zero exit is forwarded unchanged, with exit 0 (#289)', (t) => {
+  const deny = JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Probity: printed, then exited 3' } })
+  const dir = ruleProject(t, `writeSync(1, ${JSON.stringify(deny)}); process.exit(3)`)
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, deny)
+})
+
+test('an allow is forwarded as before: no output, exit 0 (#289)', (t) => {
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, '')
+  assert.equal(res.stderr, '')
+})
+
+test('a crash in a second tree blocks the call even when the first tree allows (#289)', { skip: !POSIX }, (t) => {
+  const { project, sibling } = siblingLayout(t, { siblingConfig: 'export default { rules: [function crash() { process.abort() }] }\n' })
+  writeFileSync(join(project, 'probity.config.ts'), ALLOW_ALL_CONFIG)
+  symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
+  const res = runHook(project, { payload: { tool_input: { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` } } })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /SIGABRT/)
+  assert.ok(res.reason.includes(sibling), res.reason)
+})
+
+test('when two trees crash, the block names the first (#289)', { skip: !POSIX }, (t) => {
+  const { project, sibling } = siblingLayout(t, { siblingConfig: 'export default { rules: [function crash() { process.exit(7) }] }\n' })
+  writeFileSync(join(project, 'probity.config.ts'), 'export default { rules: [function crash() { process.abort() }] }\n')
+  symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
+  const res = runHook(project, { payload: { tool_input: { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` } } })
+  assert.equal(res.status, 0, res.stderr)
+  assert.ok((res.reason ?? '').startsWith(`Probity: Probity in ${project} was killed by SIGABRT`), res.reason)
+  assert.doesNotMatch(res.reason, /status 7/)
+})
+
+test('an error inside the wrapper itself blocks the call (#289)', { skip: !POSIX || process.getuid?.() === 0 }, (t) => {
+  // An oversized transcript the wrapper can't open: preparePayload throws.
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const transcript = join(dir, 'huge.jsonl')
+  writeFileSync(transcript, '')
+  truncateSync(transcript, PROBITY_MAX_TRANSCRIPT_BYTES + 1)
+  chmodSync(transcript, 0o000)
+  const res = runHook(dir, { payload: { transcript_path: transcript } })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /^Probity: probity-claude failed/)
+  assert.match(res.reason, /EACCES/)
+})
+
+test('a run past PROBITY_CLAUDE_TIMEOUT_S blocks within seconds, and the child is stopped (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(t, 'record(process.pid); await sleep()')
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /^Probity: Probity took longer than 2 seconds in /)
+  assert.ok(res.reason.includes(dir), res.reason)
+  assert.ok(res.ms < 8000, `took ${res.ms} ms`)
+  assert.equal(recorded(dir).length, 1)
+  await assertGone(recorded(dir))
+})
+
+test('a grandchild holding the child\'s stdout open does not keep the wrapper waiting, and is stopped too (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(
+    t,
+    "record(process.pid); record(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'inherit', 'inherit'] }).pid); await sleep()",
+  )
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /took longer than 2 seconds/)
+  assert.ok(res.ms < 8000, `took ${res.ms} ms`)
+  assert.equal(recorded(dir).length, 2)
+  await assertGone(recorded(dir))
+})
+
+test('an earlier PROBITY_HOOK_DEADLINE_MS wins over PROBITY_CLAUDE_TIMEOUT_S (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(t, 'record(process.pid); await sleep()')
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '120', PROBITY_HOOK_DEADLINE_MS: String(Date.now() + 2000) }) })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /took longer than/)
+  assert.ok(res.ms < 8000, `took ${res.ms} ms`)
+  await assertGone(recorded(dir))
+})
+
+test('the children get the wrapper\'s deadline as PROBITY_HOOK_DEADLINE_MS, or an earlier one unchanged (#289)', (t) => {
+  const dir = ruleProject(t, "return { kind: 'violation', reason: 'deadline=' + process.env.PROBITY_HOOK_DEADLINE_MS }")
+  const before = Date.now()
+  const own = runHook(dir)
+  const seen = Number(/deadline=(\d+)$/.exec(own.reason ?? '')?.[1])
+  assert.ok(seen > before + 500_000 && seen <= Date.now() + 540_000, `${own.reason}`)
+  const host = String(Date.now() + 60_000)
+  assert.match(runHook(dir, { env: hookEnv({ PROBITY_HOOK_DEADLINE_MS: host }) }).reason ?? '', new RegExp(`deadline=${host}$`))
+})
+
+test('timeoutSeconds takes a positive number of seconds, else the 540-second default (#289)', async () => {
+  const { timeoutSeconds } = await import('./probity-claude-runs.mjs')
+  for (const raw of [undefined, '', ' ', '0', '-5', 'abc', 'Infinity', 'NaN', '1s', '0x10', '1e-6', '1e3', '+5', '.5', '5.', '0.5', '2147484', '99999999999']) {
+    assert.equal(timeoutSeconds(raw), 540, String(raw))
+  }
+  assert.equal(timeoutSeconds('1'), 1)
+  assert.equal(timeoutSeconds('2.5'), 2.5)
+  assert.equal(timeoutSeconds(' 30 '), 30)
+  assert.equal(timeoutSeconds('2147483'), 2147483)
+})
+
+test('a timeout above 595 seconds warns once on stderr and still lets a quick allow through (#289)', (t) => {
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  for (const raw of ['595.1', '900', '2147483']) {
+    const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: raw }) })
+    assert.equal(res.status, 0, res.stderr)
+    assert.equal(res.stdout, '', raw)
+    const warnings = res.stderr.split('\n').filter((line) => line.includes('PROBITY_CLAUDE_TIMEOUT_S'))
+    assert.equal(warnings.length, 1, res.stderr)
+    assert.match(warnings[0], new RegExp(`${raw} seconds.*at least 5 seconds above it`))
+  }
+  assert.equal(runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '595' }) }).stderr, '')
+})
+
+test('runDeadline counts from the wrapper\'s start and keeps an earlier host deadline as it is (#289)', async () => {
+  const { runDeadline } = await import('./probity-claude-runs.mjs')
+  const now = 1_700_000_000_000
+  const own = runDeadline({ PROBITY_CLAUDE_TIMEOUT_S: '10' }, now, 2)
+  assert.equal(own.deadline, now - 2000 + 10_000)
+  assert.equal(own.env.PROBITY_HOOK_DEADLINE_MS, String(own.deadline))
+  const env = { PROBITY_HOOK_DEADLINE_MS: String(now + 1000) }
+  const host = runDeadline(env, now, 0)
+  assert.equal(host.deadline, now + 1000)
+  assert.equal(host.env, env)
+  assert.equal(runDeadline({ PROBITY_HOOK_DEADLINE_MS: String(now + 9_999_999) }, now, 0).deadline, now + 540_000)
+  assert.equal(runDeadline({ PROBITY_HOOK_DEADLINE_MS: 'soon' }, now, 0).deadline, now + 540_000)
+  // Only a plain integer later than the wrapper's start is a host deadline.
+  for (const raw of ['0', '1000', '-5', '1.5e12', `${now + 1000}.5`, String(now - 2000), String(now - 1000)]) {
+    const ignored = runDeadline({ PROBITY_HOOK_DEADLINE_MS: raw }, now, 1)
+    assert.equal(ignored.deadline, now - 1000 + 540_000, raw)
+    assert.equal(ignored.fromHost, false, raw)
+    assert.equal(ignored.env.PROBITY_HOOK_DEADLINE_MS, String(ignored.deadline), raw)
+  }
+})
+
+test('a host deadline of 0 or 1000 is ignored, so an allow and a deny still go through as they are (#289)', (t) => {
+  const allow = ruleProject(t, "return { kind: 'pass' }")
+  const deny = ruleProject(t, "return { kind: 'violation', reason: 'judged' }")
+  for (const raw of ['0', '1000']) {
+    const allowed = runHook(allow, { env: hookEnv({ PROBITY_HOOK_DEADLINE_MS: raw }) })
+    assert.equal(allowed.status, 0, allowed.stderr)
+    assert.equal(allowed.stdout, '', raw)
+    assert.equal(runHook(deny, { env: hookEnv({ PROBITY_HOOK_DEADLINE_MS: raw }) }).reason, 'Probity: judged', raw)
+  }
+})
+
+test('a host deadline that passed before the runs started blocks with a reason that says so (#289)', (t) => {
+  // The edit's config takes a second to load, so the in-process check
+  // holds the runs back past a deadline 400 ms out.
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const content = 'await new Promise((done) => setTimeout(done, 1000))\nexport default { rules: [] }\n'
+  const res = runHook(dir, {
+    env: hookEnv({ PROBITY_HOOK_DEADLINE_MS: String(Date.now() + 400) }),
+    payload: { tool_name: 'Write', tool_input: { file_path: join(dir, 'probity.config.mjs'), content } },
+  })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /^Probity: the host's hook deadline had already passed before Probity could run in /)
+  assert.doesNotMatch(res.reason, /-?\d+(\.\d+)? seconds?/)
+})
+
+test('timeoutReason never gives zero or negative seconds (#289)', async () => {
+  const { timeoutReason } = await import('./probity-claude.mjs')
+  assert.match(timeoutReason(['/t'], 2, false, false), /took longer than 2 seconds in \/t, and Claude Code lets/)
+  assert.match(timeoutReason(['/t'], 1, true, false), /took longer than 1 second in \/t, and the host lets/)
+  for (const [seconds, fromHost] of [[30, false], [0, true]]) {
+    const reason = timeoutReason(['/t'], seconds, fromHost, true)
+    assert.match(reason, /deadline had already passed before Probity could run in \/t/, `${seconds}`)
+    assert.doesNotMatch(reason, /seconds?/)
+  }
+  // Probity did run: a deadline moments after the wrapper's start passed while it ran.
+  for (const [seconds, fromHost] of [[0.04, true], [0, false], [-5, true], [Number.NaN, false]]) {
+    const reason = timeoutReason(['/t'], seconds, fromHost, false)
+    assert.match(reason, /^Probity: Probity was still running in \/t when the (host's )?hook deadline passed/, `${seconds}`)
+    assert.doesNotMatch(reason, /before Probity could run|seconds?/, `${seconds}`)
+  }
+})
+
+test('a SIGTERM to the wrapper stops the Probity child and what it started (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(
+    t,
+    "record(process.pid); record(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }).pid); await sleep()",
+  )
+  const wrapper = spawn(process.execPath, [WRAPPER], { cwd: dir, env: hookEnv(), stdio: ['pipe', 'ignore', 'ignore'] })
+  wrapper.stdin.end(JSON.stringify({ session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: dir, tool_name: 'Bash', tool_input: { command: 'ls' } }))
+  assert.ok(await waitFor(() => recorded(dir).length === 2, 15_000), 'the rule never ran')
+  wrapper.kill('SIGTERM')
+  const [, signal] = await once(wrapper, 'exit')
+  assert.equal(signal, 'SIGTERM')
+  await assertGone(recorded(dir))
+})
+
+// Issue #289, follow-up: a rule that writes to stdout leaves output the
+// host can't parse, so a deny printed after it was let through.
+const NOISY_DENY = (reason) => JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `Probity: ${reason}` } })
+
+test('a rule that logs to stdout before denying still blocks: the deny alone on stdout, the log on stderr (#289)', (t) => {
+  const dir = ruleProject(t, "console.log('debug line from a rule'); return { kind: 'violation', reason: 'noisy' }")
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, NOISY_DENY('noisy'))
+  assert.match(res.stderr, /debug line from a rule/)
+})
+
+test('noise with no line break right before the deny still blocks (#289)', (t) => {
+  const dir = ruleProject(t, "writeSync(1, 'partial line, no break'); return { kind: 'violation', reason: 'glued' }")
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, NOISY_DENY('glued'))
+  assert.match(res.stderr, /partial line, no break/)
+})
+
+test('noise after the deny, or on both sides of it, still reads as the deny (#289)', async () => {
+  const { hookVerdict } = await import('./probity-claude.mjs')
+  const deny = NOISY_DENY('after')
+  assert.deepEqual(hookVerdict(`${deny}trailing text`), { stdout: deny, noise: 'trailing text' })
+  assert.deepEqual(hookVerdict(`before\n${deny}\nafter`), { stdout: deny, noise: 'before\n\nafter' })
+})
+
+test('a noisy deny in a second tree blocks even when the first tree allows (#289)', { skip: !POSIX }, (t) => {
+  const noisy = "export default { rules: [function noisy() { console.log('sibling noise'); return { kind: 'violation', reason: 'sibling denies' } }] }\n"
+  const { project, sibling } = siblingLayout(t, { siblingConfig: noisy })
+  writeFileSync(join(project, 'probity.config.ts'), ALLOW_ALL_CONFIG)
+  symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
+  const res = runHook(project, { payload: { tool_input: { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` } } })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, NOISY_DENY('sibling denies'))
+})
+
+test('a noisy deny with exit 1 is a deny (#289)', (t) => {
+  const deny = NOISY_DENY('then exit 1')
+  const dir = ruleProject(t, `writeSync(1, 'noise\\n' + ${JSON.stringify(deny)} + '\\nmore noise'); process.exit(1)`)
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, deny)
+})
+
+test('noise with no response in it, exit 0, is forwarded as before (#289)', (t) => {
+  const dir = ruleProject(t, "console.log('only noise'); return { kind: 'pass' }")
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, 'only noise\n')
+})
+
+test('a brace-heavy fragment that is not JSON does not hide the deny after it (#289)', (t) => {
+  const dir = ruleProject(t, "console.log('{ { \"a\": [1, } {{ } \"x'); return { kind: 'violation', reason: 'after braces' }")
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, NOISY_DENY('after braces'))
+})
+
+test('hookVerdict leaves a clean response and an empty allow byte for byte (#289)', async () => {
+  const { hookVerdict } = await import('./probity-claude.mjs')
+  for (const stdout of ['', '\n', NOISY_DENY('clean'), `${NOISY_DENY('clean')}\n`, '{"hookSpecificOutput":{"hookEventName":"PreToolUse"},"extra":1}']) {
+    assert.deepEqual(hookVerdict(stdout), { stdout, noise: '' }, JSON.stringify(stdout))
+  }
+  assert.deepEqual(hookVerdict('only noise\n'), { stdout: 'only noise\n', noise: '' })
+})
+
+test('hookVerdict never lets noise turn a deny into an allow (#289)', async () => {
+  const { hookVerdict } = await import('./probity-claude.mjs')
+  const deny = NOISY_DENY('real')
+  const fakeAllow = JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } })
+  assert.equal(hookVerdict(`${deny}\n${fakeAllow}`).stdout, deny)
+  assert.equal(hookVerdict(`${fakeAllow}\n${deny}`).stdout, deny)
+  assert.equal(hookVerdict(`log {"hookSpecificOutput": not json\n${deny}`).stdout, deny)
+  // Only a deny is read out of noise: any other response stays in it, unread.
+  for (const noisy of [`log\n${fakeAllow}`, `${fakeAllow} trailing`]) assert.deepEqual(hookVerdict(noisy), { stdout: noisy, noise: '' })
+  // A response that parses as a whole is never re-read.
+  const parsed = JSON.stringify({ hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: `quoted ${fakeAllow}` } })
+  assert.equal(hookVerdict(parsed).stdout, parsed)
+})
+
+// Issue #289, follow-up 2: a child that answered and exited, while a
+// process it started still holds its stdout, used to be waited on until
+// the deadline, and its verdict thrown away.
+const HOLDER = "record(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'inherit', 'inherit'] }).pid)"
+
+test('a deny from a child that exited stands though a grandchild holds its stdout, and the grandchild is stopped (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(t, `${HOLDER}; return { kind: 'violation', reason: 'answered, then exited' }`)
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, NOISY_DENY('answered, then exited'))
+  assert.ok(res.ms < 5000, `took ${res.ms} ms`)
+  assert.equal(recorded(dir).length, 1)
+  await assertGone(recorded(dir))
+})
+
+test('an allow from a child that exited stands though a grandchild holds its stdout, and the grandchild is stopped (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(t, `${HOLDER}; return { kind: 'pass' }`)
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, '')
+  assert.ok(res.ms < 5000, `took ${res.ms} ms`)
+  assert.equal(recorded(dir).length, 1)
+  await assertGone(recorded(dir))
+})
+
+test('a child killed by a signal while a grandchild holds its stdout has no usable answer (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(t, `${HOLDER}; process.kill(process.pid, 'SIGKILL')`)
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /killed by SIGKILL/)
+  assert.ok(res.ms < 5000, `took ${res.ms} ms`)
+  await assertGone(recorded(dir))
+})
+
+// Issue #289, follow-up 2: the wrapper ending before main() finishes
+// (an unsettled top-level await exits 13, a throw from a callback exits
+// 1) or hanging outside the runs skipped every rule.
+function runEntry(body, env = hookEnv()) {
+  const script = `import { runAsHook } from ${JSON.stringify(pathToFileURL(WRAPPER).href)}\nawait runAsHook(async () => { ${body} })\n`
+  return spawnSync(process.execPath, ['--input-type=module', '-e', script], { env, encoding: 'utf8', timeout: 15_000, killSignal: 'SIGKILL' })
+}
+
+test('an edit whose config never finishes loading is denied, not let through on exit 13 (#289)', (t) => {
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const config = join(dir, 'probity.config.mjs')
+  const res = runHook(dir, { payload: { tool_name: 'Write', tool_input: { file_path: config, content: 'await new Promise(() => {})\nexport default { rules: [] }\n' } } })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /^Probity: probity-claude failed before any rule judged this call/)
+  assert.match(res.reason, /status 13/)
+  assert.deepEqual(checkCopies(dir), [])
+})
+
+/** The config check's scratch copies left in `dir`. */
+const checkCopies = (dir) => readdirSync(dir).filter((name) => name.startsWith('.probity-config-check-'))
+
+test('an edit whose config keeps loading forever is denied by the backstop after the deadline (#289)', (t) => {
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const config = join(dir, 'probity.config.mjs')
+  const content = 'setInterval(() => {}, 1000)\nawait new Promise(() => {})\nexport default { rules: [] }\n'
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }), payload: { tool_name: 'Write', tool_input: { file_path: config, content } } })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /^Probity: Probity took longer than 2 seconds/)
+  assert.ok(res.ms < 10_000, `took ${res.ms} ms`)
+  assert.deepEqual(checkCopies(dir), [])
+})
+
+// Issue #289, second review: a signal listener for the check made a
+// config that loops synchronously deaf to SIGTERM. The check installs
+// none; a copy a signalled wrapper leaves is removed by the next check.
+for (const [shape, content] of [
+  ['keeps loading asynchronously', 'setInterval(() => {}, 1000)\nawait new Promise(() => {})\nexport default { rules: [] }\n'],
+  ['loops synchronously', 'while (true) {}\n'],
+]) {
+  test(`a SIGTERM ends a wrapper whose checked config ${shape}, and the next check removes the copy it left (#289)`, { skip: !POSIX }, async (t) => {
+    const dir = ruleProject(t, "return { kind: 'pass' }")
+    const config = join(dir, 'probity.config.mjs')
+    const wrapper = spawn(process.execPath, [WRAPPER], { cwd: dir, env: hookEnv(), stdio: ['pipe', 'ignore', 'ignore'] })
+    t.after(() => wrapper.kill('SIGKILL'))
+    wrapper.stdin.end(JSON.stringify({ session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: dir, tool_name: 'Write', tool_input: { file_path: config, content } }))
+    assert.ok(await waitFor(() => checkCopies(dir).length > 0, 15_000), 'the check never started')
+    await new Promise((done) => setTimeout(done, 200))
+    const exited = once(wrapper, 'exit')
+    const sent = Date.now()
+    wrapper.kill('SIGTERM')
+    const ended = await Promise.race([exited, new Promise((done) => setTimeout(() => done(null), 3000))])
+    assert.ok(ended, `still running ${Date.now() - sent} ms after SIGTERM`)
+    assert.equal(ended[1], 'SIGTERM')
+    assert.deepEqual(checkCopies(dir), [`.probity-config-check-${wrapper.pid}.mjs`])
+    const next = runHook(dir, { payload: { tool_name: 'Write', tool_input: { file_path: config, content: 'export default { rules: [] }\n' } } })
+    assert.equal(next.status, 0, next.stderr)
+    assert.deepEqual(checkCopies(dir), [])
+  })
+}
+
+test('the stale-copy sweep leaves a live process\'s copy and files with similar names alone (#289)', (t) => {
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const config = join(dir, 'probity.config.mjs')
+  const dead = spawnSync(process.execPath, ['-e', '']).pid
+  const kept = [
+    `.probity-config-check-${process.pid}.mjs`,
+    // Pid 1 runs as another user: signalling it is refused, which is not "gone".
+    '.probity-config-check-1.mjs',
+    `.probity-config-check-${dead}.mjs.bak`,
+    `.probity-config-check-${dead}-1.mjs`,
+    `.probity-config-check-x${dead}.mjs`,
+    `.probity-config-check-0x${dead.toString(16)}.mjs`,
+    `.probity-config-check-${dead}.ts`,
+    '.probity-config-check-.mjs',
+    `probity-config-check-${dead}.mjs`,
+    // The extension is matched literally, and only a pid as a wrapper writes it counts.
+    `.probity-config-check-${dead}xmjs`,
+    `.probity-config-check-0${dead}.mjs`,
+    '.probity-config-check-99999999999999999999.mjs',
+  ]
+  for (const name of [...kept, `.probity-config-check-${dead}.mjs`]) writeFileSync(join(dir, name), 'user file\n')
+  const res = runHook(dir, { payload: { tool_name: 'Write', tool_input: { file_path: config, content: 'export default { rules: [] }\n' } } })
+  assert.equal(res.status, 0, res.stderr)
+  assert.deepEqual(readdirSync(dir).filter((name) => name.includes('probity-config-check')).sort(), kept.sort())
+  for (const name of kept) assert.equal(readFileSync(join(dir, name), 'utf8'), 'user file\n', name)
+})
+
+// Issue #289, third review: one entry the sweep could not remove made
+// every later check of an edit to the config unable to run.
+test('an entry the stale-copy sweep cannot remove is left in place, and the check still denies a broken edit (#289)', (t) => {
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const config = join(dir, 'probity.config.mjs')
+  const dead = spawnSync(process.execPath, ['-e', '']).pid
+  const name = `.probity-config-check-${dead}.mjs`
+  const stuck = join(dir, name)
+  mkdirSync(stuck)
+  writeFileSync(join(stuck, 'user file'), 'kept\n')
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = runHook(dir, { payload: { tool_name: 'Write', tool_input: { file_path: config, content: 'syntax error (\n' } } })
+    assert.equal(res.status, 0, res.stderr)
+    assert.match(res.reason ?? '', /unable to load/, res.stderr)
+    assert.equal(readFileSync(join(stuck, 'user file'), 'utf8'), 'kept\n')
+    assert.deepEqual(checkCopies(dir), [name])
+  }
+})
+
+const PROBITY_ROOT = join(HERE, '..', 'node_modules', '@nizos', 'probity')
+
+test('the config check never overwrites a file named like its copy, and that is a check that cannot run (#289)', async (t) => {
+  const { configLoadError } = await import('./probity-claude.mjs')
+  const dir = realpathSync(tempDir(t))
+  const config = join(dir, 'probity.config.mjs')
+  writeFileSync(config, 'export default { rules: [] }\n')
+  const clash = join(dir, `.probity-config-check-${process.pid}.mjs`)
+  writeFileSync(clash, 'user file\n')
+  await assert.rejects(configLoadError(PROBITY_ROOT, config, 'export default { rules: [] }\n'), { code: 'EEXIST' })
+  assert.equal(readFileSync(clash, 'utf8'), 'user file\n')
+  // A directory of that name is left alone too, by this check and the next.
+  rmSync(clash)
+  mkdirSync(clash)
+  await assert.rejects(configLoadError(PROBITY_ROOT, config, 'export default { rules: [] }\n'), { code: 'EEXIST' })
+  assert.equal(await configLoadError(PROBITY_ROOT, config), null)
+  assert.ok(statSync(clash).isDirectory())
+})
+
+test('a scratch write the directory refuses is a check that cannot run, and leaves nothing behind (#289)', { skip: !POSIX || process.getuid?.() === 0 }, async (t) => {
+  const { configLoadError } = await import('./probity-claude.mjs')
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const config = join(dir, 'probity.config.mjs')
+  const listeners = Object.fromEntries(['SIGTERM', 'SIGINT', 'SIGHUP', 'exit'].map((name) => [name, process.listenerCount(name)]))
+  chmodSync(dir, 0o555)
+  try {
+    await assert.rejects(configLoadError(PROBITY_ROOT, config, 'export default { rules: [] }\n'), { code: 'EACCES' })
+    assert.deepEqual(Object.fromEntries(Object.keys(listeners).map((name) => [name, process.listenerCount(name)])), listeners)
+    assert.deepEqual(checkCopies(dir), [])
+    // Through the wrapper, the edit goes on to Probity, as for any check that cannot run.
+    const res = runHook(dir, { payload: { tool_name: 'Write', tool_input: { file_path: config, content: 'syntax error (\n' } } })
+    assert.equal(res.status, 0, res.stderr)
+    assert.match(res.stderr, /cannot check the edit to .*EACCES/)
+    assert.equal(res.stdout, '')
+    assert.deepEqual(checkCopies(dir), [])
+  } finally {
+    chmodSync(dir, 0o755)
+  }
+  // The next check, with the directory writable, runs and leaves no copy.
+  assert.equal(await configLoadError(PROBITY_ROOT, config, 'export default { rules: [] }\n'), null)
+  assert.deepEqual(checkCopies(dir), [])
+})
+
+test('a throw from an event callback, an unhandled rejection and an unsettled await each end as a deny (#289)', () => {
+  const cases = {
+    'status 1': "setTimeout(() => { throw new Error('thrown from a callback') }, 10); await new Promise(() => setInterval(() => {}, 1000))",
+    'status 1 ': "setTimeout(() => { Promise.reject(new Error('rejected outside the chain')) }, 10); await new Promise(() => setInterval(() => {}, 1000))",
+    'status 13': 'await new Promise(() => {})',
+  }
+  for (const [status, body] of Object.entries(cases)) {
+    const res = runEntry(body)
+    assert.equal(res.status, 0, `${body}: ${res.stderr}`)
+    assert.match(reasonOf(res.stdout) ?? '', new RegExp(`^Probity: probity-claude failed.*${status.trim()}`), body)
+  }
+})
+
+test('the deliberate exits keep their status and output (#289)', (t) => {
+  // No @nizos/probity to be found: exit 2 with the reason on stderr.
+  const bare = realpathSync(mkdtempSync(join(tmpdir(), 'probity-claude-bare-')))
+  t.after(() => rmSync(bare, { recursive: true, force: true }))
+  const missing = runHook(bare)
+  assert.equal(missing.status, 2)
+  assert.equal(missing.stdout, '')
+  assert.match(missing.stderr, /cannot find @nizos\/probity/)
+  // An edit to a config that already fails to load: exit 0, no output.
+  const { config, dir } = configProject(t, BROKEN_CONFIG)
+  const broken = runHook(dir, { payload: editConfig(config, 'function ran()', 'function ran2()') })
+  assert.equal(broken.status, 0, broken.stderr)
+  assert.equal(broken.stdout, '')
+  assert.match(broken.stderr, /fails to load; not blocking this edit/)
+})
+
+test('runAsHook leaves no exit listener behind once the entry finishes (#289)', async () => {
+  const { runAsHook } = await import('./probity-claude.mjs')
+  const before = process.listenerCount('exit')
+  await runAsHook(async () => {})
+  assert.equal(process.listenerCount('exit'), before)
+})
+
+// Issue #289, review: reading noisy stdout must stay linear, or a long
+// enough log holds the wrapper past the host's timeout.
+const UNCLOSED = '{"hookSpecificOutput":['.repeat(20_000)
+
+test('hookVerdict reads hundreds of KiB of unclosed response starts quickly, on one line or many (#289)', async () => {
+  const { hookVerdict } = await import('./probity-claude.mjs')
+  const deny = NOISY_DENY('after the starts')
+  for (const noise of [UNCLOSED, UNCLOSED.replaceAll('[', '[\n'), '{"hookSpecificOutput":'.repeat(20_000)]) {
+    const started = performance.now()
+    assert.deepEqual(hookVerdict(noise), { stdout: noise, noise: '' })
+    assert.equal(hookVerdict(`${noise}${deny}`).stdout, deny)
+    assert.equal(hookVerdict(`${noise}\n${deny}`).stdout, deny)
+    assert.ok(performance.now() - started < 1000, `took ${Math.round(performance.now() - started)} ms`)
+  }
+})
+
+test('the wrapper reads hundreds of KiB of unclosed response starts well within its deadline (#289)', (t) => {
+  const dir = ruleProject(t, `await new Promise((done) => process.stdout.write(${JSON.stringify(UNCLOSED)}, done)); return { kind: 'pass' }`)
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, UNCLOSED)
+  assert.ok(res.ms < 4000, `took ${res.ms} ms`)
+})
+
+// Issue #289, review: a signal to the wrapper while a tree is already
+// being stopped (at the deadline or after a drain) re-raised at once and
+// left the processes running; so did a second signal.
+const STUBBORN = "process.on('SIGTERM', () => {}); record(process.pid); await sleep()"
+
+/** Starts the wrapper, sends it `signals` at the given times after the rule ran, and waits for it to end. */
+async function signalWrapper(dir, env, signals) {
+  const wrapper = spawn(process.execPath, [WRAPPER], { cwd: dir, env, stdio: ['pipe', 'ignore', 'ignore'] })
+  wrapper.stdin.end(JSON.stringify({ session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: dir, tool_name: 'Bash', tool_input: { command: 'ls' } }))
+  const exited = once(wrapper, 'exit')
+  const started = Date.now()
+  assert.ok(await waitFor(() => recorded(dir).length > 0, 15_000), 'the rule never ran')
+  for (const [at, signal] of signals) {
+    await new Promise((done) => setTimeout(done, Math.max(0, started + at - Date.now())))
+    wrapper.kill(signal)
+  }
+  return exited
+}
+
+test('a SIGTERM just after the deadline still stops a child that ignores SIGTERM (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(t, STUBBORN)
+  // The deadline counts from the wrapper's start, about when the rule records.
+  await signalWrapper(dir, hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }), [[2300, 'SIGTERM']])
+  assert.equal(recorded(dir).length, 1)
+  await assertGone(recorded(dir))
+})
+
+test('two SIGTERMs 50 ms apart still stop a child that ignores SIGTERM (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(t, STUBBORN)
+  await signalWrapper(dir, hookEnv(), [[300, 'SIGTERM'], [350, 'SIGTERM']])
+  assert.equal(recorded(dir).length, 1)
+  await assertGone(recorded(dir))
+})
+
+/** Starts the wrapper and, once the rule recorded a pid, sends `signals`, each `[ms after the previous one, signal]`. */
+async function signalAfterRule(dir, signals) {
+  const wrapper = spawn(process.execPath, [WRAPPER], { cwd: dir, env: hookEnv(), stdio: ['pipe', 'pipe', 'ignore'] })
+  let stdout = ''
+  wrapper.stdout.on('data', (chunk) => (stdout += chunk))
+  wrapper.stdin.end(JSON.stringify({ session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: dir, tool_name: 'Bash', tool_input: { command: 'ls' } }))
+  const exited = once(wrapper, 'close')
+  assert.ok(await waitFor(() => recorded(dir).length > 0, 15_000), 'the rule never ran')
+  for (const [after, signal] of signals) {
+    await new Promise((done) => setTimeout(done, after))
+    wrapper.kill(signal)
+  }
+  const [code, signal] = await exited
+  return { code, signal, stdout }
+}
+
+// Issue #289, second review: the signal path's grace period and its
+// listeners after the runs ended were untested (mutations N16, N10).
+test('a SIGTERM gives the child the grace period to stop a judge it started in a group of its own (#289)', { skip: !POSIX }, async (t) => {
+  // As a kiro-cli judge is started: the child kills the judge's group 200 ms after SIGTERM.
+  const dir = ruleProject(
+    t,
+    "const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: true }); record(g.pid); process.on('SIGTERM', () => setTimeout(() => { process.kill(-g.pid, 'SIGKILL'); process.exit(143) }, 200)); await sleep()",
+  )
+  const { signal } = await signalAfterRule(dir, [[300, 'SIGTERM']])
+  assert.equal(signal, 'SIGTERM')
+  await assertGone(recorded(dir))
+})
+
+test('a second SIGTERM after the child died cannot cut short the stop of what is left in its group (#289)', { skip: !POSIX }, async (t) => {
+  // The child dies on SIGTERM; a process it started ignores SIGTERM and holds no pipe.
+  const dir = ruleProject(t, `record(spawn(process.execPath, ['-e', ${JSON.stringify("process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)")}], { stdio: 'ignore' }).pid); await sleep()`)
+  const { signal } = await signalAfterRule(dir, [[300, 'SIGTERM'], [200, 'SIGTERM']])
+  assert.equal(signal, 'SIGTERM')
+  await assertGone(recorded(dir))
+})
+
+test('a SIGINT to the wrapper reaches the child as SIGINT (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(
+    t,
+    "for (const name of ['SIGINT', 'SIGTERM']) process.on(name, () => { appendFileSync(join(ROOT, 'got'), name); process.exit(1) }); record(process.pid); await sleep()",
+  )
+  const { signal } = await signalAfterRule(dir, [[300, 'SIGINT']])
+  assert.equal(signal, 'SIGINT')
+  assert.equal(readFileSync(join(dir, 'got'), 'utf8'), 'SIGINT')
+})
+
+test('a wrapper ended by a forwarded signal prints nothing to stdout (#289)', { skip: !POSIX }, async (t) => {
+  // The child dies on the SIGTERM forwarded to it: no deny may blame Probity for the host's signal.
+  const dir = ruleProject(t, 'record(process.pid); await sleep()')
+  const { signal, stdout } = await signalAfterRule(dir, [[300, 'SIGTERM']])
+  assert.equal(signal, 'SIGTERM')
+  assert.equal(stdout, '')
+  await assertGone(recorded(dir))
+})
+
+// Issue #289, review: conditions of the stop and the deadline that no
+// test pinned (the reviewer's surviving mutations M8, M9, M15, M16, M17,
+// M26 and M27).
+test('a deadline that falls inside the drain keeps the exited child\'s verdict (#289)', { skip: !POSIX }, async (t) => {
+  // The child answers 400 ms before the deadline, while a grandchild holds its pipe.
+  const dir = ruleProject(
+    t,
+    `${HOLDER}; await new Promise((done) => setTimeout(done, Number(process.env.PROBITY_HOOK_DEADLINE_MS) - Date.now() - 400)); return { kind: 'violation', reason: 'answered just before the deadline' }`,
+  )
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.reason, 'Probity: answered just before the deadline')
+  await assertGone(recorded(dir))
+})
+
+test('a child that outlives SIGTERM at the deadline is killed after the grace period (#289)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(t, STUBBORN)
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
+  assert.match(res.reason ?? '', /took longer than 2 seconds/)
+  assert.equal(recorded(dir).length, 1)
+  await assertGone(recorded(dir))
+})
+
+test('a pipe holder outside the child\'s process group does not keep the wrapper waiting past the deadline (#289)', { skip: !POSIX }, (t) => {
+  const dir = ruleProject(
+    t,
+    "record(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'inherit', 'inherit'], detached: true }).pid); await sleep()",
+  )
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /took longer than 2 seconds/)
+  assert.ok(res.ms < 8000, `took ${res.ms} ms`)
+})
+
+test('a deny in time from one tree beats a timeout in another (#289)', { skip: !POSIX }, (t) => {
+  const hang = "export default { rules: [async function hang() { await new Promise(() => setInterval(() => {}, 1000)) }] }\n"
+  const { project, sibling } = siblingLayout(t, { siblingConfig: hang })
+  writeFileSync(join(project, 'probity.config.ts'), "export default { rules: [function deny() { return { kind: 'violation', reason: 'denied in time' } }] }\n")
+  symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
+  const res = runHook(project, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }), payload: { tool_input: { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` } } })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.reason, 'Probity: denied in time')
+})
+
+test('a child gets the grace period after SIGTERM to stop what it started (#289)', { skip: !POSIX }, (t) => {
+  const dir = ruleProject(
+    t,
+    "process.on('SIGTERM', () => setTimeout(() => { appendFileSync(join(ROOT, 'stopped'), 'yes'); process.exit(0) }, 200)); await sleep()",
+  )
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
+  assert.match(res.reason ?? '', /took longer than 2 seconds/)
+  assert.ok(existsSync(join(dir, 'stopped')), 'the child was killed before it could clean up')
+})
+
+test('what a child started gets the grace period too, after the child itself is gone (#289)', { skip: !POSIX }, (t) => {
+  // Probity dies on SIGTERM at once; the process it started takes 200 ms to finish.
+  const dir = ruleProject(
+    t,
+    `spawn(process.execPath, ['-e', ${JSON.stringify("process.on('SIGTERM', () => setTimeout(() => { require('fs').appendFileSync(process.argv[1], 'yes'); process.exit(0) }, 200)); setInterval(() => {}, 1000)")}, join(ROOT, 'stopped')], { stdio: 'ignore' }); await sleep()`,
+  )
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
+  assert.match(res.reason ?? '', /took longer than 2 seconds/)
+  assert.ok(existsSync(join(dir, 'stopped')), 'the process Probity started was killed before it could clean up')
+})
+
+test('a pipe holder that needs a moment to stop after the drain gets the grace period (#289)', { skip: !POSIX }, async (t) => {
+  // The child allows and exits; the process it started holds its stdout and takes 200 ms to finish on SIGTERM.
+  const holder = "process.on('SIGTERM', () => setTimeout(() => { require('fs').appendFileSync(process.argv[1], 'yes'); process.exit(0) }, 200)); setInterval(() => {}, 1000)"
+  const dir = ruleProject(t, `record(spawn(process.execPath, ['-e', ${JSON.stringify(holder)}, join(ROOT, 'stopped')], { stdio: ['ignore', 'inherit', 'inherit'] }).pid); return { kind: 'pass' }`)
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, '')
+  assert.ok(await waitFor(() => existsSync(join(dir, 'stopped')), 1000), 'the pipe holder was killed before it could finish')
+  await assertGone(recorded(dir))
+})
+
+test('a deny split across lines is not read out of noise (#289)', async () => {
+  const { hookVerdict } = await import('./probity-claude.mjs')
+  const split = NOISY_DENY('split').replace('{"hookSpecificOutput":{', '{"hookSpecificOutput":{\n')
+  for (const noisy of [`noise\n${split}`, `noise ${split}\ntail`]) assert.deepEqual(hookVerdict(noisy), { stdout: noisy, noise: '' })
+})
+
+test('of two denies in noise, the last one wins (#289)', async () => {
+  const { hookVerdict } = await import('./probity-claude.mjs')
+  const first = NOISY_DENY('first')
+  const last = NOISY_DENY('last')
+  assert.deepEqual(hookVerdict(`log ${first} more\n${last} tail`), { stdout: last, noise: `log ${first} more\n tail` })
+})
+
+test('a deny whose reason has an escaped quote before a brace is still read out of noise (#289)', async () => {
+  const { hookVerdict } = await import('./probity-claude.mjs')
+  // One escaped quote: in pairs, misreading them cancels out.
+  const deny = NOISY_DENY('a lone " then } brace')
+  assert.equal(hookVerdict(`noise\n${deny}`).stdout, deny)
+})
+
+test('a signal also stops what a tree that already answered left in its process group (#289)', { skip: !POSIX }, async (t) => {
+  // The project tree allows at once but leaves a process in its group;
+  // the sibling tree is still running when the wrapper is signalled.
+  const leaves = `import { spawn } from 'node:child_process'
+import { appendFileSync } from 'node:fs'
+export default { rules: [function leaves() {
+  const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' })
+  appendFileSync(${JSON.stringify('PIDS')}, g.pid + '\\n')
+  return { kind: 'pass' }
+}] }
+`
+  const hangs = `import { appendFileSync } from 'node:fs'
+export default { rules: [async function hangs() {
+  appendFileSync(${JSON.stringify('PIDS')}, process.pid + '\\n')
+  await new Promise(() => setInterval(() => {}, 1000))
+}] }
+`
+  const { project, sibling } = siblingLayout(t, { siblingConfig: 'export default {}\n' })
+  const pids = join(project, 'pids')
+  t.after(() => {
+    for (const pid of recorded(project).filter(alive)) process.kill(pid, 'SIGKILL')
+  })
+  writeFileSync(join(project, 'probity.config.mjs'), leaves.replace('"PIDS"', JSON.stringify(pids)))
+  rmSync(join(project, 'probity.config.ts'))
+  rmSync(join(sibling, 'probity.config.ts'))
+  writeFileSync(join(sibling, 'probity.config.mjs'), hangs.replace('"PIDS"', JSON.stringify(pids)))
+  symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
+  const payload = { session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: project, tool_name: 'Bash', tool_input: { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` } }
+  const wrapper = spawn(process.execPath, [WRAPPER], { cwd: project, env: hookEnv(), stdio: ['pipe', 'ignore', 'ignore'] })
+  wrapper.stdin.end(JSON.stringify(payload))
+  assert.ok(await waitFor(() => recorded(project).length === 2, 15_000), 'the rules never ran')
+  // Let the project tree finish and close its pipes.
+  await new Promise((done) => setTimeout(done, 500))
+  wrapper.kill('SIGTERM')
+  await once(wrapper, 'exit')
+  await assertGone(recorded(project))
+})
+
+test('a deny printed by a child that then hangs is reported as a timeout (#289)', { skip: !POSIX }, (t) => {
+  const deny = NOISY_DENY('printed, then hung')
+  const dir = ruleProject(t, `await new Promise((done) => process.stdout.write(${JSON.stringify(deny)}, done)); record(process.pid); await sleep()`)
+  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.reason ?? '', /^Probity: Probity took longer than 2 seconds/)
 })
