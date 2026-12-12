@@ -393,15 +393,18 @@ def timeout_message(seconds, events, started, now, log_path=None):
     parts = [f"Probity took longer than {seconds}s to judge this call. kiro-cli 3.x lets a call "
              "through when its hook runs past 60 s, so the shim blocks it instead."]
     into = lambda event: max(0, round(event["at"] / 1000 - started))
+    # Asks still unanswered, per judge, oldest first: judges started
+    # together can ask one judge again before its first answer.
     pending = {}
     for event in events:
         if event.get("event") == "ask":
-            pending[event["judge"]] = event
-        elif event.get("event") == "answer":
-            pending.pop(event["judge"], None)
+            pending.setdefault(event["judge"], []).append(event)
+        elif event.get("event") == "answer" and pending.get(event["judge"]):
+            pending[event["judge"]].pop(0)
+    pending = [ask for asks in pending.values() for ask in asks]
     answers = [e for e in events if e.get("event") == "answer"]
     if pending:
-        event = max(pending.values(), key=lambda e: e["at"])
+        event = max(pending, key=lambda e: e["at"])
         parts.append(f"It was waiting on the {event['judge']} judge, asked {into(event)} s into the call "
                      f"({max(0, round(now - event['at'] / 1000))} s before the block).")
     elif answers:

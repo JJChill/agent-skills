@@ -292,6 +292,32 @@ with tempfile.TemporaryDirectory() as d:
         check(f"PROBITY_KIRO_EDIT_WAIT_S={value!r} waits {expected} s", translate.edit_wait_seconds() == expected)
 del os.environ["PROBITY_KIRO_EDIT_WAIT_S"]
 
+# The deadline message names the judge Probity was waiting on. With judges
+# started together, one judge can be asked twice before either answers.
+started = 1000.0
+ask = lambda judge, s: {"event": "ask", "judge": judge, "at": int((started + s) * 1000)}
+answer = lambda judge, s: {"event": "answer", "judge": judge, "at": int((started + s) * 1000), "kind": "pass"}
+head = ("Probity took longer than 50s to judge this call. kiro-cli 3.x lets a call through when its "
+        "hook runs past 60 s, so the shim blocks it instead. ")
+tail = " Retry it; if this keeps happening, use a faster judge or raise PROBITY_KIRO_TIMEOUT_S (57 at most)."
+serial = (
+    ([], "No kiroJudge or claudeJudge had been asked yet: the time went to Probity's startup and rules, "
+         "or to a judge that doesn't report itself."),
+    ([ask("kiro", 3)], "It was waiting on the kiro judge, asked 3 s into the call (47 s before the block)."),
+    ([ask("claude:x", 1), answer("claude:x", 9), ask("kiro", 12)],
+     "It was waiting on the kiro judge, asked 12 s into the call (38 s before the block)."),
+    ([ask("kiro", 2), answer("kiro", 20)],
+     "Its last judge (kiro) answered 20 s into the call; the rest went to Probity's rules."),
+    ([ask("kiro", 2), answer("kiro", 8), ask("kiro", 9), answer("kiro", 30)],
+     "Its last judge (kiro) answered 30 s into the call; the rest went to Probity's rules."),
+)
+for i, (events, middle) in enumerate(serial, 1):
+    check(f"deadline message, one judge at a time, case {i}: {middle[:40]}",
+          translate.timeout_message(50, events, started, started + 50) == head + middle + tail)
+check("deadline message: two asks to one judge and one answer is still waiting on that judge",
+      translate.timeout_message(50, [ask("kiro", 0), ask("kiro", 1), answer("kiro", 10)], started, started + 50)
+      == head + "It was waiting on the kiro judge, asked 1 s into the call (49 s before the block)." + tail)
+
 if failures:
     print(f"\n{len(failures)} check(s) failed")
     raise SystemExit(1)
