@@ -449,9 +449,10 @@ export function withAcceptanceLanguageFastPath(rule: Rule): Rule {
  * Deterministic pass for a spec-layer write that adds no specification
  * wording, decided on the whole file before and after it:
  *   - a Gherkin `.feature` write whose steps, titles, descriptions,
- *     tables, doc strings and `# language:` header are the same lines in
- *     the same order ({@link gherkinEditFacts}), so it changes only tag,
- *     comment or blank lines; removing `@wip` is the common one;
+ *     tables and `# language:` header are the same lines in the same
+ *     order ({@link gherkinEditFacts}), so it changes only tag, comment
+ *     or blank lines; removing `@wip` is the common one. A file with a
+ *     doc string anywhere, before or after, is always judged;
  *   - a Kotlin `.kt` or `.kts` write that changes only comments or
  *     whitespace, by both readings of {@link kotlinEditFacts}.
  * A tag or comment the write adds is text a reader still sees, so one

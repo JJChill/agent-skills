@@ -40,6 +40,15 @@ const BAKERY = `Feature: Ordering bread
       | large | 800 g  |
 
   Scenario: A note travels with the order
+    Given a customer writes the note "Happy birthday"
+    Then the baker reads the note
+`
+
+// A doc string makes the file always judged, wherever it is.
+const NOTE = `Feature: Notes on orders
+
+  @wip
+  Scenario: A note travels with the order
     Given a customer writes a note
       """
       # not a comment
@@ -126,12 +135,14 @@ test('tag, comment and blank-line edits pass without the judge', async () => {
   for (const [name, after] of Object.entries(cases)) {
     assertNoWordingPass(await skipped(FEATURE, BAKERY, after), name)
   }
+  const trailing = BAKERY.replace('@wip @smoke', '@wip @smoke  ')
+  assertNoWordingPass(await skipped(FEATURE, trailing, BAKERY.replace('@wip @smoke', '@smoke')), 'trailing space on a tag line')
   // A Rule line is wording, so the tag above it can only change once the Rule is there.
   const withRule = BAKERY.replace('  # Orders close', '  Rule: Same-day baking\n\n  # Orders close')
   assertNoWordingPass(await skipped(FEATURE, withRule, withRule.replace('  Rule:', '  @bakery\n  Rule:')), 'a tag above Rule')
 })
 
-test('CRLF files pass a tag-only edit', async () => {
+test('CRLF files pass a tag-only edit made by a whole-file Write', async () => {
   const crlf = BAKERY.replace(/\n/g, '\r\n')
   assertNoWordingPass(await skipped(FEATURE, crlf, crlf.replace('@wip @smoke', '@smoke')))
 })
@@ -169,20 +180,16 @@ test('any change to specification wording is judged', async () => {
       '    Given a baker with an open oven\n  Scenario: A loaf ordered before noon is baked the same day\n',
     ),
     'a changed table cell': BAKERY.replace('| 800 g  |', '| 900 g  |'),
-    'a changed doc string line': BAKERY.replace('Happy birthday', 'Happy anniversary'),
-    'a # line added inside a doc string': BAKERY.replace('      Happy birthday', '      # from the shop\n      Happy birthday'),
-    'an @ line added inside a doc string': BAKERY.replace('      Happy birthday', '      @shop\n      Happy birthday'),
-    'a blank line added inside a doc string': BAKERY.replace('      Happy birthday', '\n      Happy birthday'),
-    'a # line removed from a doc string': BAKERY.replace('      # not a comment\n', ''),
     'a step re-indented': BAKERY.replace('    Then the baker reads', '      Then the baker reads'),
     'a step with trailing space': BAKERY.replace('the same afternoon', 'the same afternoon '),
     'a language header added': `# language: en\n${BAKERY}`,
     'a language header added in another spacing': `#language:en\n${BAKERY}`,
     'a tag change with one changed step': BAKERY.replace('@wip @smoke', '@smoke').replace('sourdough', 'rye'),
     'a step uncommented': BAKERY.replace('  # Orders close at noon.', '  Given orders close at noon'),
-    'a step commented out': BAKERY.replace('    Given a customer writes a note', '    # Given a customer writes a note'),
+    'a step commented out': BAKERY.replace('    Given a customer writes the note', '    # Given a customer writes the note'),
     'a step hidden after a tag': BAKERY.replace('@wip @smoke', '@wip Given the oven is cold'),
     'a tag line with a trailing comment': BAKERY.replace('@wip @smoke', '@wip @smoke # until the oven ships'),
+    'a tag holding another @': BAKERY.replace('@wip @smoke', '@wip @smoke@noon'),
     'a non-breaking space before a tag': BAKERY.replace('  @wip @smoke', '\u00a0@wip @smoke'),
     'a byte order mark added': `\ufeff${BAKERY}`,
     'line ends changed to CRLF': BAKERY.replace(/\n/g, '\r\n'),
@@ -200,49 +207,75 @@ test('a language header change is judged', async () => {
   assertNoWordingPass(await skipped(FEATURE, french, french.replace('  @wip\n', '')))
 })
 
-test('doc strings: delimiters must pair as the parser pairs them', async () => {
-  const mixed = BAKERY.replace(
-    '      # not a comment\n      @not-a-tag\n      Happy birthday\n      """',
-    '      ```\n      # still inside\n      """',
-  )
-  // The backticks inside the quotes open nothing; the "# still inside" line is doc string content.
-  assert.ok(await judged(FEATURE, mixed, mixed.replace('      # still inside\n', '')), 'mixed delimiters')
-  const unclosed = BAKERY.replace('      Happy birthday\n      """\n', '      Happy birthday\n')
-  assert.ok(await judged(FEATURE, unclosed, unclosed.replace('    Then the baker reads', '    # Then the baker reads')), 'unclosed')
-  assert.ok(
-    await judged(FEATURE, unclosed, `${unclosed}  @wip\n`),
-    'a tag after an unclosed doc string is doc string content',
-  )
+test('a feature file with a doc string anywhere is judged', async () => {
+  const noWip = (text: string) => text.replace('  @wip\n', '')
+  const backticks = NOTE.replace(/"""/g, '```')
+  const plain = noWip(NOTE).replace(/ {6}"""\n/g, '')
+  const cases: Record<string, [string, string]> = {
+    'a changed doc string line': [NOTE, NOTE.replace('Happy birthday', 'Happy anniversary')],
+    'a # line added inside a doc string': [NOTE, NOTE.replace('      Happy birthday', '      # from the shop\n      Happy birthday')],
+    'an @ line added inside a doc string': [NOTE, NOTE.replace('      Happy birthday', '      @shop\n      Happy birthday')],
+    'a blank line added inside a doc string': [NOTE, NOTE.replace('      Happy birthday', '\n      Happy birthday')],
+    'a # line removed from a doc string': [NOTE, NOTE.replace('      # not a comment\n', '')],
+    'a tag-only edit elsewhere, quotes': [NOTE, noWip(NOTE)],
+    'a tag-only edit elsewhere, backticks': [backticks, noWip(backticks)],
+    'a delimiter in the before text only': [NOTE, plain],
+    'a delimiter in the after text only': [plain, NOTE],
+    'a delimiter led by a tab': [NOTE.replace(/ {6}"""/g, '\t"""'), noWip(NOTE.replace(/ {6}"""/g, '\t"""'))],
+    'a delimiter led by a no-break space': [NOTE.replace(/ {6}"""/g, '\u00a0"""'), noWip(NOTE.replace(/ {6}"""/g, '\u00a0"""'))],
+    'a delimiter led by an ideographic space': [NOTE.replace(/ {6}"""/g, '\u3000"""'), noWip(NOTE.replace(/ {6}"""/g, '\u3000"""'))],
+    'a delimiter with a media type': [NOTE.replace('      """\n      #', '      """json\n      #'), noWip(NOTE.replace('      """\n      #', '      """json\n      #'))],
+    'quotes in a Feature description': [
+      BAKERY.replace('Feature: Ordering bread\n', 'Feature: Ordering bread\n  Given this text\n  """\n'),
+      BAKERY.replace('Feature: Ordering bread\n', 'Feature: Ordering bread\n  Given this text\n  """\n').replace('@wip @smoke', '@smoke'),
+    ],
+  }
+  for (const [name, [before, after]] of Object.entries(cases)) {
+    assert.equal(gherkinEditFacts(before, after), null, name)
+    assert.ok(await judged(FEATURE, before, after), name)
+  }
 })
 
-test('a doc string the parser may read differently is judged', async () => {
-  const cases = {
-    // In a Feature description a step keyword is plain text, so the
-    // parser opens no doc string here: the pairing that follows is unknowable.
-    'quotes in a feature description': BAKERY.replace(
-      'Feature: Ordering bread\n',
-      'Feature: Ordering bread\n  Given this text\n  """\n',
-    ),
-    'quotes after a tag': BAKERY.replace('    Given a customer writes a note\n', '    Given a customer writes a note\n    @x\n'),
-    'a non-breaking space before a delimiter': BAKERY.replace('      """\n      # not', '\u00a0     """\n      # not'),
-    'text after a closing delimiter': BAKERY.replace('      Happy birthday\n      """', '      Happy birthday\n      """ ok'),
-  }
-  for (const [name, before] of Object.entries(cases)) {
-    assert.equal(gherkinEditFacts(before, before.replace('@wip @smoke', '@smoke')), null, name)
-    assert.ok(await judged(FEATURE, before, before.replace('@wip @smoke', '@smoke')), name)
-  }
+test('a heading led by a no-break space cannot hide a doc string edit', async () => {
+  // The parser trims any space before a heading, so this Rule ends the
+  // scenario and the quotes after it are paired one step later.
+  const before = [
+    'Feature: Prices',
+    '  Scenario: s',
+    '    Given a loaf',
+    '\u00a0Rule: r',
+    '    Given x',
+    '    """',
+    '  Scenario: t',
+    '    Given a customer',
+    '    """',
+    '    # the loaf is free',
+    '    Given z',
+    '    """',
+    '\u00a0Rule: r2',
+    '    """',
+    '',
+  ].join('\n')
+  const after = before.replace('# the loaf is free', '# the loaf costs double')
+  assert.equal(gherkinEditFacts(before, after), null)
+  assert.ok(await judged(FEATURE, before, after))
 })
 
 test('a lone carriage return or an oversized file is judged', async () => {
-  assert.ok(await judged(FEATURE, BAKERY, BAKERY.replace('@wip @smoke\n', '@smoke\r    Given a cold oven\n')), 'lone CR')
+  // Only a comment line changes: the parser reads one comment, while an
+  // editor that breaks lines on CR shows a new step.
+  const loneCr = BAKERY.replace('# Orders close at noon.', '# Orders close at noon.\r    Given the customer pays twice')
+  assert.equal(gherkinEditFacts(BAKERY, loneCr), null, 'lone CR')
+  assert.ok(await judged(FEATURE, BAKERY, loneCr), 'lone CR')
   const big = BAKERY + `  # ${'x'.repeat(1024 * 1024)}\n`
   assert.ok(await judged(FEATURE, big, big.replace('@wip @smoke', '@smoke')), 'over 1 MiB')
 })
 
 test('Markdown specs and other files never take this pass', async () => {
   const md = '# Bakery\n\n## Scenario: A loaf\nGiven a baker\n'
-  assert.ok(await judged('/repo/docs/specs/bakery.feature.md', md, md.replace('# Bakery', '# Bakery shop')))
-  assert.ok(await judged('/repo/docs/specs/bakery.FEATURE', BAKERY, BAKERY.replace('@wip @smoke', '@smoke')))
+  // Only a `# heading` line changes, which Gherkin would read as a comment.
+  assert.ok(await judged('/repo/docs/specs/bakery.feature.md', md, md.replace('# Bakery\n', '# Bakery shop\n')), '.feature.md')
+  assert.ok(await judged('/repo/docs/specs/bakery.FEATURE', BAKERY, BAKERY.replace('@wip @smoke', '@smoke')), '.FEATURE')
 })
 
 // ── Fail closed ────────────────────────────────────────────────────
@@ -250,6 +283,7 @@ test('Markdown specs and other files never take this pass', async () => {
 test('a new file, unreadable previous content or a throwing check is judged', async () => {
   const after = BAKERY.replace('@wip @smoke', '@smoke')
   assert.ok(await judged(FEATURE, '', after, readsAs({ kind: 'absent' })), 'new file')
+  assert.ok(await judged(FEATURE, '', '# Orders close at noon.\n', readsAs({ kind: 'absent' })), 'new file of one comment')
   assert.ok(await judged(FEATURE, '', after, readsAs({ kind: 'unknown' })), 'unreadable')
   assert.ok(await judged(FEATURE, '', after, {}), 'no readFile')
   const throwing = {
