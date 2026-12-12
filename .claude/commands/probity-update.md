@@ -66,11 +66,15 @@ From 0.4.72 (#219), the shell-write screen lets binary assets (images, fonts, au
 
 From 0.4.67, the mutation-probe and characterization round-trips (`withMutationProbe`, `enforceProbeReversion`, `withCharacterizationTest`, `enforceCharacterizationResolution`, `withInverseScenarioGuidance`) are exported from `@jjchill/probity-rules` and `@jjchill/probity-rules/rules/round-trips`. `rules/kotlin` still re-exports them. In a non-Kotlin config that imports them from `rules/kotlin`, you may propose the new import; it is optional.
 
-Also check the Claude Code hook command in `.claude/settings.json`. From 0.4.2, it should run `./node_modules/.bin/probity-claude` instead of `./node_modules/.bin/probity --agent claude-code`, so work done inside sub-agents is judged against the sub-agent's own transcript. Propose that edit with the config edits.
+Also check the Claude Code hook command in `.claude/settings.json`. From 0.4.2, it should run `./node_modules/.bin/probity-claude` instead of `./node_modules/.bin/probity --agent claude-code`, so work done inside sub-agents is judged against the sub-agent's own transcript. Propose that edit with the config edits. Where they are missing, also propose `"onFailure": "block"` on the hook entry, which blocks the call when the hook command can't start or is killed (Claude Code 2.1.295 or later; docs/claude-code-hook.md), and `--debug .probity/debug.jsonl` on the command, with that path added to `.gitignore`, since the log holds the code being written and the judge's reasons. If the hook entry sets a `timeout`, propose `PROBITY_CLAUDE_TIMEOUT_S` at least 5 seconds below it: `probity-claude` blocks a run that passes its deadline (540 seconds by default).
+
+If the config has no `requireReviewRecord(review)` in its rules, or no `review` export, the current templates differ: they add the merge gate, a `review` export built with `presetReviewRoutes`, and `code-reviewer` in `always`. Propose those edits as the template has them, and say what they change: an agent's merge into `main` or `master` that changes anything but Markdown, plain text or `docs/` then needs a `Reviewed-by-agent:` record naming every routed reviewer.
+
+If the config builds on the Kotlin or KMP preset and the installed CHANGELOG describes `concurrentJudges`, mention it as an option to try, not as a migration: it is off by default and starts a write's judges together with the same verdict. Suggest turning it on only with a debug log to measure against, comparing `npx probity-judge-report .probity/debug.jsonl` for a week before and a week after (docs/options.md, "Judges started together").
 
 ## 5. Refresh the Kiro shim
 
-If `.kiro/hooks/probity-kiro.sh` exists, this project also runs Kiro. Compare each file in `node_modules/@jjchill/probity-rules/kiro/` against its copy in `.kiro/hooks/` (sha256 both sides). Re-copy any that changed — these are vendored files nobody hand-edits — and `chmod +x` the scripts. Skip this refresh if there's no `.kiro/hooks/` directory; the agent check below runs either way.
+If `.kiro/hooks/probity-kiro.sh` exists, this project also runs Kiro. Compare each file in `node_modules/@jjchill/probity-rules/kiro/` against its copy in `.kiro/hooks/` (sha256 both sides). Re-copy any that changed, and `chmod +x` the scripts. These are vendored files nobody hand-edits, apart from the debug flag below. If the project's `probity-kiro.sh` adds `--debug <path>` after `--agent claude-code` on the line that runs Probity, put the flag back on that line in the refreshed copy, and say so in the report. Skip this refresh if there's no `.kiro/hooks/` directory; the agent check below runs either way.
 
 Whether or not `.kiro/hooks/` exists, if `.kiro/agents/` exists, check the Kiro agents that use this framework: those that list a `skill://` resource or whose hooks run `probity-kiro.sh` or `skill-activation-forced-eval.sh`. Warn about each one that can't load this framework's skills. Change agent files only with the user's approval.
 
@@ -110,6 +114,7 @@ Tell the user:
 - Changelog highlights between those versions
 - Config edits made, or proposed and declined (with reasons)
 - Which Kiro files were refreshed, if any
+- Whether the hook command runs `probity-claude` with `"onFailure": "block"` and a `--debug` log kept out of git
 - Whether the agent-skills block in `AGENTS.md` was added, refreshed or already current, and whether `CLAUDE.md` imports it
 - The scope-report result
 

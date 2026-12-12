@@ -267,20 +267,20 @@ an explicit fast-path-unavailable diagnostic.
 cp node_modules/@jjchill/probity-rules/probity.config.ts ./probity.config.ts   # or probity.config.kotlin.ts / .kmp.ts / .swift.ts
 ```
 
-**The JS/TS preset enforces less out of the box than the others.** As shipped it enforces the TDD gate, core purity, no mocking of your own modules, the Language Test on spec files, thin driving adapters, no fixed waits in acceptance code, and a green test run before every commit. It does **not** enforce spec-first until you set `specsDir`: without it, an acceptance test needn't cite a scenario, a spec edit can orphan a test, and commits don't check spec↔test parity. The template has the line ready: uncomment `specsDir` in `probity.config.ts` (specs in `specs/*.feature.md`, acceptance tests in `acceptance/**/*.test.*`). The mutation-probe and characterization round-trips that let you retrofit tests onto existing code are wired only in the Kotlin, KMP and Swift presets. The KMP and Swift presets turn spec-first on by default; the classic Kotlin preset has only its write-time `Covers:` gate, with no parity check at commit.
+**The JS/TS preset enforces less out of the box than the others.** As shipped it enforces the TDD gate, core purity, no mocking of your own modules, the Language Test on spec files, thin driving adapters, no fixed waits in acceptance code, a green test run before every commit, a review record on merges into `main` or `master`, and no shell writes to files a rule covers. It does **not** enforce spec-first until you set `specsDir`: without it, an acceptance test needn't cite a scenario, a spec edit can orphan a test, and commits don't check spec↔test parity. The template has the line ready: uncomment `specsDir` in `probity.config.ts` (specs in `specs/*.feature.md`, acceptance tests in `acceptance/**/*.test.*`). The mutation-probe and characterization round-trips that let you retrofit tests onto existing code are wired only in the Kotlin, KMP and Swift presets. The KMP and Swift presets turn spec-first on by default; the classic Kotlin preset has only its write-time `Covers:` gate, with no parity check at commit.
 
 Keep `probity.config.ts` at the project root: Probity discovers it by searching upward from the working directory. The rule modules and scripts the template imports live inside the installed package — nothing else needs copying.
 
 If the project will use the glossary or spec-parity rules, seed the files they read: copy `node_modules/@jjchill/probity-rules/GLOSSARY.template.md` to `docs/GLOSSARY.md`, and create `docs/specs/` for feature files. Both degrade gracefully while absent, but the Kotlin Multiplatform and Swift presets are built around them.
 
-Give every agent session the skills' always-on rules: copy `node_modules/@jjchill/probity-rules/AGENTS.template.md` to `AGENTS.md`, or, if the project already has one, paste in the template's block from `<!-- agent-skills:begin -->` to `<!-- agent-skills:end -->`. The block lists the rules Probity enforces, as the skills state them, so an agent meets them before it meets a denial. Claude Code reads `AGENTS.md` only when `CLAUDE.md` imports it, so add the line `@AGENTS.md` to `CLAUDE.md` (create the file if there is none; in a `.claude/CLAUDE.md` the line is `@../AGENTS.md`, since an import resolves from the file that holds it). Any other `@path` in `AGENTS.md` then becomes an import too. Kiro agents built from the package's agent template already list `file://AGENTS.md`.
+Give every agent session the skills' always-on rules: copy `node_modules/@jjchill/probity-rules/AGENTS.template.md` to `AGENTS.md`, or, if the project already has one, paste in the template's block from `<!-- agent-skills:begin -->` to `<!-- agent-skills:end -->`. The block opens with one line saying that Probity denies a shell command that writes a file its rules cover, so file changes go through the Edit or Write tool. It then lists the always-on rules of each skill Probity enforces (test-driven-development, ports-and-adapters, acceptance-testing, ubiquitous-language, code-review-and-quality), as the skills state them, so an agent meets them before it meets a denial. Claude Code reads `AGENTS.md` only when `CLAUDE.md` imports it, so add the line `@AGENTS.md` to `CLAUDE.md` (create the file if there is none; in a `.claude/CLAUDE.md` the line is `@../AGENTS.md`, since an import resolves from the file that holds it). Any other `@path` in `AGENTS.md` then becomes an import too. Kiro agents built from the package's agent template already list `file://AGENTS.md`.
 
 **3. Edit the config for this project.** The thin template calls the preset's rule factory (`jsRuleEntries`, `kotlinRuleEntries`, `kmpRuleEntries`, or `swiftRuleEntries`) with an options object — that options object, not the package internals, is what you edit. The presets describe a *typical* layout and **will not match yours as-is**. Open `probity.config.ts` and set its factory options to change, at minimum:
 
 - **Core-purity globs.** Point them at the project's domain, use-case, and port code only. Adapters, DI modules, composition roots, and UI must *not* match, or the boundary rule blocks work those files are supposed to do.
 - **TDD scope globs.** The production and test code you want red-green-refactor enforced on. This rule costs a model call per matching write, so scope it deliberately.
 - **Spec-layer globs.** The acceptance specification files only, never the DSL or protocol-driver layers (those legitimately contain the mechanics the Language Test blocks).
-- **Commit gate.** The `command`, `successPattern`, and `failurePattern` passed to `requireGreenTestRun` must match the project's real test command and its runner's summary lines. The JS/TS default covers vitest and jest, Kotlin defaults to Gradle, Swift to `xcodebuild`.
+- **Commit gate.** The test command the preset passes to `requireGreenTestRun` must match the project's real test command and its runner's summary lines. Set it with `commitCommand` (JS/TS and classic Kotlin), plus `commitSuccessPattern` and `commitFailurePattern` in JS/TS. The JS/TS default covers vitest and jest, and Kotlin defaults to Gradle. The KMP and Swift presets take no commit-gate option: their gates accept the Gradle tasks and the `xcodebuild … test` runs listed on the [preset pages](hooks/PROBITY.md#presets).
 - **Infrastructure import screen.** Extend the known-vendor regex with the project's actual frameworks, SDKs, and I/O libraries.
 - **Preset-specific paths.** Kotlin and Swift presets: `specsDir`, `testFilePattern`, module and package names. JS/TS: uncomment `specsDir` to turn spec-first on (see above). Optional `glossaryPath` and `seamHint` once a glossary and canonical ports exist.
 
@@ -300,14 +300,7 @@ npx probity-scope-report --config probity.config.ts
 
 Fix every `DEAD SCOPE` (a block matching zero files) and every warning about core rules claiming adapter/DI/UI paths or the acceptance-language rule claiming driver/DSL files. Re-run until it is clean. Add `--strict` in CI so layout drift fails the build instead of silently switching a rule off. The package ships ready-made jobs for this check, the spec-parity check and the review-record check in `node_modules/@jjchill/probity-rules/ci/` (`github-actions.yml`, `gitlab-ci.yml`).
 
-**5. Wire the hook into the agent.** For Claude Code, install the Probity plugin:
-
-```
-/plugin marketplace add nizos/probity
-/plugin install probity@probity
-```
-
-Or add it to the project's `.claude/settings.json` so every teammate and every future session inherits it:
+**5. Wire the hook into the agent.** For Claude Code, add the hook to the project's `.claude/settings.json`, so every teammate and every future session inherits it:
 
 ```json
 {
@@ -316,7 +309,7 @@ Or add it to the project's `.claude/settings.json` so every teammate and every f
       {
         "matcher": "Bash|Write|Edit|NotebookEdit",
         "hooks": [
-          { "type": "command", "command": "cd \"$CLAUDE_PROJECT_DIR\" && ./node_modules/.bin/probity-claude" }
+          { "type": "command", "command": "cd \"$CLAUDE_PROJECT_DIR\" && ./node_modules/.bin/probity-claude --debug .probity/debug.jsonl", "onFailure": "block" }
         ]
       }
     ]
@@ -324,31 +317,58 @@ Or add it to the project's `.claude/settings.json` so every teammate and every f
 }
 ```
 
-`probity-claude` (from `@jjchill/probity-rules`) wraps Probity so work done inside Claude Code sub-agents is judged against the sub-agent's own transcript; the bare `probity` bin, which the plugin runs, only sees the parent session's. See [hooks/PROBITY.md](hooks/PROBITY.md).
+`probity-claude` (from `@jjchill/probity-rules`) wraps Probity. It judges work done inside Claude Code sub-agents against the sub-agent's own transcript, judges a worktree by its own config, blocks a config edit that would leave the config unloadable, and denies the call when Probity crashes or runs past its deadline (540 seconds, `PROBITY_CLAUDE_TIMEOUT_S`). `"onFailure": "block"` makes Claude Code block the call when the hook command itself can't start or is killed; it needs Claude Code 2.1.295 or later. `--debug .probity/debug.jsonl` turns on the debug log described under [Recommended settings](#recommended-settings). See [Wiring the Claude Code hook](hooks/probity/docs/claude-code-hook.md).
 
-Keep the `cd "$CLAUDE_PROJECT_DIR" &&` anchor. Hooks are not guaranteed to run from the repo root; a bare relative path then fails **non-blocking** and every rule silently stops enforcing. Codex and Copilot CLI wiring is in [Probity's setup guide](https://github.com/nizos/probity/blob/main/docs/setup.md) (`--agent codex` / `--agent github-copilot`); Kiro is in [docs/kiro-setup.md](docs/kiro-setup.md).
+Probity's own plugin (`/plugin marketplace add nizos/probity`, then `/plugin install probity@probity`) is quicker to install, but it runs the bare `probity` bin, which judges sub-agent work against the parent session's history and has none of the wrapper's other fixes. Use the settings file.
 
-AI-validated rules reuse the agent's own authentication through the vendor SDK. No extra API key or billing is needed.
+Keep the `cd "$CLAUDE_PROJECT_DIR" &&` anchor. Hooks are not guaranteed to run from the repo root; a bare relative path then fails **non-blocking** and every rule silently stops enforcing. Don't give the hook a `timeout` below Claude Code's 10-minute default; if the project sets one, set `PROBITY_CLAUDE_TIMEOUT_S` at least 5 seconds below it. Codex and Copilot CLI wiring is in [Probity's setup guide](https://github.com/nizos/probity/blob/main/docs/setup.md) (`--agent codex` / `--agent github-copilot`); Kiro is in [docs/kiro-setup.md](docs/kiro-setup.md). Under Kiro, the debug log is turned on by adding `--debug .probity/debug.jsonl` after `--agent claude-code` on the line of `.kiro/hooks/probity-kiro.sh` that runs Probity.
+
+AI-validated rules reuse the agent's own login through the vendor SDK, so no extra API key is needed. Every judge call is spent on that account, though: it counts toward the account's usage, and when the account reaches its spend limit every judged write is blocked until the limit resets.
 
 **6. Prove a gate fires.** Start a fresh agent session in the project and ask it to add a small production function under a core path with no test. The write must be blocked with a Probity message naming the TDD rule. Then ask it to `git commit` without running the tests; the commit must be blocked by the green-run gate. If either action goes through, the hook is not wired or the globs do not claim that path. Go back to step 4.
 
-**7. Commit the setup.** `package.json`, the lockfile, `probity.config.ts`, the hook settings, `AGENTS.md`, `CLAUDE.md`, and any glossary or baseline files belong in the target repo. Enforcement that lives on one machine is not enforcement.
+**7. Commit the setup.** `package.json`, the lockfile, `probity.config.ts`, the hook settings, `AGENTS.md`, `CLAUDE.md`, the `.gitignore` line for the debug log, the CI job, and any glossary or baseline files belong in the target repo. The debug log itself does not. Enforcement that lives on one machine is not enforcement.
 
 **Updating.** Once this is set up, keep it current with `/probity-update` instead of re-running these steps by hand. It upgrades the `@jjchill/probity-rules` package, proposes config migrations for anything the new version wires that your `probity.config.ts` doesn't yet, refreshes the Kiro shim files if the project uses Kiro, refreshes the agent-skills block in `AGENTS.md`, and re-verifies scoping.
+
+#### Recommended settings
+
+The first eight rows are recommended in every project. `concurrentJudges` is worth trying, and the last two rows are on by default.
+
+| Setting | Where it goes | Default | Why |
+|---|---|---|---|
+| `probity-claude` behind `cd "$CLAUDE_PROJECT_DIR" &&`, with `"onFailure": "block"` | The hook entry in `.claude/settings.json` (step 5) | Not wired; you add it | Sub-agent work is judged against its own transcript, and a crash, a hang or a hook that can't start blocks the call instead of letting it through ([hook guide](hooks/probity/docs/claude-code-hook.md#the-hook)) |
+| The debug log, `--debug .probity/debug.jsonl` | The hook command (step 5); under Kiro, `.kiro/hooks/probity-kiro.sh` | Off | One line per hook call with each rule's trace, which `probity-judge-report` reads ([log](hooks/probity/docs/options.md#judge-time-report-probity-judge-report)) |
+| `npx probity-judge-report .probity/debug.jsonl` | Run by hand | Nothing to set | Judge calls and hours per rule, what each judge skip saved, the wait of writes several judges read, and judge hours per ISO week, so a config change can be compared before and after ([report](hooks/probity/docs/options.md#judge-time-report-probity-judge-report)) |
+| The agent-skills block | `AGENTS.md`, with `@AGENTS.md` in `CLAUDE.md` (step 2) | Not present | The agent reads the enforced rules, and the line on shell writes, before it meets a denial |
+| The agent-skills plugin | Claude Code ([Part 1](#part-1-install-the-skills)) | Not installed | Besides the skills, it registers a session-start notice. In a project with a Probity config, the notice states the shell-write rule each time a context starts, including after a compaction. It also warns when Claude Code was opened on a folder above the repository, where Probity enforces nothing ([hook guide](hooks/probity/docs/claude-code-hook.md#the-hook)) |
+| The CI jobs | `ci/github-actions.yml` copied to `.github/workflows/probity.yml`, or `ci/gitlab-ci.yml` in `.gitlab-ci.yml` | Not copied | `probity-scope-report --strict` and `probity-spec-parity` on every change, and `probity-review-record` on each push to the default branch, so work done outside a hooked agent is checked too ([CI](hooks/PROBITY.md#ci)) |
+| The review record, `requireReviewRecord(review)` and the `review` export | `probity.config.ts` | On in every template | A merge into `main` or `master` that changes anything but Markdown, plain text or `docs/` needs `Reviewed-by-agent:` lines naming `code-reviewer` and each reviewer the preset's routes select. Set `protectedBranches` if merges go elsewhere, merge with `--no-ff`, and in the Kotlin, KMP and Swift presets set `drivingAdapterGlobs`, or the design reviewer is routed only for resource files ([record](hooks/probity/docs/options.md#review-record-requirereviewrecord), [routes](hooks/probity/docs/options.md#review-routing-probity-review-route)) |
+| The judge, `ai` | `probity.config.ts` | `claudeJudge({ model: 'claude-opus-5-5' })`: the installed Claude Code on Opus, with no fallback judge | Keep the model pinned: unpinned, the judge runs on the CLI's default model, and Sonnet passed about a quarter of the writes Opus denied. Measure another model with `shadowJudge` before switching. The KMP template has a commented `judgeChain` that asks kiro-cli first and falls back to Claude. The cost lands on the logged-in account, and `probity-judge-report` shows the judge hours ([judge](hooks/probity/docs/options.md#choosing-the-ai-judge-ai)) |
+| `concurrentJudges: true` | The Kotlin or KMP preset's `OPTIONS` | Off | Try it when two or more AI judges read most writes. It starts a write's judges together with the same verdict. In a replay of one project's nine-week log, hook calls with two or more judges waited 9.8 hours together against 17.2 hours one after another. It is new: compare a week off with a week on in `probity-judge-report` (the row for hook calls that ran together), watch for unavailable or rate-limited judges, and use `{ limit: 2 }` when the judge provider limits concurrent calls ([option](hooks/probity/docs/options.md#judges-started-together-concurrentjudges)) |
+| The shell-write screen | Every preset; `shellWriteScreen: false` in the preset options turns it off | On | Denies a shell command (`sed -i`, a redirect, a heredoc script) that writes a file a rule covers, so the change goes through the write tool and the content rules judge it. No model call ([screen](hooks/probity/docs/options.md#shell-writes-to-scoped-files-shellwritescreen)) |
+| The judge skips | The Kotlin and KMP presets; no option turns them off | On | A write that adds exactly one test, changes only comments, whitespace or unused imports, or changes no specification wording passes with a trace note and no judge call ([Kotlin TDD gate](hooks/probity/docs/presets/kotlin.md#the-kotlin-tdd-gate)) |
+
+**The debug log holds the code being written, file paths and the judge's reasons,** so keep it out of git: create the directory (`mkdir -p .probity`) and add `.probity/debug.jsonl` to `.gitignore`. A relative path is kept in the project directory. The file grows with every hook call, and nothing in this package rotates it; `probity-judge-report` reads it line by line, so a log of hundreds of megabytes still works, but move it aside now and then. The report prints counts, durations, dates and one-word names, never source, paths, prompts or judge reasons. Before posting it somewhere public, check the rule, task and model names it prints, since a custom rule's name and the model in the config appear there.
 
 ### Install checklist
 
 An install of this pack is complete when all of the following are true in the target project. Agents performing the install: report each item explicitly, and do not describe Probity as optional.
 
-- [ ] Skills installed for the agent in use (Part 1)
+- [ ] Skills installed for the agent in use (Part 1); in Claude Code, the agent-skills plugin, whose session-start notice states the shell-write rule in every new context
 - [ ] `@nizos/probity` installed as a dev dependency in the target project
 - [ ] `@jjchill/probity-rules` installed and `probity.config.ts` created from the matching preset template
 - [ ] Every glob, the commit-gate test command, and the vendor import screen edited to this project's real layout
 - [ ] `npx probity-scope-report` runs clean (no dead scopes, no mis-claimed layers)
-- [ ] PreToolUse hook wired for the agent (plugin or settings file), anchored to the project directory
+- [ ] PreToolUse hook wired for the agent (Claude Code's settings file, the Kiro shim, or Probity's own setup for Codex and Copilot CLI), anchored to the project directory
+- [ ] In Claude Code, the hook runs `probity-claude` from the settings file, with `"onFailure": "block"`
+- [ ] The hook command passes `--debug <path>`, and that path is in `.gitignore`
+- [ ] The judge in `probity.config.ts` is pinned to a model: the template's `claudeJudge({ model: 'claude-opus-5-5' })`, or another model measured first
+- [ ] The review record gate is kept (`requireReviewRecord(review)`), with `protectedBranches` set if merges go into a branch other than `main` or `master`, or its removal is a recorded decision
+- [ ] The CI jobs from `node_modules/@jjchill/probity-rules/ci/` are copied and edited, or the project's CI already runs `probity-scope-report --strict`, `probity-spec-parity` and `probity-review-record`
 - [ ] A deliberate violation was blocked in a live session (step 6)
 - [ ] `AGENTS.md` holds the agent-skills block from `AGENTS.template.md`, and `CLAUDE.md` imports it with `@AGENTS.md`
-- [ ] Config, package.json, lockfile, hook settings, `AGENTS.md` and `CLAUDE.md` committed to the repo
+- [ ] Config, package.json, lockfile, hook settings, `.gitignore`, CI job, `AGENTS.md` and `CLAUDE.md` committed to the repo
 - [ ] If the agent in use is one Probity cannot hook (Cursor, Gemini CLI, Windsurf, ...), that limitation is written into the project's agent instructions
 
 ---
