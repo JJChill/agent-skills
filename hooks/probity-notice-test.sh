@@ -30,9 +30,17 @@ export default defineConfig({
 })
 CONFIG
 
+# A root .mjs config with the screen on and a repository below it: the
+# root notice only, in exactly one envelope.
+mkdir -p "$tmp_dir/screen-on/.git" "$tmp_dir/screen-on/sub/.git"
+printf 'export default defineConfig({ rules: jsRuleEntries({ shellWriteScreen: true }) })\n' \
+  > "$tmp_dir/screen-on/probity.config.mjs"
+touch "$tmp_dir/screen-on/sub/probity.config.ts"
+
 CLAUDE_PROJECT_DIR="$tmp_dir/empty" bash hooks/probity-notice.sh > "$tmp_dir/empty.out"
 CLAUDE_PROJECT_DIR="$parent/pkg/templates" bash hooks/probity-notice.sh > "$tmp_dir/template.out"
 CLAUDE_PROJECT_DIR="$tmp_dir/custom-blocks" bash hooks/probity-notice.sh > "$tmp_dir/custom-blocks.out"
+CLAUDE_PROJECT_DIR="$tmp_dir/screen-on" bash hooks/probity-notice.sh > "$tmp_dir/screen-on.out"
 CLAUDE_PROJECT_DIR="$parent" bash hooks/probity-notice.sh > "$tmp_dir/parent.out"
 CLAUDE_PROJECT_DIR="$parent/repo-a" bash hooks/probity-notice.sh > "$tmp_dir/repo.out"
 CLAUDE_PROJECT_DIR="$tmp_dir/screen-off" bash hooks/probity-notice.sh > "$tmp_dir/screen-off.out"
@@ -75,6 +83,17 @@ if (read('custom-blocks.out') === '') {
 }
 if (envelope('custom-blocks.out') !== rule) {
   throw new Error('the withShellWriteScreen config should get the same rule notice');
+}
+
+const screenOn = read('screen-on.out');
+if (screenOn === '') {
+  throw new Error('a root .mjs config holding shellWriteScreen: true should get the rule notice, got no output');
+}
+if (screenOn.trim().split('\n').length !== 1) {
+  throw new Error(`a root config with configs below should print exactly one envelope: ${screenOn}`);
+}
+if (envelope('screen-on.out') !== rule) {
+  throw new Error('a root .mjs config holding shellWriteScreen: true should get the rule notice');
 }
 
 const text = envelope('parent.out');
