@@ -244,7 +244,7 @@ test('the KMP preset driving-adapter block claims CLI commands, not the core', (
   const out = report(dir)
   assert.match(
     out,
-    /\[forbidNewDomainDiscriminantChecks, enforceThinDrivingAdapter\][\s\S]*?→ 1 file\(s\)\n\s+cli\/src\/main\/kotlin\/x\/commands\/SudosCommand\.kt\n/,
+    /\[forbidNewDomainDiscriminantChecks, mechanicalEditFastPath\(enforceThinDrivingAdapter\)\][\s\S]*?→ 1 file\(s\)\n\s+cli\/src\/main\/kotlin\/x\/commands\/SudosCommand\.kt\n/,
     out,
   )
   assert.doesNotMatch(out, /DEAD SCOPE: block \d+ \[forbidNewDomainDiscriminantChecks/, out)

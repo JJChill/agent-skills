@@ -80,6 +80,8 @@ The preset ships `withKotlinFastPath(enforceKotlinTdd())`, because Probity's bui
 
 **The Language Test on acceptance files.** Both presets wrap the language judge in `withNoWordingChangeFastPath`, outside the single-test fast path above, so a Gherkin write that changes only tag, comment or blank lines, or an acceptance test write that changes only comments or whitespace (by the same two readings as `withMechanicalEditFastPath`), passes with a `no-wording-change` note and no AI call. An added tag or comment naming a mechanism is judged, and so is any feature file with a doc string. Details in [`enforceAcceptanceLanguage()`](../rules.md#enforceacceptancelanguage).
 
+**The architecture judges.** Both presets put `withMechanicalEditFastPath` in front of the thin-driving-adapter, adapter-observability and ports-boundary judges too, so a `.kt` or `.kts` write that changes no code passes with a `mechanical-edit` note and no AI call. The first two skip the same writes as the TDD gate: comments or whitespace only, or imports no code refers to. The ports-boundary judge decides on imports, so it gets `{ judgeImportChanges: true }` and skips comment and whitespace changes only; any import added, removed or reordered is judged. A deletion, a `probity:` marker change and a new or unreadable file are judged by all three. The discriminant screen and the telemetry fast path still see every write. Each rule's name now contains `mechanicalEditFastPath(`, and its judging task stays the same.
+
 ## KMP options
 
 `kmpRuleEntries(root, options?)` takes `KmpPresetOptions`, a superset of the factory's original `{ driverScopes, defaultScopes }` shape, so callers passing that shape keep working. Every path in the preset is an option, each defaulting to the reference layout:
