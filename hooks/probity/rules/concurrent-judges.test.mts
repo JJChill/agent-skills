@@ -17,9 +17,8 @@ import {
   STARTED_EARLY_NOTE,
   concurrentJudges,
   concurrentRole,
-  judgeCancelSignal,
-  whenReached,
 } from './concurrent-judges.ts'
+import { judgeCancelSignal, whenReached } from './judge-call.ts'
 import { taskOf } from './judge-task.ts'
 import { judgeChain, kiroJudge } from './kiro-judge.ts'
 import { anchorEntries } from './scoping.ts'
