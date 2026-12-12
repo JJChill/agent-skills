@@ -829,6 +829,8 @@ class ParcelTrackingSplitDriverAcceptanceTest {
 // ── Harness ─────────────────────────────────────────────────────────
 
 const LIVE = process.argv.includes('--live')
+// Every judge of a write started at once (issue #265): the decisions must not change.
+const CONCURRENT = process.argv.includes('--concurrent-judges')
 const ROOT = mkdtempSync(join(tmpdir(), 'probity-workflow-eval-'))
 const history: SessionEvent[] = []
 const rawHistory: RawSessionEvent[] = []
@@ -908,6 +910,7 @@ const ENTRIES = anchorEntries(
     driverScopes: [
       { name: 'system', filePattern: /[/\\]acceptance[/\\]system[/\\]/ },
     ],
+    concurrentJudges: CONCURRENT,
   }),
   ROOT,
 )
@@ -957,7 +960,8 @@ function record(step: Step): void {
 }
 
 let failures = 0
-console.log(`Workflow eval (${LIVE ? 'LIVE AI validator' : 'scripted validator'}) in ${ROOT}\n`)
+let startedEarly = 0
+console.log(`Workflow eval (${LIVE ? 'LIVE AI validator' : 'scripted validator'}${CONCURRENT ? ', judges started together' : ''}) in ${ROOT}\n`)
 for (const [index, step] of EPISODE.entries()) {
   currentStep = step
   invokedAi = new Set()
@@ -983,8 +987,14 @@ for (const [index, step] of EPISODE.entries()) {
   if (!silentOk)
     console.log(`      mis-scoped: ${wronglyConsulted.join(', ')} validator consulted on an out-of-scope file`)
   if (ok && decision.kind === 'allow') record(step)
+  startedEarly += decision.notes.match(/started-early/g)?.length ?? 0
   // A correctly blocked action is not recorded or materialized — the
   // hook prevented it, exactly as in a real session.
 }
 console.log(`\n${EPISODE.length - failures}/${EPISODE.length} steps behaved as expected.`)
+if (CONCURRENT) {
+  // Without a rule started early, this run would only repeat the serial one.
+  console.log(`${startedEarly} rule results started early.`)
+  if (startedEarly === 0) failures++
+}
 process.exit(failures === 0 ? 0 : 1)
