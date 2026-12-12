@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url'
 
 import type { Agent, Verdict } from '@nizos/probity'
 
-import { judgeCancelSignal, whenReached } from './concurrent-judges.js'
+import { judgeCancelSignal, whenReached } from './judge-call.js'
 import { isJudgeUnavailable } from './gates.js'
 
 /**
