@@ -1,7 +1,8 @@
 // The judges of one write, run at the same time instead of one after
 // another (issue #265), with the engine's verdict unchanged.
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -400,13 +401,30 @@ function alive(pid: number): boolean {
   }
 }
 
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+// Polls, so a slow start on a loaded machine has time, and a fast one costs nothing.
+async function waitUntil(done: () => boolean, ms = 30_000) {
+  for (const end = Date.now() + ms; !done() && Date.now() < end; ) await pause(10)
+}
+
+// A stand-in for kiro-cli that starts a grandchild, records both pids
+// in a file of its own (renamed into place, so it is never read half
+// written), and answers late. `ignoreTerm` makes both ignore SIGTERM.
+function standIn(dir: string, ignoreTerm = false): string {
+  const fake = join(dir, 'fake-judge')
+  const trap = ignoreTerm ? "trap '' TERM\n" : ''
+  writeFileSync(fake, `#!/bin/sh\n${trap}sleep 30 &\necho "$$ $!" > '${dir}/tmp-'$$\nmv '${dir}/tmp-'$$ '${dir}/pids-'$$\nwait\n`)
+  chmodSync(fake, 0o755)
+  return fake
+}
+const recordedPids = (dir: string) =>
+  readdirSync(dir)
+    .filter((file) => file.startsWith('pids-'))
+    .flatMap((file) => readFileSync(join(dir, file), 'utf8').trim().split(' ').map(Number))
+
 test('a cancelled kiro-cli run leaves no live process and no judge state', { skip: process.platform === 'win32' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'concurrent-judges-'))
-  const pids = join(dir, 'pids')
-  // A stand-in for kiro-cli that starts a grandchild and answers late.
-  const fake = join(dir, 'fake-judge')
-  writeFileSync(fake, `#!/bin/sh\nsleep 30 &\necho "$$ $!" > '${pids}'\nwait\n`)
-  chmodSync(fake, 0o755)
+  const fake = standIn(dir)
   const stateFile = join(dir, 'judge-chain.json')
   const status = join(dir, 'status.jsonl')
   const savedDeadline = process.env.PROBITY_HOOK_DEADLINE_MS
@@ -414,13 +432,13 @@ test('a cancelled kiro-cli run leaves no live process and no judge state', { ski
   delete process.env.PROBITY_HOOK_DEADLINE_MS
   process.env.PROBITY_JUDGE_STATUS = status
   try {
-    const agent = judgeChain([kiroJudge({ command: fake, cwd: join(dir, 'cwd'), timeoutMs: 20_000 })], { stateFile })
+    const agent = judgeChain([kiroJudge({ command: fake, cwd: join(dir, 'cwd'), timeoutMs: 60_000 })], { stateFile })
     const askJudge: Rule = async function judgeB(_action, ctx) {
       const verdict = await ctx!.agent!.reason('PROMPT')
       return verdict.kind === 'pass' ? { kind: 'pass' } : { kind: 'violation', reason: verdict.reason }
     }
     const denyOnceStarted: Rule = async function judgeA() {
-      for (let i = 0; i < 200 && !existsSync(pids); i++) await new Promise((resolve) => setTimeout(resolve, 10))
+      await waitUntil(() => recordedPids(dir).length > 0)
       return deny('A says no')
     }
     const entries = concurrentJudges(
@@ -432,20 +450,86 @@ test('a cancelled kiro-cli run leaves no live process and no judge state', { ski
     )
     const outcome = await evaluate(write(), entries, { agent })
     assert.deepEqual(outcome.decision, { kind: 'block', reason: 'A says no' })
-    const [shell, sleeper] = readFileSync(pids, 'utf8').trim().split(' ').map(Number)
-    for (let i = 0; i < 100 && (alive(shell!) || alive(sleeper!)); i++) await new Promise((resolve) => setTimeout(resolve, 10))
+    const [shell, sleeper] = recordedPids(dir)
+    await waitUntil(() => !alive(shell!) && !alive(sleeper!), 5_000)
     assert.equal(alive(shell!), false, 'the stand-in is gone')
     assert.equal(alive(sleeper!), false, 'the process it started is gone')
-    await new Promise((resolve) => setTimeout(resolve, 50))
+    await pause(50)
     assert.equal(existsSync(stateFile), false, 'no judge-unavailable state was written')
     assert.doesNotMatch(readFileSync(status, 'utf8'), /"event":"answer"/, 'no answer was recorded')
   } finally {
+    for (const pid of recordedPids(dir)) if (alive(pid)) process.kill(pid, 'SIGKILL')
     if (savedDeadline === undefined) delete process.env.PROBITY_HOOK_DEADLINE_MS
     else process.env.PROBITY_HOOK_DEADLINE_MS = savedDeadline
     if (savedStatus === undefined) delete process.env.PROBITY_JUDGE_STATUS
     else process.env.PROBITY_JUDGE_STATUS = savedStatus
   }
 })
+
+// In a child process that exits as soon as `evaluate` resolves, as
+// Probity's bin does, with a judge call still running: the engine
+// skipped its block, which the wrapper predicted to match. With
+// `queued`, two more calls wait behind it under `limit: 1`. A rule
+// before them waits until the running call's stand-in has started.
+function exitChild(dir: string, fake: string, queued: boolean): string {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href)
+  return `(async () => {
+    const { concurrentJudges } = await import(${url('./concurrent-judges.ts')})
+    const { judgeChain, kiroJudge } = await import(${url('./kiro-judge.ts')})
+    const { anchorEntries } = await import(${url('./scoping.ts')})
+    const { evaluate } = await import(${JSON.stringify(engineUrl.href)})
+    const fs = await import('node:fs')
+    const dir = ${JSON.stringify(dir)}
+    const agent = judgeChain([kiroJudge({ command: ${JSON.stringify(fake)}, cwd: dir + '/cwd', timeoutMs: 60000 })], { stateFile: dir + '/judge-chain.json' })
+    const named = (name, body) => Object.defineProperty(body, 'name', { value: name })
+    const ask = (name) => named(name, async (_action, ctx) => {
+      const verdict = await ctx.agent.reason('PROMPT')
+      return verdict.kind === 'pass' ? { kind: 'pass' } : { kind: 'violation', reason: verdict.reason }
+    })
+    const started = () => fs.readdirSync(dir).some((file) => file.startsWith('pids-'))
+    const entries = [
+      { files: ['**/*.kt'], rules: [named('judgeA', async () => ({ kind: 'pass' }))] },
+      { files: ['**/*.kt'], rules: [named('waitForJudge', async () => {
+        for (let i = 0; i < 3000 && !started(); i++) await new Promise((resolve) => setTimeout(resolve, 10))
+        return { kind: 'pass' }
+      })] },
+      ...['judgeB', 'judgeC', 'judgeD'].slice(0, ${queued ? 3 : 1}).map((name) => ({ files: ['src/**'], rules: [ask(name)] })),
+    ]
+    const wrapped = concurrentJudges(entries, { tasks: ['judgeA', 'judgeB', 'judgeC', 'judgeD'], root: '/repo'${queued ? ', limit: 1' : ''} })
+    const outcome = await evaluate({ kind: 'write', path: '/repo/src/Main.kt', content: 'x' }, anchorEntries(wrapped, '/other'), { agent })
+    fs.writeFileSync(dir + '/outcome.json', JSON.stringify(outcome.decision))
+    process.exit(0)
+  })()`
+}
+
+for (const queued of [false, true]) {
+  for (const ignoreTerm of [false, true]) {
+    const title = `${queued ? 'one judge call running and two queued' : 'a judge call left running'}${ignoreTerm ? ', with a judge that ignores SIGTERM' : ''}`
+    test(`at exit, ${title}: no process is left`, { skip: process.platform === 'win32' }, async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'concurrent-judges-exit-'))
+      const fake = standIn(dir, ignoreTerm)
+      const env = { ...process.env, PROBITY_JUDGE_STATUS: join(dir, 'status.jsonl') }
+      delete env.PROBITY_HOOK_DEADLINE_MS
+      try {
+        const child = spawn(process.execPath, ['--import', 'tsx', '-e', exitChild(dir, fake, queued)], { env, stdio: ['ignore', 'ignore', 'pipe'] })
+        let stderr = ''
+        child.stderr.on('data', (chunk: Buffer) => (stderr += chunk.toString('utf8')))
+        const code = await new Promise<number | null>((resolve) => child.on('exit', resolve))
+        assert.equal(code, 0, stderr)
+        assert.deepEqual(JSON.parse(readFileSync(join(dir, 'outcome.json'), 'utf8')), { kind: 'allow' })
+        const pids = recordedPids(dir)
+        assert.equal(pids.length, 2, 'one stand-in started, and the queued calls did not')
+        await waitUntil(() => pids.every((pid) => !alive(pid)), 5_000)
+        assert.deepEqual(pids.filter(alive), [], 'the stand-in and the process it started are gone')
+        assert.equal(existsSync(join(dir, 'judge-chain.json')), false, 'no judge-unavailable state was written')
+        const asks = readFileSync(join(dir, 'status.jsonl'), 'utf8').match(/"event":"ask"/g) ?? []
+        assert.equal(asks.length, 1, 'nothing queued was started while the process exited')
+      } finally {
+        for (const pid of recordedPids(dir)) if (alive(pid)) process.kill(pid, 'SIGKILL')
+      }
+    })
+  }
+}
 
 test('a state write in an early call waits until the engine reaches the rule, and is dropped if it never does', async () => {
   const clock = virtualClock()
