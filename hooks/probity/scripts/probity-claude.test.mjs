@@ -846,7 +846,7 @@ test('timeoutSeconds takes a positive number of seconds, else the 540-second def
 
 test('a timeout above 595 seconds warns once on stderr and still lets a quick allow through (#289)', (t) => {
   const dir = ruleProject(t, "return { kind: 'pass' }")
-  for (const raw of ['900', '2147483']) {
+  for (const raw of ['595.1', '900', '2147483']) {
     const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: raw }) })
     assert.equal(res.status, 0, res.stderr)
     assert.equal(res.stdout, '', raw)
@@ -1369,6 +1369,23 @@ test('what a child started gets the grace period too, after the child itself is 
   const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
   assert.match(res.reason ?? '', /took longer than 2 seconds/)
   assert.ok(existsSync(join(dir, 'stopped')), 'the process Probity started was killed before it could clean up')
+})
+
+test('a pipe holder that needs a moment to stop after the drain gets the grace period (#289)', { skip: !POSIX }, async (t) => {
+  // The child allows and exits; the process it started holds its stdout and takes 200 ms to finish on SIGTERM.
+  const holder = "process.on('SIGTERM', () => setTimeout(() => { require('fs').appendFileSync(process.argv[1], 'yes'); process.exit(0) }, 200)); setInterval(() => {}, 1000)"
+  const dir = ruleProject(t, `record(spawn(process.execPath, ['-e', ${JSON.stringify(holder)}, join(ROOT, 'stopped')], { stdio: ['ignore', 'inherit', 'inherit'] }).pid); return { kind: 'pass' }`)
+  const res = runHook(dir)
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stdout, '')
+  assert.ok(await waitFor(() => existsSync(join(dir, 'stopped')), 1000), 'the pipe holder was killed before it could finish')
+  await assertGone(recorded(dir))
+})
+
+test('a deny split across lines is not read out of noise (#289)', async () => {
+  const { hookVerdict } = await import('./probity-claude.mjs')
+  const split = NOISY_DENY('split').replace('{"hookSpecificOutput":{', '{"hookSpecificOutput":{\n')
+  for (const noisy of [`noise\n${split}`, `noise ${split}\ntail`]) assert.deepEqual(hookVerdict(noisy), { stdout: noisy, noise: '' })
 })
 
 test('of two denies in noise, the last one wins (#289)', async () => {
