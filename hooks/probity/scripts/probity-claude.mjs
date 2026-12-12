@@ -101,6 +101,7 @@ import {
   openSync,
   readFileSync,
   readSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -111,7 +112,7 @@ import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { FORWARDED_SIGNALS, POSIX, runDeadline, runUntil, startProbity, timeoutWarning, timerDelay } from './probity-claude-runs.mjs'
+import { runDeadline, runUntil, startProbity, timeoutWarning, timerDelay } from './probity-claude-runs.mjs'
 
 /** The sub-agent transcript for a payload, or null to keep the original. */
 export function subagentTranscript(payload) {
@@ -643,9 +644,9 @@ export function afterState(payload, path) {
 }
 
 /**
- * The config check's scratch copy while it exists, so that every way
- * the wrapper ends (exit 13 from a config that never loads, the
- * backstop, a signal) can remove it from the user's working tree.
+ * The config check's scratch copy while it exists, so that the ways the
+ * wrapper ends on its own (exit 13 from a config that never loads, the
+ * backstop) can remove it from the user's working tree.
  */
 let checkCopy = null
 
@@ -656,11 +657,39 @@ function removeCheckCopy() {
   checkCopy = null
 }
 
-/** While the copy exists, a signal removes it, then ends the wrapper with that signal. */
-function onSignalDuringCheck(signal) {
-  removeCheckCopy()
-  for (const name of FORWARDED_SIGNALS) process.off(name, onSignalDuringCheck)
-  process.kill(process.pid, signal)
+/** Whether process `pid` is gone (any answer but "no such process" counts as running). */
+function processGone(pid) {
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (error) {
+    return error.code === 'ESRCH'
+  }
+}
+
+/**
+ * Removes the scratch copies beside `config` that an earlier wrapper,
+ * killed or signalled during its check, left behind: exactly
+ * `.probity-config-check-<pid><the config's extension>`, for a pid
+ * that is not this process and no longer running. The check installs
+ * no signal listener of its own, since one would keep a config that
+ * loops synchronously from being ended by a signal.
+ */
+function removeStaleCopies(config) {
+  const ext = extname(config).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const pattern = new RegExp(`^\\.probity-config-check-(\\d+)${ext}$`)
+  const dir = dirname(config)
+  let names
+  try {
+    names = readdirSync(dir)
+  } catch {
+    return
+  }
+  for (const name of names) {
+    const pid = pattern.exec(name)?.[1]
+    if (pid === undefined || Number(pid) === process.pid || !processGone(Number(pid))) continue
+    rmSync(join(dir, name), { force: true })
+  }
 }
 
 /**
@@ -676,9 +705,9 @@ export async function configLoadError(probityRoot, config, content) {
   const { loadConfig } = await import(pathToFileURL(join(probityRoot, 'dist', 'config.js')).href)
   let target = config
   if (content !== undefined) {
+    removeStaleCopies(config)
     target = join(dirname(config), `.probity-config-check-${process.pid}${extname(config)}`)
     checkCopy = target
-    if (POSIX) for (const name of FORWARDED_SIGNALS) process.on(name, onSignalDuringCheck)
     writeFileSync(target, content)
   }
   try {
@@ -687,10 +716,7 @@ export async function configLoadError(probityRoot, config, content) {
   } catch (error) {
     return error instanceof Error ? error.message : String(error)
   } finally {
-    if (target !== config) {
-      for (const name of FORWARDED_SIGNALS) process.off(name, onSignalDuringCheck)
-      removeCheckCopy()
-    }
+    removeCheckCopy()
   }
 }
 
