@@ -176,7 +176,7 @@ const NO_JUDGE_LOG = [
 test('denies by rules outside the task table get a table of their own, per 1,000 hook calls', (t) => {
   const res = report(t, NO_JUDGE_LOG)
   assert.equal(res.status, 0, res.stderr)
-  assert.match(res.stdout, /^Denies with no judge call, by rule \(rules outside the task table; a judging task's deny with no judge call stays in its deny no judge column\):$/m)
+  assert.match(res.stdout, /^Denies with no judge call, by rule \(rules with no judge call or skip in the period read; a task that has one keeps its denies in the task table\):$/m)
   assert.match(res.stdout, /^ {2}rule +evals +denies +per 1,000 hook calls$/m)
   assert.deepEqual(row(res.stdout, 'shellWriteScreen'), ['shellWriteScreen', '3', '2', '400.0'])
   assert.deepEqual(row(res.stdout, 'forbidEnvEdits'), ['forbidEnvEdits', '1', '1', '200.0'])
