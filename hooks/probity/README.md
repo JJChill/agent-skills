@@ -84,6 +84,11 @@ classic Kotlin preset has only the write-time `Covers:` gate.
 - `npx probity-spec-parity` — the CI mirror of the spec↔test traceability
   rule: checks that every non-`wip` scenario under `docs/specs` is claimed
   by an acceptance test.
+- `npx probity-judge-report <debug.jsonl> [--since <date>] [--until <date>] [--json]`
+  — sums Probity's `--debug` log into judge calls and hours per judging
+  task, skips per note kind, the wait of writes with several judges, per
+  judge and per ISO week, printing no source, paths or reasons
+  ([options](docs/options.md#judge-time-report-probity-judge-report)).
 
 ## Updating
 
