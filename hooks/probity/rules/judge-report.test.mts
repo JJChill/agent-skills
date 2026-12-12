@@ -237,6 +237,29 @@ test("a note's share is of the writes the rule decided, not of every write in it
   assert.equal(note.share, 0.2)
 })
 
+test('a judge is labelled from its meta, and a verdict logged before Claude named itself still reads as Claude', () => {
+  const call = (meta?: object) => ({ durationMs: 1, verdict: { kind: 'pass', reason: '', ...(meta && { meta }) } })
+  const summary = summaryOf([step(T, { kind: 'pass' }, 9, [
+    call({ judge: 'kiro', model: 'm1', effort: 'high' }),
+    call({ judge: 'claude', model: 'claude-opus-5-5' }),
+    call({ models: [{ model: 'whatever' }] }),
+    call({ models: [], fallbackFrom: [{ judge: 'kiro', reason: 'down' }] }),
+    call({ fallbackFrom: [{ judge: 'kiro', reason: 'down' }] }),
+    call({}),
+    call(),
+    call({ judge: 'kiro', model: 'm1', effort: 'not one word' }),
+    call({ judge: 'kiro(x)', model: 'm1' }),
+  ])])
+  assert.deepEqual(Object.fromEntries(summary.judges.map((judge) => [judge.label, judge.calls])), {
+    'kiro:m1(high)': 1,
+    'claude:claude-opus-5-5': 1,
+    claude: 2,
+    '(after fallback)': 1,
+    '(unlabelled)': 2,
+    '(other)': 2,
+  })
+})
+
 test('negative and non-finite durations count as 0', () => {
   const summary = summaryOf([step(T, { kind: 'pass' }, -5000, [untagged(-5000), untagged(Number.NaN), { durationMs: 1e400, verdict: { kind: 'pass' } }])])
   assert.equal(summary.judgeMs, 0)

@@ -89,6 +89,9 @@ const NAME = /^[A-Za-z][\w.:()-]{0,79}$/
 const CHAIN = /^[\w().:-]{1,400}$/
 const OTHER = '(other)'
 const UNLABELLED = '(unlabelled)'
+const AFTER_FALLBACK = '(after fallback)'
+/** One part of a judge label (`judge`, `model`, `effort`), checked before they are joined. */
+const PART = /^[A-Za-z][\w.-]{0,79}$/
 const EARLY_TASKS = new Set(CONCURRENT_JUDGE_TASKS)
 
 type Json = Record<string, unknown>
@@ -203,10 +206,20 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
     row(tasks, task, () => ({ task, evaluations: 0, skipped: 0, notDecided: 0, judgedPasses: 0, unjudgedDenies: 0, policyDenies: 0, infraDenies: 0, judgeCalls: 0, judgeMs: 0, p50Ms: null, p90Ms: null, passRate: null, times: [] }))
 
   function judgeLabel(meta: unknown): string {
-    if (!isObject(meta) || typeof meta.judge !== 'string') return UNLABELLED
+    if (!isObject(meta)) return UNLABELLED
+    if (typeof meta.judge !== 'string') {
+      // Probity's Claude judge reports `models` and, before it named itself, nothing else.
+      if (Array.isArray(meta.models)) return 'claude'
+      return Array.isArray(meta.fallbackFrom) && meta.fallbackFrom.length > 0 ? AFTER_FALLBACK : UNLABELLED
+    }
+    const parts = [meta.judge, meta.model, meta.effort]
+    if (parts.some((part) => part !== undefined && (typeof part !== 'string' || !PART.test(part)))) {
+      totals.otherNames++
+      return OTHER
+    }
     const model = typeof meta.model === 'string' ? `:${meta.model}` : ''
     const effort = typeof meta.effort === 'string' ? `(${meta.effort})` : ''
-    return printable(`${meta.judge}${model}${effort}`)
+    return `${meta.judge}${model}${effort}`
   }
 
   function countCall(call: Json, week: WeekRow) {
