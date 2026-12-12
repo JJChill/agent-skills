@@ -833,8 +833,8 @@ export function forbidShellWritesToScopedFiles(options: {
           ? ' A script that works out the new text can print it, or write it outside ' +
             'the covered paths, for the Edit or Write tool to put in.'
           : '') +
-        ' Nothing in this command ran, so run its other steps (a branch switch, ' +
-        'a build, a test) again without the write.' +
+        ' Nothing in this command ran, so any other steps in it (a branch switch, ' +
+        'a build, a test) still need running, without the write.' +
         (named.length
           ? ` Probity can't tell from the script which files it writes, so every path it names counts as written. ` +
             `If it only reads ${named.join(', ')}, read that with the Read tool, or copy it outside ` +
