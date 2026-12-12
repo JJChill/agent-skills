@@ -20,6 +20,7 @@ Back to the [overview](../../PROBITY.md).
 - [Ubiquitous language](#ubiquitous-language)
 - [Choosing the AI judge (`ai`)](#choosing-the-ai-judge-ai)
 - [Judge prompt size (`compactJudgeFiles`)](#judge-prompt-size-compactjudgefiles)
+- [Judges started together (`concurrentJudges`)](#judges-started-together-concurrentjudges)
 
 ## Excluding paths from every rule (`excludeGlobs`)
 
@@ -737,3 +738,32 @@ Rules still see the whole file, so deterministic checks are unchanged. A one-lin
   - **Replaying.** `npx probity-shadow-replay <log> [--judge claude|kiro] [--model ID] [--limit N] [--repeat N] [--concurrency N] [--show leaks|friction|all]` asks a judge those prompts, one call each, and prints the same agreement, leaks and friction as the report.
   - **Which judge.** By default it replays on the judge the recorded primary ran on, so disagreements measure compaction rather than a different model. A kiro primary's model isn't in its name, so pass `--model` if it wasn't kiro's default.
   - **Privacy.** A recorded prompt is about 120 KB, and it holds code and session context: keep the log local and out of git.
+
+## Judges started together (`concurrentJudges`)
+
+Probity's engine runs a config's rules one after another and stops at the first violation, so a write that two or more judges look at waits for all of their calls in turn ([#265](https://github.com/JJChill/agent-skills/issues/265)). In a consuming project, 2,851 hook calls over nine weeks asked two or more judges about the same write, 17.2 hours of waiting.
+
+**What it does.** With `concurrentJudges: true` on the Kotlin or KMP preset, the first judged rule the engine reaches for a write starts every judged rule whose files scope matches that write. Each of them, when the engine reaches it, waits for its own call. The engine still waits for the rules in order, so the decision, its reason and the rule named in it are the ones the serial run gives. The deterministic screens before the first judged rule still run first, and nothing is started for a write they deny. Commands run as before.
+
+- **Off by default.** With the option unset or `false`, the presets return exactly the entries they did before.
+- **Cancelled when not wanted.** Once a result means the engine will stop (a violation, an error, or a result off the rule contract), the calls for later rules are cancelled. A cancelled `kiroJudge` run has its process group killed, and a cancelled call writes no `judgeChain` state; any call still running when Probity exits is cancelled too. A `claudeJudge` with a model or an installed Claude Code gets the cancel through the Agent SDK's abort controller.
+- **Judge state in order.** A judge chain's "unavailable" memory, written by a call started early, is held back until the engine reaches that rule, and dropped if it never does, so the next hook call reads what the serial run would have left.
+- **The limit.** `concurrentJudges: { limit: 2 }` caps how many judged rules run at once; the rest wait their turn in preset order. The default is every rule that matches: in that project no write had more than three judges, and three at once saved as much as no cap. `limit: 1` gives the serial timing. The cap counts calls still wanted: a cancelled call gives up its place at once, so a judge that ignores `judgeCancelSignal()` and runs on can briefly put more processes side by side than the limit. `kiroJudge` stops when cancelled.
+- **The hook deadline** (`PROBITY_HOOK_DEADLINE_MS`) applies to each judge call as before.
+- **Outside a preset**, wrap the final entry list with `concurrentJudges(entries, { tasks, root, limit })` from `rules/concurrent-judges`, last, after `withJudgeTasks` and after any wrapper that hands each rule its own context object (`withCompactJudgeFiles` does): a write's calls are tied to the context the engine passed, and a wrapper outside this one that swaps it per rule makes every rule start the calls again. `tasks` lists the rules to start early by their innermost name (`taskOf`); `root` is the config's directory, so relative globs match as Probity anchors them. A judge of your own that keeps state a later hook call reads can wrap that write in `whenReached(write)`, and can stop its work on `judgeCancelSignal()`; both are in `rules/judge-call`.
+
+**Traces.** A rule's `durationMs` is now how long the engine waited for it, so the durations of one hook call no longer add up to its wall time. The pass of a rule started before the engine reached it carries a `started-early` note whose `callMs` is that rule's own time, from when its call began (not when it was queued under a limit) to when it ended. A judge call is listed in `agentCalls` under the rule the engine was waiting for when the call ended, which for a call started early can be an earlier rule, so with the option on `agentCalls` can't give judge time per rule. When an earlier rule denies, the calls started early that ended before the deny are listed under the rule the engine was waiting for, so that hook call lists more calls than the serial run would. Read per-rule time from `callMs` where the note is, and from `durationMs` for the first judged rule of a write, which carries no note because it is not started early. A rule started early that denies carries no time of its own, because Probity's violation result has no notes; its trace entry's `durationMs` is only the time the engine waited for it.
+
+**What to measure before turning it on**, for a week or so each way, from the Probity debug log or the Kiro shim's log:
+
+- judge durations per call and the wall time of hook calls that ran two or more judges. With the option off, read per-rule judge time from each trace entry's `agentCalls`; with it on, from the `started-early` note's `callMs` (see Traces);
+- how often a judge was unavailable, timed out or reported a rate limit, and how often the chain fell back. Several kiro-cli or Claude Code processes at once can slow each other or reach a provider's rate limit, which the saving above does not account for;
+- extra judge calls: a write an earlier judge denies now also costs the calls started for the rules after it, about 1% more calls in that project.
+
+Three things can still come out differently with the option on, all from timing rather than from the wrapper:
+
+- **The hook deadline** (`PROBITY_HOOK_DEADLINE_MS`): serially, a late judged rule can find no time left before the deadline and fail closed as unavailable; started together, it begins with more time left and may be judged.
+- **The Kotlin parse budget:** once one parse in a hook call takes over a second, later parses are refused and those writes go to the judge, so which rule's parse comes first can change whether a rule takes its fast path or asks the judge.
+- **A judge going down mid-call:** serially, a rule after the one that found a judge down skips it and is answered by the next judge of the chain; started together, both may be answered by the first judge.
+
+The same project's replay, with stand-in judges that take each logged call's time, gave 9.8 hours of waiting in place of 17.2, or 8.5 in place of 14.1 once the judge skips of the same release are counted.
