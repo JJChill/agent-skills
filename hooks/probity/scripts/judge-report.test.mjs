@@ -166,6 +166,17 @@ test('--since and --until keep the hook calls in that period', (t) => {
   const until = report(t, LOG, ['--until', '2026-01-12'])
   assert.match(until.stdout, /Hook calls read: 3; lines skipped: 4 .*; outside the period: 6$/m)
   assert.equal(report(t, LOG, ['--since', 'soon']).status, 1)
+  // At the boundary: --since keeps a hook call at that instant, --until drops it.
+  assert.match(report(t, LOG, ['--since', '2026-01-12T10:00:00Z']).stdout, /Hook calls read: 6; .*; outside the period: 3$/m)
+  assert.match(report(t, LOG, ['--until', '2026-01-12T10:00:00Z']).stdout, /Hook calls read: 3; .*; outside the period: 6$/m)
+})
+
+test('a task name over 80 characters prints as (other)', (t) => {
+  const long = `kotlinFastPath(enforce${'X'.repeat(80)})`
+  const res = report(t, hook('2026-01-05T10:00:00.000Z', [rule(long, PASS, 1, [call(1)])]) + '\n')
+  assert.equal(res.status, 0, res.stderr)
+  assert.ok(row(res.stdout, '(other)'), res.stdout)
+  assert.doesNotMatch(res.stdout, /XXXX/)
 })
 
 test('--json prints the same figures as the text', (t) => {
@@ -256,7 +267,22 @@ test('nothing from the log but counts, durations, dates and allowed names reache
     { kind: 'rule-failed', rule: 'enforceTdd', reason: canary('failure'), durationMs: 1 },
   ]
   const response = { hookSpecificOutput: { permissionDecision: 'deny', permissionDecisionReason: canary('response') } }
-  const log = hook('2026-01-05T10:00:00.000Z', trace, { request, response }) + '\n' + hook('2026-01-06T10:00:00.000Z', trace, { request: JSON.stringify(request) }) + '\n'
+  const meta2 = [{ judge: 'kiro', model: canary('model only') }, { judge: 'kiro', effort: canary('effort only') }, { judge: 'kiro', model: 'm', effort: 'e', deadlineLimited: canary('deadline') }]
+  const wider = [
+    { ...rule('enforceTdd', { kind: 'pass', notes: [{ kind: 'started-early', callMs: canary('callMs') }, { kind: 'CANARYNOTE_shaped_like_a_name' }, { kind: 'kotlin-fast-path-declined:CANARYDECLINE_shaped' }] }, 1, [call(1, PASS, meta2[0])]), durationMs: canary('durationMs') },
+    rule('enforceTdd', { kind: canary('result kind'), reason: canary('r') }, 1, [call(1, { kind: canary('verdict kind'), reason: canary('v') }, meta2[1])]),
+    rule('enforceTdd', { kind: 'violation', reason: canary('deny2') }, 1, [call(1, { kind: 'violation', reason: canary('dv') }, meta2[2]), call(1, PASS, { task: canary('task'), judge: 'kiro' })]),
+    { kind: canary('trace kind'), rule: canary('rule2') },
+    { kind: 'rule-failed', rule: 'enforceTdd', result: { kind: 'violation', reason: canary('fr'), notes: [{ kind: canary('failed note') }] }, durationMs: 1, agentCalls: [call(1, PASS, { judge: canary('failed judge') })] },
+  ]
+  const log = [
+    hook('2026-01-05T10:00:00.000Z', trace, { request, response }),
+    hook('2026-01-06T10:00:00.000Z', trace, { request: JSON.stringify(request) }),
+    JSON.stringify({ datetime: '2026-01-07T10:00:00.000Z', request, response: JSON.stringify(response), trace: wider, [canary('extra key')]: canary('extra') }),
+    JSON.stringify({ datetime: `2026-01-08 ${canary('date')}`, request, response: {}, trace: wider }),
+    JSON.stringify({ at: canary('at'), outcome: canary('outcome'), file: canary('shim file') }),
+    canary('not json line'),
+  ].join('\n') + '\n'
   for (const args of [[], ['--json']]) {
     const res = report(t, log, args)
     assert.equal(res.status, 0, res.stderr)

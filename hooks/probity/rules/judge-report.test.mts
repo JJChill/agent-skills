@@ -285,6 +285,24 @@ test('every note kind a shipped rule can emit is on the list the report prints',
   assert.ok(NOTE_KINDS.includes(STARTED_EARLY_NOTE))
 })
 
+test('a write near midnight UTC on a Sunday falls in its ISO week in UTC, whatever the local zone', () => {
+  const at = (datetime: string) => {
+    const report = judgeReport()
+    report.add(JSON.stringify({ datetime, request: {}, response: {}, trace: [step(T, { kind: 'pass' }, 1, [untagged(1)])] }))
+    return report.summary().weeks.map((week) => week.week)
+  }
+  // Sunday evening UTC, already Monday east of UTC.
+  assert.deepEqual(at('2026-01-11T20:00:00Z'), ['2026-W02'])
+  assert.deepEqual(at('2026-01-12T00:30:00+02:00'), ['2026-W02'])
+  // Monday early UTC, still Sunday west of UTC.
+  assert.deepEqual(at('2026-01-12T03:00:00Z'), ['2026-W03'])
+})
+
+test('a rule that failed counts as an evaluation', () => {
+  const summary = summaryOf([step(T, { kind: 'pass', notes: [{ kind: 'fast-path' }] }, 0), { kind: 'rule-failed', rule: T, durationMs: 1 }])
+  assert.equal(taskRow(summary, T)!.evaluations, 2)
+})
+
 test('negative and non-finite durations count as 0', () => {
   const summary = summaryOf([step(T, { kind: 'pass' }, -5000, [untagged(-5000), untagged(Number.NaN), { durationMs: 1e400, verdict: { kind: 'pass' } }])])
   assert.equal(summary.judgeMs, 0)
