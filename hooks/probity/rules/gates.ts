@@ -1334,6 +1334,21 @@ export function isJudgeUnavailable(reason: string): boolean {
   return JUDGE_FAILURE_REASON.test(reason) && PROVIDER_UNAVAILABLE.test(judgeOutput(reason))
 }
 
+// The two deny texts `withJudgeFailureDiagnostics` gives a write the
+// judge did not judge.
+const UNJUDGED_DENY = /^Probity's AI judge \([^)]*\) (?:returned no verdict|answered twice, but not in the expected format)/
+
+/**
+ * Whether a rule's deny reason says the write was not judged: the judge
+ * was unavailable or gave no verdict that could be parsed, whether or
+ * not `withJudgeFailureDiagnostics` rewrote the reason. A malformed
+ * answer that reads as a deny is the judge's verdict, so it is not.
+ * Lets a report split infrastructure failures from policy denies.
+ */
+export function isUnjudgedDeny(reason: string): boolean {
+  return JUDGE_FAILURE_REASON.test(reason) || UNJUDGED_DENY.test(reason)
+}
+
 // Provider messages that mean "no service" rather than "bad output":
 // spend/credit limits, quota, rate limits, and auth failures.
 const PROVIDER_UNAVAILABLE =
