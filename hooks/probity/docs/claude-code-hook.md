@@ -23,7 +23,7 @@ Wire the hook manually in `.claude/settings.json`:
 }
 ```
 
-**`"onFailure": "block"`** makes Claude Code block the call when the hook itself fails, which covers what `probity-claude` can't: the command failing to start (a missing `node_modules`, for example), the wrapper being killed, and a synchronous loop in a config while the wrapper checks an edit to it. It needs Claude Code 2.1.295 or later; see the [hooks reference](https://code.claude.com/docs/en/hooks). A wrapper ended by a signal from the host or the user stops Probity's process groups first, then prints nothing, so only `"onFailure": "block"` blocks that call.
+**`"onFailure": "block"`** makes Claude Code block the call when the hook itself fails, which covers what `probity-claude` can't: the command failing to start (a missing `node_modules`, for example), the wrapper being killed, and a synchronous loop in a config while the wrapper checks an edit to it. It needs Claude Code 2.1.295 or later; see the [hooks reference](https://code.claude.com/docs/en/hooks). A wrapper signalled by the host or the user stops any Probity process groups still running, then ends by that signal without writing anything to stdout, so only `"onFailure": "block"` blocks that call.
 
 **The plugin alternative.** Probity's plugin (`/plugin marketplace add nizos/probity`, then `/plugin install probity@probity`) is simpler to install. It runs the bare `probity` bin, though, which can't see work done inside sub-agents (below). If agents in the project use sub-agents, use the manual hook.
 
