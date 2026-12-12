@@ -358,6 +358,8 @@ Probity's content rules judge write actions: `Write`, `Edit` and `NotebookEdit` 
 
 Every preset puts `forbidShellWritesToScopedFiles` ([`rules/shell-writes.ts`](../rules/shell-writes.ts)) first. It reads each shell command for the files it writes and denies the command when one of them falls inside any files-scoped block the preset wires (`excludeGlobs` applied), telling the agent to make the change with the write tool. It is deterministic and costs no AI call. It covers Claude Code's `Bash` and Kiro's `shell` (through the Kiro shim) alike.
 
+**Saying it before the first denial.** The agent-skills plugin's SessionStart notice (`hooks/probity-notice.sh`) states this rule at the start of each Claude Code context, including after a compaction, when the project has a `probity.config.*` at its root whose text doesn't hold `shellWriteScreen: false` ([#266](https://github.com/JJChill/agent-skills/issues/266)). Without the plugin, the same line comes from the [AGENTS.md template](../AGENTS.template.md).
+
 **What it recognises.** It reads the command text and doesn't run it.
 
 - Redirects (`>`, `>>`, `&>`) and `tee`.
