@@ -87,7 +87,8 @@ classic Kotlin preset has only the write-time `Covers:` gate.
 - `npx probity-judge-report <debug.jsonl> [--since <date>] [--until <date>] [--json]`
   — sums Probity's `--debug` log into judge calls and hours per judging
   task, skips per note kind, the wait of writes with several judges, per
-  judge and per ISO week, printing no source, paths or reasons
+  judge and per ISO week, and denies by rules that ask no judge, printing
+  no source, paths or reasons
   ([options](docs/options.md#judge-time-report-probity-judge-report)).
 
 ## Updating

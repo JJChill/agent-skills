@@ -212,8 +212,10 @@ test('option off, a retried judge before a deterministic deny reads as serial (c
   near(tdd.judgeMs, 200, 'TDD time')
   near(taskRow(summary, A)!.judgeMs, 50, 'acceptance time')
   const fidelity = taskRow(summary, F)
-  assert.equal(fidelity, undefined, 'a deterministic deny of a task that asked no judge is left out')
-  assert.equal(summary.otherEvaluations, 1)
+  assert.equal(fidelity, undefined, 'a deterministic deny of a task that asked no judge is left out of the task table')
+  // ...and counted in the table of denies with no judge call instead (#266).
+  assert.deepEqual(summary.noJudgeDenies.map(({ rule, evaluations, denies }) => [rule, evaluations, denies]), [[F, 1, 1]])
+  assert.equal(summary.otherEvaluations, 0)
 })
 
 // A log written before verdicts named their task.
