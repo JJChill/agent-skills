@@ -1,0 +1,253 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
+
+import type { Action, Rule, RuleContext, RuleEntry, RuleResult } from '@nizos/probity'
+
+import { taskOf, withJudgeTask } from './judge-task.js'
+import { actionMatchesFilesScope, anchorGlob, isRuleBlock } from './scoping.js'
+
+/**
+ * Runs the judges of one write at the same time instead of one after
+ * another.
+ *
+ * Why (issue #265): Probity's engine awaits each rule in turn, so a
+ * write that several judges look at waits for the sum of their calls.
+ * When the engine reaches the first managed rule for a write, this
+ * starts every managed rule whose block matches the write, and each
+ * one, when the engine reaches it, waits for its own call. The engine
+ * still awaits the rules in order, so it reports the same violation
+ * as before. As soon as a result means the engine will stop (a
+ * violation, an error, a result off the contract), the calls for
+ * rules after it are cancelled: `kiroJudge` kills its process group,
+ * and a judge chain writes no state for them. Commands run as before.
+ */
+
+/** The trace note on the pass of a rule started before the engine reached it. */
+export const STARTED_EARLY_NOTE = 'started-early'
+
+/**
+ * The judging tasks the Kotlin and KMP presets start early: every
+ * judged rule. None writes state of its own or reads what another
+ * rule did; their judges' state goes through {@link whenReached}.
+ */
+export const CONCURRENT_JUDGE_TASKS: readonly string[] = [
+  'enforceThinDrivingAdapter',
+  'enforceForwardingOnlyAdapter',
+  'enforceTdd',
+  'enforcePortsBoundary',
+  'enforceAdapterObservability',
+  'enforceAcceptanceLanguage',
+  'enforceTestIsolation',
+  'enforceScenarioFidelity',
+]
+
+export type ConcurrentJudgesOptions = {
+  /** Judging tasks (`taskOf` a rule's name) that may start early. Every other rule runs when the engine reaches it. */
+  tasks: readonly string[]
+  /**
+   * The config's directory. Relative globs are anchored at it, as
+   * Probity's `loadConfig` anchors them, so the blocks started match
+   * the blocks the engine runs.
+   */
+  root?: string
+  /** The most managed rules running at once. Default: every one that matches. */
+  limit?: number
+}
+
+/** The preset option: `true`, or `{ limit }`. Off unless set. */
+export type ConcurrentJudgesOption = boolean | { limit?: number }
+
+type Call = { signal: AbortSignal; reached: boolean; writes: (() => void)[] }
+const calls = new AsyncLocalStorage<Call>()
+
+/** Aborts when the rule running now was started early and is no longer wanted. */
+export function judgeCancelSignal(): AbortSignal | undefined {
+  return calls.getStore()?.signal
+}
+
+/**
+ * Runs `write` now, or, in a rule started early, once the engine
+ * reaches that rule, and never if the call is cancelled first. For
+ * state a later hook call reads: a call the serial engine would not
+ * have made leaves none, and the writes land in preset order.
+ */
+export function whenReached(write: () => void): void {
+  const call = calls.getStore()
+  if (!call || call.reached) write()
+  else if (!call.signal.aborted) call.writes.push(write)
+}
+
+const ROLE = Symbol('concurrentJudgeRole')
+type Role = 'managed' | 'watched'
+
+/** How {@link concurrentJudges} wrapped `rule`: started early, watched for a stop, or neither. */
+export function concurrentRole(rule: Rule): Role | undefined {
+  return (rule as Rule & { [ROLE]?: Role })[ROLE]
+}
+
+// Calls still running, cancelled at exit so no judge outlives the hook.
+const live = new Set<AbortController>()
+let exitHooked = false
+function track(controller: AbortController): void {
+  if (!exitHooked) process.on('exit', () => live.forEach((c) => c.abort()))
+  exitHooked = true
+  live.add(controller)
+}
+
+// Probity's isRuleResult, which it does not export.
+function isRuleResult(value: unknown): value is RuleResult {
+  if (typeof value !== 'object' || value === null) return false
+  const { kind, reason } = value as { kind?: unknown; reason?: unknown }
+  return kind === 'pass' || (kind === 'violation' && typeof reason === 'string')
+}
+
+const stops = (value: unknown) => !isRuleResult(value) || value.kind === 'violation'
+
+type Settled = { value: unknown } | { error: unknown } | { cancelled: true }
+type Slot = { call: Call; controller: AbortController; begin: () => void; result: Promise<Settled>; early: boolean }
+type Run = { slots: Map<number, Slot>; queue: Slot[]; running: number }
+
+function named(rule: Rule, role: Role, body: Rule): Rule {
+  // Probity names a rule in its trace and deny text by `name`; the
+  // other wrappers' markers are kept so they don't wrap it twice.
+  Object.defineProperty(body, 'name', { value: rule.name })
+  for (const key of Object.getOwnPropertySymbols(rule)) Object.defineProperty(body, key, Object.getOwnPropertyDescriptor(rule, key)!)
+  Object.defineProperty(body, ROLE, { value: role })
+  return body
+}
+
+/**
+ * `entries` with the rules of `options.tasks` started together for a
+ * write, and the rules after the first of them watched, so a stop
+ * cancels the calls no longer wanted. Apply it last, to the final
+ * entry list.
+ */
+export function concurrentJudges(entries: readonly RuleEntry[], options: ConcurrentJudgesOptions): RuleEntry[] {
+  const limit = options.limit ?? Infinity
+  if (limit !== Infinity && !(Number.isInteger(limit) && limit >= 1)) {
+    throw new Error(`concurrentJudges: limit must be a whole number of at least 1, got ${limit}`)
+  }
+  const tasks = new Set(options.tasks)
+  const root = options.root
+  const flat = entries.flatMap((entry) =>
+    isRuleBlock(entry)
+      ? entry.rules.map((rule) => ({ rule, files: root && entry.files ? entry.files.map((glob) => anchorGlob(glob, root)) : entry.files }))
+      : [{ rule: entry, files: undefined }],
+  )
+  const managed = flat.map(({ rule }) => tasks.has(taskOf(rule.name)))
+  const first = managed.indexOf(true)
+  if (first < 0 || flat.some(({ rule }) => concurrentRole(rule))) return [...entries]
+  const runs = new WeakMap<Action, Run>()
+
+  const pump = (run: Run) => {
+    while (run.running < limit && run.queue.length) run.queue.shift()!.begin()
+  }
+  const cancel = (action: Action, run: Run, after = -1) => {
+    for (const [index, slot] of run.slots) if (index > after) slot.controller.abort()
+    if (after >= 0) return
+    runs.delete(action)
+    run.queue.length = 0
+  }
+  // Calls before `index` that the engine went past: their block did not match after all.
+  const passedBy = (run: Run, index: number) => {
+    for (const [i, slot] of run.slots) {
+      if (i >= index) break
+      slot.controller.abort()
+      run.slots.delete(i)
+    }
+  }
+
+  const start = (action: Action, ctx: RuleContext | undefined, from: number): Run => {
+    const run: Run = { slots: new Map(), queue: [], running: 0 }
+    for (let i = from; i < flat.length; i++) {
+      const { rule, files } = flat[i]!
+      if (!managed[i] || (files && !actionMatchesFilesScope(files, action))) continue
+      const controller = new AbortController()
+      const call: Call = { signal: controller.signal, reached: false, writes: [] }
+      let begin = () => {}
+      const result = new Promise<Settled>((resolve) => {
+        controller.signal.addEventListener('abort', () => resolve({ cancelled: true }), { once: true })
+        begin = () => {
+          if (controller.signal.aborted) return
+          run.running++
+          track(controller)
+          calls
+            .run(call, () => withJudgeTask(taskOf(rule.name), async () => rule(action, ctx)))
+            .then((value): Settled => ({ value }), (error): Settled => ({ error }))
+            .then((settled) => {
+              run.running--
+              live.delete(controller)
+              // The engine stops here or earlier, so no later call is wanted.
+              if (!('value' in settled) || stops(settled.value)) cancel(action, run, i)
+              resolve(settled)
+              pump(run)
+            })
+        }
+      })
+      const slot: Slot = { call, controller, begin: () => begin(), result, early: i !== from }
+      run.slots.set(i, slot)
+      run.queue.push(slot)
+    }
+    pump(run)
+    return run
+  }
+
+  // A rule that stops the engine cancels every call still wanted.
+  const watch = async (action: Action, run: Run, body: () => unknown) => {
+    try {
+      const value = await body()
+      if (stops(value)) cancel(action, run)
+      return value as RuleResult
+    } catch (error) {
+      cancel(action, run)
+      throw error
+    }
+  }
+
+  const managedRule = (i: number, rule: Rule): Rule =>
+    named(rule, 'managed', async (action, ctx) => {
+      if (action.kind !== 'write') return rule(action, ctx)
+      let run = runs.get(action)
+      if (!run) runs.set(action, (run = start(action, ctx, i)))
+      passedBy(run, i)
+      const slot = run.slots.get(i)
+      if (!slot) return watch(action, run, () => rule(action, ctx))
+      run.slots.delete(i)
+      if (run.slots.size === 0) runs.delete(action)
+      slot.call.reached = true
+      slot.call.writes.splice(0).forEach((write) => write())
+      const settled = await slot.result
+      if ('cancelled' in settled) return watch(action, run, () => rule(action, ctx))
+      return watch(action, run, () => {
+        if ('error' in settled) throw settled.error
+        const value = settled.value
+        if (!slot.early || !isRuleResult(value) || value.kind !== 'pass') return value
+        return { ...value, notes: [...(value.notes ?? []), { kind: STARTED_EARLY_NOTE }] }
+      })
+    })
+
+  const watchedRule = (i: number, rule: Rule): Rule =>
+    named(rule, 'watched', async (action, ctx) => {
+      const run = runs.get(action)
+      if (!run) return rule(action, ctx)
+      passedBy(run, i)
+      return watch(action, run, () => rule(action, ctx))
+    })
+
+  let index = 0
+  const wrap = (rule: Rule): Rule => {
+    const i = index++
+    if (i < first) return rule
+    return managed[i] ? managedRule(i, rule) : watchedRule(i, rule)
+  }
+  return entries.map((entry) => {
+    if (!isRuleBlock(entry)) return wrap(entry)
+    const rules = entry.rules.map(wrap)
+    return rules.every((rule, k) => rule === entry.rules[k]) ? entry : { ...entry, rules }
+  })
+}
+
+/** The presets' entries with {@link CONCURRENT_JUDGE_TASKS} started together when `option` is set. */
+export function concurrentJudgePreset(entries: RuleEntry[], root: string, option: ConcurrentJudgesOption | undefined): RuleEntry[] {
+  if (!option) return entries
+  return concurrentJudges(entries, { tasks: CONCURRENT_JUDGE_TASKS, root, ...(option !== true && option) })
+}
