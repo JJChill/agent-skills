@@ -112,8 +112,13 @@ export function guardKotlinParse(
     if (cached) return cached
     if (overBudget) throw new Error('Kotlin parsing ran over its time budget in this process')
     const started = clock()
-    const tree = grammarParse(language, code)
-    if (clock() - started > KOTLIN_PARSE_BUDGET_MS) overBudget = true
+    let tree
+    try {
+      tree = grammarParse(language, code)
+    } finally {
+      // A slow parse counts whether it returns or throws.
+      if (clock() - started > KOTLIN_PARSE_BUDGET_MS) overBudget = true
+    }
     trees.set(key, tree)
     if (trees.size > KOTLIN_PARSE_CACHE_ENTRIES) trees.delete(trees.keys().next().value!)
     return tree
