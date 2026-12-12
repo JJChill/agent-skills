@@ -213,7 +213,9 @@ export type KmpPresetOptions = {
    *  default glob would only be a dead scope. `coreGlobs` are always
    *  excluded (so `presentation/` ViewModels stay core). Starting
    *  points:
-   *  - UI in this repo: `['**\/composeApp/src/**', '**\/src/*Main/**\/ui/**', '!**\/*Preview*.kt']`
+   *  - UI in this repo: `['**\/composeApp/src/**', '**\/src/*Main/**\/ui/**', '!**\/*Preview*.kt', '!**\/*.xml']`
+   *    (the XML exclusion keeps resource and manifest files, which hold
+   *    no code, away from the judge)
    *  - a CLI module: `['cli/src/main/**\/commands/**']`
    *  - a UI-only app on a core SDK: its `ui/` packages, plus `coreApiPaths`.
    *  Every matching write costs an AI call, before the TDD judge. */
