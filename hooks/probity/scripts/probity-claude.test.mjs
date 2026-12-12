@@ -1297,6 +1297,15 @@ test('a second SIGTERM after the child died cannot cut short the stop of what is
   await assertGone(recorded(dir))
 })
 
+test('a wrapper ended by a forwarded signal prints nothing to stdout (#289)', { skip: !POSIX }, async (t) => {
+  // The child dies on the SIGTERM forwarded to it: no deny may blame Probity for the host's signal.
+  const dir = ruleProject(t, 'record(process.pid); await sleep()')
+  const { signal, stdout } = await signalAfterRule(dir, [[300, 'SIGTERM']])
+  assert.equal(signal, 'SIGTERM')
+  assert.equal(stdout, '')
+  await assertGone(recorded(dir))
+})
+
 // Issue #289, review: conditions of the stop and the deadline that no
 // test pinned (the reviewer's surviving mutations M8, M9, M15, M16, M17,
 // M26 and M27).

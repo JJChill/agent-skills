@@ -163,6 +163,18 @@ async function stopTrees(handles, graceMs, first = 'SIGTERM') {
   }
 }
 
+/** The signal being forwarded, once one arrived during {@link runUntil}; the wrapper is about to end by it. */
+let forwarding = null
+
+/**
+ * The signal the wrapper is about to end by, or null. Once there is
+ * one, the wrapper writes nothing more to stdout: a deny then would
+ * blame Probity for the host's own signal.
+ */
+export function forwardedSignal() {
+  return forwarding
+}
+
 /**
  * Runs every handle to its end or to `deadline`. Runs still going then
  * are stopped and settle as timed out, except that a child which has
@@ -179,6 +191,7 @@ export async function runUntil(handles, deadline) {
   const onSignal = async (signal) => {
     if (signalled) return
     signalled = true
+    forwarding = signal
     await stopTrees(handles.filter((handle) => !treeGone(handle.child)), 500, signal)
     await Promise.all([lateStop, ...handles.map((handle) => handle.stopping)])
     for (const name of FORWARDED_SIGNALS) process.off(name, onSignal)

@@ -81,8 +81,9 @@
  * PROBITY_HOOK_DEADLINE_MS from the host (a plain integer later than the
  * wrapper's start); past it the wrapper stops each run's process group
  * and blocks the call. A signal to the wrapper stops every process group
- * still running before it ends with that signal. The runs themselves
- * are supervised in probity-claude-runs.mjs.
+ * still running before it ends with that signal, with nothing written
+ * to stdout. The runs themselves are supervised in
+ * probity-claude-runs.mjs.
  *
  * Use it in place of the probity bin in `.claude/settings.json`:
  *
@@ -112,7 +113,7 @@ import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { runDeadline, runUntil, startProbity, timeoutWarning, timerDelay } from './probity-claude-runs.mjs'
+import { forwardedSignal, runDeadline, runUntil, startProbity, timeoutWarning, timerDelay } from './probity-claude-runs.mjs'
 
 /** The sub-agent transcript for a payload, or null to keep the original. */
 export function subagentTranscript(payload) {
@@ -877,6 +878,9 @@ async function main(timing) {
   const handles = dirs.map((dir) => startProbity(probity.bin, args, dir, childEnv, judgedInput))
   const runs = (await runUntil(handles, deadline)).map((run) => ({ ...run, ...hookVerdict(run.stdout) }))
   cleanup()
+  // The wrapper is about to end by a forwarded signal: the host ignores
+  // its output, and a deny would blame Probity for the host's signal.
+  if (forwardedSignal()) return
   const { run, late, failed } = pickAnswer(runs)
   if (late) {
     process.stdout.write(denyResponse(timeoutReason(late.map((candidate) => candidate.dir), (deadline - started) / 1000, fromHost)))
