@@ -1260,6 +1260,43 @@ test('two SIGTERMs 50 ms apart still stop a child that ignores SIGTERM (#289)', 
   await assertGone(recorded(dir))
 })
 
+/** Starts the wrapper and, once the rule recorded a pid, sends `signals`, each `[ms after the previous one, signal]`. */
+async function signalAfterRule(dir, signals) {
+  const wrapper = spawn(process.execPath, [WRAPPER], { cwd: dir, env: hookEnv(), stdio: ['pipe', 'pipe', 'ignore'] })
+  let stdout = ''
+  wrapper.stdout.on('data', (chunk) => (stdout += chunk))
+  wrapper.stdin.end(JSON.stringify({ session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: dir, tool_name: 'Bash', tool_input: { command: 'ls' } }))
+  const exited = once(wrapper, 'close')
+  assert.ok(await waitFor(() => recorded(dir).length > 0, 15_000), 'the rule never ran')
+  for (const [after, signal] of signals) {
+    await new Promise((done) => setTimeout(done, after))
+    wrapper.kill(signal)
+  }
+  const [code, signal] = await exited
+  return { code, signal, stdout }
+}
+
+// Issue #289, second review: the signal path's grace period and its
+// listeners after the runs ended were untested (mutations N16, N10).
+test('a SIGTERM gives the child the grace period to stop a judge it started in a group of its own (#289)', { skip: !POSIX }, async (t) => {
+  // As a kiro-cli judge is started: the child kills the judge's group 200 ms after SIGTERM.
+  const dir = ruleProject(
+    t,
+    "const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: true }); record(g.pid); process.on('SIGTERM', () => setTimeout(() => { process.kill(-g.pid, 'SIGKILL'); process.exit(143) }, 200)); await sleep()",
+  )
+  const { signal } = await signalAfterRule(dir, [[300, 'SIGTERM']])
+  assert.equal(signal, 'SIGTERM')
+  await assertGone(recorded(dir))
+})
+
+test('a second SIGTERM after the child died cannot cut short the stop of what is left in its group (#289)', { skip: !POSIX }, async (t) => {
+  // The child dies on SIGTERM; a process it started ignores SIGTERM and holds no pipe.
+  const dir = ruleProject(t, `record(spawn(process.execPath, ['-e', ${JSON.stringify("process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)")}], { stdio: 'ignore' }).pid); await sleep()`)
+  const { signal } = await signalAfterRule(dir, [[300, 'SIGTERM'], [200, 'SIGTERM']])
+  assert.equal(signal, 'SIGTERM')
+  await assertGone(recorded(dir))
+})
+
 // Issue #289, review: conditions of the stop and the deadline that no
 // test pinned (the reviewer's surviving mutations M8, M9, M15, M16, M17,
 // M26 and M27).
