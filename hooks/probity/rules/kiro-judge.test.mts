@@ -2,14 +2,15 @@
 // judges, so judged writes keep working when the Claude login's spend
 // limit is reached (requested by a consuming project).
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
 
 import type { Agent, Rule, RuleContext } from '@nizos/probity'
 
 import { isJudgeUnavailable, withJudgeFailureDiagnostics } from './gates.ts'
+import { runInCall } from './judge-call.ts'
 import { KIRO_JUDGE_AGENT, claudeJudge, installedClaude, judgeChain, kiroJudge, type KiroRun, type KiroRunResult, type NamedJudge } from './kiro-judge.ts'
 
 const ok = (stdout: string, extra: Partial<KiroRunResult> = {}): KiroRunResult => ({
@@ -65,6 +66,23 @@ test('a named agent is used as is, and no judge agent is written', async () => {
   await kiroJudge({ run, cwd: dir, agent: 'my-judge' }).reason('p')
   assert.equal(calls[0]!.args[3], 'my-judge')
   assert.equal(existsSync(join(dir, '.kiro', 'agents', `${KIRO_JUDGE_AGENT}.json`)), false)
+})
+
+test('a judge agent file or chain state that cannot be renamed into place leaves no scratch file', async () => {
+  // A non-empty directory where each file should go: the rename fails.
+  const dir = cwd()
+  const agents = join(dir, '.kiro', 'agents')
+  mkdirSync(join(agents, `${KIRO_JUDGE_AGENT}.json`, 'in-the-way'), { recursive: true })
+  const { run, calls } = fakeRun(ok('{"kind":"pass","reason":""}'))
+  const verdict = await kiroJudge({ run, cwd: dir }).reason('p')
+  assert.match(verdict.reason, /cannot prepare its working directory/)
+  assert.equal(calls.length, 0)
+  assert.deepEqual(readdirSync(agents), [`${KIRO_JUDGE_AGENT}.json`])
+  const state = join(cwd(), 'judge-chain.json')
+  mkdirSync(join(state, 'in-the-way'), { recursive: true })
+  const down = named('kiro', { kind: 'violation', reason: 'Kiro judge unavailable: down' })
+  await judgeChain([down.agent, named('claude', { kind: 'pass', reason: '' }).agent], { stateFile: state }).reason('p')
+  assert.deepEqual(readdirSync(dirname(state)), ['judge-chain.json'])
 })
 
 test('parses a fenced verdict, and the last verdict after prose and colour codes', async () => {
@@ -319,6 +337,61 @@ test('claudeJudge without a model leaves the choice to the Agent SDK', async () 
 
 test('a claudeJudge on a chosen model is remembered by judgeChain apart from the default one', () => {
   assert.equal((claudeJudge({ model: 'claude-haiku-5-5' }) as Agent & { name?: string }).name, 'claude:claude-haiku-5-5')
+})
+
+// A call started early, as concurrentJudges runs one, with its cancel in the test's hands.
+function earlyCall() {
+  const controller = new AbortController()
+  const call = { signal: controller.signal, reached: false, writes: [] }
+  return { cancel: () => controller.abort(), run: <T,>(body: () => T) => runInCall(call, body) }
+}
+
+test('a cancelled claudeJudge call stops the Agent SDK and answers nothing, even if the SDK answers', async () => {
+  const seen: AbortController[] = []
+  let answer = () => {}
+  const answered = new Promise<void>((resolve) => (answer = resolve))
+  const query = (args: { prompt: string; options?: Record<string, unknown> }) => {
+    seen.push(args.options!.abortController as AbortController)
+    return (async function* () {
+      await answered
+      yield { type: 'result', subtype: 'success', result: '{"kind":"pass","reason":"ok"}' }
+    })()
+  }
+  const call = earlyCall()
+  const verdict = call.run(() => claudeJudge({ model: 'claude-haiku-5-5', query }).reason('p'))
+  while (seen.length === 0) await new Promise((resolve) => setImmediate(resolve))
+  call.cancel()
+  answer()
+  await assert.rejects(verdict)
+  assert.equal(seen[0]!.signal.aborted, true, 'the SDK was told to stop')
+})
+
+test('a cancelled call through judgeChain records nothing, even from a judge that ignores the cancel', async () => {
+  const dir = cwd()
+  const stateFile = join(dir, 'judge-chain.json')
+  let answer = () => {}
+  const answered = new Promise<void>((resolve) => (answer = resolve))
+  const asked: string[] = []
+  // A judge that knows nothing of the cancel, and reports itself down after it.
+  const first: NamedJudge = {
+    name: 'first',
+    reason: async (prompt) => {
+      asked.push(`first: ${prompt}`)
+      if (prompt === 'early') await answered
+      return { kind: 'violation', reason: 'Kiro judge unavailable: down' }
+    },
+  }
+  const second: NamedJudge = { name: 'second', reason: async (prompt) => (asked.push(`second: ${prompt}`), { kind: 'pass' }) }
+  const chain = judgeChain([first, second], { stateFile })
+  const call = earlyCall()
+  const verdict = call.run(() => chain.reason('early'))
+  call.cancel()
+  answer()
+  await assert.rejects(verdict)
+  assert.deepEqual(asked, ['first: early'], 'no fallback was asked for a call nobody wants')
+  assert.equal(existsSync(stateFile), false, 'no unavailable state was written')
+  await chain.reason('later')
+  assert.deepEqual(asked, ['first: early', 'first: later', 'second: later'], 'the first judge is not remembered as down')
 })
 
 // The judge runs the Claude Code installed on the machine, not the copy

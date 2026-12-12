@@ -60,6 +60,7 @@ import type { Globs } from '../rules/scoping.js'
 import { withExcludeGlobs } from '../rules/scoping.js'
 import { withShellWriteScreen } from '../rules/shell-writes.js'
 import { withJudgeTasks } from '../rules/judge-task.js'
+import { concurrentJudgePreset, type ConcurrentJudgesOption } from '../rules/concurrent-judges.js'
 import { type CompactJudgeFilesOptions, compactingPreset } from '../rules/compact-judge-files.js'
 import { drivingAdapterBlock } from './driving-adapter.js'
 import { testIsolationBlock } from './test-isolation.js'
@@ -174,6 +175,12 @@ export type KotlinPresetOptions = {
    *  (issue #168). Rules still see the whole file. Default on:
    *  `{ minBytes: 8000, contextLines: 20 }`; `false` sends whole files. */
   compactJudgeFiles?: false | CompactJudgeFilesOptions
+  /** Start every judge that applies to a write at once, when the first
+   *  of them is reached, instead of one after another (issue #265). The
+   *  verdict is the same; the wait is about the slowest judge's.
+   *  `{ limit }` caps how many run at once. Default off; see
+   *  docs/options.md for what to measure before turning it on. */
+  concurrentJudges?: ConcurrentJudgesOption
 }
 
 /**
@@ -422,8 +429,8 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
     requireGreenTestRun({ command: options.commitCommand ?? GRADLE_TEST_COMMAND }),
   ]
 
-  return withJudgeTasks(compactingPreset(withShellWriteScreen(withExcludeGlobs(tagReviewedBlock(entries, tddFiles, tddSplit), excludeGlobs), {
+  return concurrentJudgePreset(withJudgeTasks(compactingPreset(withShellWriteScreen(withExcludeGlobs(tagReviewedBlock(entries, tddFiles, tddSplit), excludeGlobs), {
     root,
     enabled: options.shellWriteScreen,
-  }), options))
+  }), options)), root, options.concurrentJudges)
 }
