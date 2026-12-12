@@ -1088,7 +1088,8 @@ function needsNoJudge(facts: KotlinEditFacts, judgeImportChanges: boolean): bool
  * The presets also put it in front of the thin-driving-adapter,
  * adapter-observability and ports-boundary judges. The boundary judge
  * decides on imports, so it passes `judgeImportChanges: true`: any
- * import added, removed or reordered then goes to the judge.
+ * import added, removed or reordered then goes to the judge; spacing
+ * inside a directive, or a comment after one, is not a change.
  */
 export function withMechanicalEditFastPath(
   rule: Rule,
