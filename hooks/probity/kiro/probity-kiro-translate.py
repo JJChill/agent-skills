@@ -608,7 +608,8 @@ def write_log(path, record):
     except Exception as error:
         problem = type(error).__name__
     # Never the record itself: it holds the call's tool input. Said on
-    # every call: Kiro shows hook output only to the model, on a block.
+    # every call: on a block Kiro returns stderr to the model, the one
+    # reader of hook output known.
     if problem:
         notice = f"Probity: the Kiro shim did not write this call to its log {path}: {problem}.\n"
     elif rotation:
