@@ -68,7 +68,29 @@ export type ReviewReport = {
   classes: ClassStats[]
   recurringClasses: string[]
   padding: { agent: string; runs: number }[]
+  /**
+   * Per reviewer, in the order of `reviewers`: how often the records list
+   * it as ran and as skipped, and its commonest skip reasons (#287). A
+   * record does not say whether a reviewer was routed for its merge, so
+   * these are listings, not routed counts.
+   */
+  skipReasons: ReviewerSkips[]
 }
+
+export type ReviewerSkips = {
+  agent: string
+  listedRan: number
+  listedSkipped: number
+  /** At most {@link TOP_SKIP_REASONS}, grouped by trimmed, lower-cased text, most frequent first. */
+  top: { reason: string; count: number }[]
+  /** Skips whose reason is not in `top`. */
+  otherSkips: number
+}
+
+/** Skip reasons listed per reviewer. */
+export const TOP_SKIP_REASONS = 3
+/** A skip reason longer than this is cut, with an ellipsis, in the text table. */
+export const SKIP_REASON_MAX_CHARS = 40
 
 const emptyStats = (agent: string): ReviewerStats => ({
   agent,
@@ -119,8 +141,11 @@ export function summarizeReviewRecords(
     classes: [],
     recurringClasses: [],
     padding: [],
+    skipReasons: [],
   }
   const reviewers = new Map<string, ReviewerStats>()
+  // Skip reasons per reviewer, by trimmed, lower-cased text.
+  const skipReasons = new Map<string, Map<string, number>>()
   // Maps, not plain objects: an agent may be named `constructor`.
   const classes = new Map<string, Omit<ClassStats, 'byReviewer'> & { byReviewer: Map<string, { fixed: number; notFixed: number }> }>()
   for (const { commit, subject, record } of commits) {
@@ -140,6 +165,10 @@ export function summarizeReviewRecords(
       reviewers.set(entry.agent, stats)
       if (entry.status === 'skipped') {
         stats.skips++
+        const reasons = skipReasons.get(entry.agent) ?? new Map<string, number>()
+        skipReasons.set(entry.agent, reasons)
+        const reason = entry.reason.trim().replace(/\s+/g, ' ').toLowerCase()
+        reasons.set(reason, (reasons.get(reason) ?? 0) + 1)
         continue
       }
       const fixed = entry.fixed ?? 0
@@ -195,6 +224,13 @@ export function summarizeReviewRecords(
   report.padding = report.reviewers
     .filter((stats) => stats.runs >= PADDING_MIN_RUNS && stats.cleanRuns === 0)
     .map(({ agent, runs }) => ({ agent, runs }))
+  report.skipReasons = report.reviewers.map(({ agent, runs, skips }) => {
+    const top = [...(skipReasons.get(agent) ?? new Map<string, number>())]
+      .map(([reason, count]) => ({ reason, count }))
+      .sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason))
+      .slice(0, TOP_SKIP_REASONS)
+    return { agent, listedRan: runs, listedSkipped: skips, top, otherSkips: skips - top.reduce((sum, { count }) => sum + count, 0) }
+  })
   return report
 }
 
@@ -282,11 +318,48 @@ export function reviewReportText(report: ReviewReport, options: { allFirstParent
         'their findings count as no disposition recorded.',
     )
   }
-  lines.push('', ...classLines(report))
+  lines.push('', ...skipLines(report), '', ...classLines(report))
   for (const { agent, runs } of report.padding) {
     lines.push('', `${agent} ran ${count(runs)} times and reported at least one finding every time: no run recorded a clean change.`)
   }
   return lines.join('\n')
+}
+
+/** Stands in for a control character in a printed skip reason. */
+const CONTROL_PLACEHOLDER = '\uFFFD'
+
+/** `reason` with each C0 or C1 control character (and DEL) shown as
+ *  {@link CONTROL_PLACEHOLDER}, so a terminal escape taken from a commit
+ *  message prints as text (#287), then cut to
+ *  {@link SKIP_REASON_MAX_CHARS} code points with an ellipsis. */
+function shortReason(reason: string): string {
+  const chars = Array.from(reason.replace(/\p{Cc}/gu, CONTROL_PLACEHOLDER))
+  return chars.length <= SKIP_REASON_MAX_CHARS ? chars.join('') : `${chars.slice(0, SKIP_REASON_MAX_CHARS - 1).join('').trimEnd()}\u2026`
+}
+
+function skipLines(report: ReviewReport): string[] {
+  if (report.skipReasons.length === 0) return []
+  return [
+    'Skips by reviewer, as listed in the records',
+    ...table(
+      [
+        ['Reviewer', 'listed as ran', 'listed as skipped', `commonest skip reasons (top ${TOP_SKIP_REASONS})`],
+        ...report.skipReasons.map(({ agent, listedRan, listedSkipped, top, otherSkips }) => [
+          agent,
+          count(listedRan),
+          count(listedSkipped),
+          [
+            ...top.map(({ reason, count: n }) => `${shortReason(reason)} (${count(n)})`),
+            ...(otherSkips > 0 ? [`${count(otherSkips)} other`] : []),
+          ].join('; ') || '-',
+        ]),
+      ],
+      [3],
+    ),
+    'Reasons are grouped by their text, trimmed and in lower case. These count listings: whether a reviewer was routed ' +
+      'for a merge is not in its record. Routed counts would need each merge\'s diff routed with probity-review-route ' +
+      'against the review config in force at that merge.',
+  ]
 }
 
 function classLines(report: ReviewReport): string[] {
