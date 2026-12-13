@@ -44,8 +44,11 @@ const ROOT = dirname(fileURLToPath(import.meta.url))
 // The preset's options, shared by its rules and the review routes below.
 const OPTIONS: KmpPresetOptions = {
   // Your UI source, routed to design-conformance-reviewer (until set, only
-  // resource changes are; probity-scope-report warns):
-  // designReviewGlobs: ['**/composeApp/src/**', '**/src/*Main/**/ui/**', '!**/*Preview*.kt'],
+  // resource changes are; probity-scope-report warns). Narrow the example to
+  // the project's screen packages: as written it also routes non-UI code in
+  // the *Main source sets, such as an Android activity. With no UI source in
+  // the project, set designReviewGlobs: [] instead:
+  // designReviewGlobs: ['**/composeApp/src/*Main/**', '**/src/*Main/**/ui/**', '!**/*Preview*.kt'],
 }
 
 // Files whose change needs a review record: all but Markdown, plain text

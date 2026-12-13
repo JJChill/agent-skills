@@ -3,6 +3,7 @@
 // observability-coverage-auditor without the project writing those routes.
 import assert from 'node:assert/strict'
 import { dirname, join } from 'node:path'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
@@ -180,5 +181,22 @@ for (const [file, preset, routedFile, plainFile] of templates) {
     const agents = agentsFor(await reviewOf(file), [routedFile, plainFile])
     assert.ok(agents.includes(CODE_REVIEWER), agents.join(', '))
     assert.ok(agents.some((agent) => agent !== CODE_REVIEWER), agents.join(', '))
+  })
+}
+
+// Issue #287: the templates' commented designReviewGlobs examples, read
+// from the files, route a screen and leave the tests out.
+const examples: [string, ReviewRoutesPreset, string, string][] = [
+  ['probity.config.kmp.ts', 'kmp', 'composeApp/src/commonMain/kotlin/a/Home.kt', 'composeApp/src/commonTest/kotlin/a/HomeTest.kt'],
+  ['probity.config.kotlin.ts', 'kotlin', 'app/src/main/java/a/ui/Home.kt', 'app/src/test/java/a/ui/HomeTest.kt'],
+]
+for (const [file, preset, screen, testFile] of examples) {
+  test(`should route ${screen} and not ${testFile} with ${file}'s example designReviewGlobs`, () => {
+    const line = readFileSync(join(PACKAGE, file), 'utf8').match(/^\s*\/\/ designReviewGlobs: (\[.*\]),$/m)
+    assert.ok(line, `${file} has a commented designReviewGlobs example`)
+    const designReviewGlobs = JSON.parse(line[1]!.replaceAll("'", '"')) as string[]
+    const routes = presetReviewRoutes(preset, { designReviewGlobs })
+    assert.deepEqual(routed(routes, [screen]), { [DESIGN]: DESIGN_KEYS })
+    assert.deepEqual(routed(routes, [testFile]), {})
   })
 }
