@@ -119,6 +119,37 @@ export default { rules: [] }
   ])
 })
 
+// Issue #287: a why or check is display text. The config loads, the JSON
+// output carries it escaped, and the text output refuses it by name.
+test('should exit 2 in text output on a why that would break an agent|why line, and still print json', (t) => {
+  const { dir, write } = repo(t)
+  write('probity.config.mjs', `
+export const review = { routes: [{ agent: 'design-conformance-reviewer', why: 'UI | design', paths: ['ui/**'] }] }
+export default { rules: [] }
+`)
+  write('ui/Screen.kt', 'x\n')
+  const res = route(dir)
+  assert.equal(res.status, 2, res.stdout)
+  assert.equal(res.stdout, '')
+  assert.match(res.stderr, /Invalid review route for design-conformance-reviewer: why "UI \| design" holds a \|, a line break or another control character/)
+  const json = route(dir, ['--format', 'json'])
+  assert.equal(json.status, 0, json.stderr)
+  assert.deepEqual(JSON.parse(json.stdout).agents, [{ agent: 'design-conformance-reviewer', why: ['UI | design'] }])
+})
+
+test('should exit 2 in text output on an obligation check with a line break, naming the obligation', (t) => {
+  const { dir, write } = repo(t)
+  write('probity.config.mjs', `
+import { reviewedBlock } from '${join(HERE, '..', 'rules', 'review-obligations.ts')}'
+export const review = { fallback: ['code-reviewer'] }
+export default { rules: [reviewedBlock({ files: ['ui/**', { glob: '!ui/**/*Screen.kt', id: 'thin-rendering', reviewWith: 'code-reviewer', check: 'renders\\nonly', reason: 'thin' }], rules: [] })] }
+`)
+  write('ui/notes/NotesScreen.kt', 'Text(title)\n')
+  const res = route(dir)
+  assert.equal(res.status, 2, res.stdout)
+  assert.match(res.stderr, /Invalid review obligation "thin-rendering": check "renders\\nonly" holds a \|/)
+})
+
 test('should exit 2 on a malformed skip policy, naming the route', (t) => {
   const { dir, write } = repo(t)
   write('probity.config.mjs', `

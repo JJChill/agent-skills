@@ -32,12 +32,12 @@ user → code-reviewer → report → user
 A slash command that wraps one persona with the project's skills. Saves the user from re-explaining the workflow every time.
 
 ```
-/review → code-reviewer (with code-review-and-quality skill) → report
+/webperf → web-performance-auditor → report
 ```
 
 **Use when:** the same single-persona invocation happens repeatedly with the same setup.
 
-**Examples in this repo:** `/review`, `/test`, `/code-simplify`.
+**Examples in this repo:** `/webperf`, `/a11y`. `/review`, `/test` and `/code-simplify` are not persona wrappers: they run a skill in the main session, so a review record written after `/review` lists `code-reviewer` as skipped unless it was started as a separate agent (`code-review-and-quality`, Step 6).
 
 **Cost:** same as direct invocation. The slash command is just a saved prompt.
 

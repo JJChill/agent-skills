@@ -65,8 +65,10 @@ import picomatch from 'picomatch'
 import type { Config, RuleBlock } from '@nizos/probity'
 
 import { isWithin } from '../rules/commit-target.js'
+import type { ReviewConfig } from '../rules/review-config.js'
 import { obligationsOf, unreviewedExemptionsOf } from '../rules/review-obligations.js'
 import { anchorGlob, buildMatcher, isRuleBlock } from '../rules/scoping.js'
+import { resourceOnlyDesignPreset } from '../presets/review-routes.js'
 
 const jiti = createJiti(import.meta.url)
 
@@ -224,6 +226,8 @@ const configPath = resolve(args.config ?? findConfig(root))
 const configDir = dirname(configPath)
 
 const config = await jiti.import<Config>(configPath, { default: true })
+// The `review` export, when there is one, for the design-route check below.
+const { review } = await jiti.import<{ review?: ReviewConfig }>(configPath)
 const tree = walk(root)
 
 console.log(`Scope report for ${configPath}`)
@@ -360,6 +364,18 @@ for (const { block, globs } of unreviewedExemptionsOf(config.rules)) {
         '(hooks/PROBITY.md, "Review obligations").',
     )
   }
+}
+
+// Design routing (issue #287): a mobile preset's design route made of
+// visual resources only never routes a change to a screen's source.
+const resourceOnlyPreset = review?.routes ? resourceOnlyDesignPreset(review.routes) : undefined
+if (resourceOnlyPreset) {
+  warnings.push(
+    `REVIEW ROUTING: the ${resourceOnlyPreset} preset's design-conformance-reviewer route covers visual resources only, ` +
+      "so a change to a screen's source is never routed to design review. In the options passed to presetReviewRoutes, " +
+      'set designReviewGlobs to your UI source folders (or drivingAdapterGlobs, which also holds them to the ' +
+      'thin-adapter rules), or set designReviewGlobs: [] if the project has no UI source; see docs/options.md, "Review routing".',
+  )
 }
 
 for (const glob of new Set(args.allowEmpty)) {

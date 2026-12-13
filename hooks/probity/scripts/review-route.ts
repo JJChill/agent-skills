@@ -14,12 +14,15 @@
  * `includeUntracked: false`.
  *
  * Text output is one `agent|why; why` line per agent. When nothing is
- * warranted, stdout is empty and a note goes to stderr. Exit codes: 0 ok,
- * 2 usage, config or git error.
+ * warranted, stdout is empty and a note goes to stderr. A route's why or
+ * an obligation's check holding a `|`, a control character or U+2028/U+2029
+ * is refused in text output (exit 2, naming it); JSON carries it escaped.
+ * Exit codes: 0 ok, 2 usage, config or git error.
  */
 import { resolve } from 'node:path'
 
 import { obligationsOf } from '../rules/review-obligations.js'
+import { textOutputProblems } from '../rules/review-config.js'
 import { collectDiff, defaultBase, formatRouting, gitTop, rootWarning, routeReview } from '../rules/review-router.js'
 import { loadReview } from './load-review.js'
 
@@ -60,10 +63,17 @@ try {
 const warning = rootWarning(review, top)
 if (warning) console.error(`warning: ${warning}`)
 const base = args.base ?? defaultBase(top, review.mainBranch)
+const obligations = obligationsOf(loaded.config?.rules ?? [])
+// A why or check that would break an agent|why line is refused here, where
+// it is printed, not when the config loads (#287); JSON escapes it.
+if (args.format === 'text') {
+  const problems = textOutputProblems(review, obligations)
+  if (problems.length > 0) usage(`${problems.join('\n')}\nFix the text, or use --format json.`)
+}
 let routing
 try {
   const input = collectDiff(top, { base, includeUntracked: review.includeUntracked })
-  routing = routeReview(review, input, top, obligationsOf(loaded.config?.rules ?? []))
+  routing = routeReview(review, input, top, obligations)
 } catch (error) {
   usage(`git could not diff against ${base} (${error instanceof Error ? error.message : String(error)})`)
 }

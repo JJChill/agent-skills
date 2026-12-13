@@ -16,6 +16,8 @@
  *   - specGlobs             — where your acceptance specs live
  *   - drivingAdapterGlobs   — your UI components / route handlers, held
  *                             thin (an AI call per write; [] = off)
+ *   - adapterGlobs          — your adapters, routed to the observability
+ *                             reviewer (default src/adapters/**; [] = off)
  *   - domainDiscriminants   — fields whose literal comparison in UI code
  *                             is a domain decision, e.g. ['role'] (off
  *                             until set; blocks free, before the AI call)
@@ -82,10 +84,12 @@ const NOT_DOCS = /^(?!docs\/)(?!.*\.(md|mdx|txt|rst|adoc)$)/
 // Review routing and the review record (hooks/probity/docs/options.md,
 // "Review routing" and "Review record"). `npx probity-review-route` lists
 // the reviewers a diff needs. The preset's routes send UI changes to
-// design-conformance-reviewer. code-reviewer runs on every change: it is
-// in `always`, not `fallback`, because `fallback` runs only when no route
-// fired anywhere in the merge, so a merge that also touched one UI file
-// would lose it. Add your own routes after the preset's.
+// design-conformance-reviewer and changes under adapterGlobs (default
+// src/adapters/**) to observability-coverage-auditor. code-reviewer runs
+// on every change: it is in `always`, not `fallback`, because `fallback`
+// runs only when no route fired anywhere in the merge, so a merge that
+// also touched one UI file would lose it. Add your own routes after the
+// preset's.
 //
 // A merge into main or master now needs a review record
 // (`Reviewed-by-agent:` lines, code-review-and-quality Step 6) that names
