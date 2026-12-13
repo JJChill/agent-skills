@@ -85,7 +85,11 @@ test('should print the documented JSON shape', (t) => {
   assert.equal(status, 0, err)
   const json = JSON.parse(out)
   assert.deepEqual(Object.keys(json), [
-    'version', 'range', 'shallow', 'commits', 'firstParentCommits', 'malformedCommits', 'malformedFindingLines', 'reviewers', 'total', 'minClassCount', 'classes', 'recurringClasses', 'padding',
+    'version', 'range', 'shallow', 'commits', 'firstParentCommits', 'malformedCommits', 'malformedFindingLines', 'reviewers', 'total', 'minClassCount', 'classes', 'recurringClasses', 'padding', 'skipReasons',
+  ])
+  assert.deepEqual(json.skipReasons, [
+    { agent: 'code-reviewer', listedRan: 2, listedSkipped: 0, top: [], otherSkips: 0 },
+    { agent: 'security-auditor', listedRan: 0, listedSkipped: 1, top: [{ reason: 'no auth paths', count: 1 }], otherSkips: 0 },
   ])
   assert.equal(json.version, 1)
   assert.equal(json.range, null)
