@@ -194,6 +194,90 @@ with tempfile.TemporaryDirectory() as tmp:
         translate.os.getuid = real_getuid
     check("write_log doesn't write into a log directory another user owns", not (log_dir / "other.jsonl").exists())
 
+    # The directory is checked, opened without following a symlink, checked
+    # again on the descriptor, and the file is reached through that
+    # descriptor. Each swap below happens at the directory's open.
+    def write_with_swap(directory, swap, after):
+        real_open = translate.os.open
+        swapped = []
+
+        def opening(path, flags, *args, **kwargs):
+            if flags & os.O_DIRECTORY and str(path) == str(directory) and not swapped:
+                swapped.append(True)
+                if not after:
+                    swap()
+                    return real_open(path, flags, *args, **kwargs)
+                fd = real_open(path, flags, *args, **kwargs)
+                swap()
+                return fd
+            return real_open(path, flags, *args, **kwargs)
+
+        real_stderr = translate.sys.stderr
+        caught = translate.sys.stderr = __import__("io").StringIO()
+        translate.os.open = opening
+        try:
+            translate.write_log(str(directory / "shim-log.jsonl"), {"outcome": "allow"})
+        finally:
+            translate.os.open = real_open
+            translate.sys.stderr = real_stderr
+        return bool(swapped), caught.getvalue()
+
+    def swap_dir_case(name):
+        directory = base / name
+        directory.mkdir(mode=0o700)
+        moved = base / f"{name}-moved"
+        target = base / f"{name}-target"
+        target.mkdir(mode=0o700)
+        return directory, moved, target
+
+    directory, moved, target = swap_dir_case("swap-link-before")
+    swapped, err = write_with_swap(directory, lambda: (directory.rename(moved), directory.symlink_to(target)), False)
+    check("a symlink swapped in for the log directory before its open is not followed",
+          swapped and not any(target.iterdir()) and not any(moved.iterdir()) and str(directory) in err,
+          (list(target.iterdir()), err))
+
+    directory, moved, _ = swap_dir_case("swap-open-before")
+
+    def open_dir_swap():
+        directory.rename(moved)
+        directory.mkdir()
+        directory.chmod(0o777)
+    swapped, err = write_with_swap(directory, open_dir_swap, False)
+    check("a 0777 directory swapped in before its open is refused by the check on the descriptor",
+          swapped and not any(directory.iterdir()) and "group- or world-writable (mode 777)" in err,
+          (list(directory.iterdir()), err))
+
+    directory, moved, target = swap_dir_case("swap-link-after")
+    swapped, err = write_with_swap(directory, lambda: (directory.rename(moved), directory.symlink_to(target)), True)
+    check("a symlink swapped in after the directory's open: the record lands through the descriptor, not the link",
+          swapped and not any(target.iterdir()) and (moved / "shim-log.jsonl").read_text().strip() == '{"outcome": "allow"}'
+          and err == "", (list(target.iterdir()), err))
+
+    # The file owner check: fstat of the log file reports another user.
+    owner_dir = base / "file-owner"
+    owner_dir.mkdir(mode=0o700)
+    real_fstat = translate.os.fstat
+
+    def other_owner(fd):
+        info = real_fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return info
+        fields = list(info)
+        fields[4] = info.st_uid + 1
+        return os.stat_result(fields)
+
+    real_stderr = translate.sys.stderr
+    caught = translate.sys.stderr = __import__("io").StringIO()
+    translate.os.fstat = other_owner
+    try:
+        translate.write_log(str(owner_dir / "shim-log.jsonl"), {"outcome": "allow"})
+    finally:
+        translate.os.fstat = real_fstat
+        translate.sys.stderr = real_stderr
+    check("write_log doesn't write to a log file another user owns",
+          os.path.getsize(owner_dir / "shim-log.jsonl") == 0 and "it belongs to another user" in caught.getvalue(),
+          caught.getvalue())
+
     # Whatever else could hold the open or the write (a stalled
     # filesystem), the write is cut off by its timer.
     real_append = translate._append_log
@@ -266,6 +350,28 @@ with tempfile.TemporaryDirectory() as tmp:
     except subprocess.TimeoutExpired:
         events_ok, detail = False, f"still running after {RUN_LIMIT_S} s"
     check("a FIFO at the judges' status file is read as no events, without blocking", events_ok, detail)
+
+    # With a writer holding it open and a valid event waiting in it, only the
+    # regular-file check keeps the FIFO from being read.
+    status_reader = os.open(status, os.O_RDONLY | os.O_NONBLOCK)
+    status_writer = os.open(status, os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        os.write(status_writer, (json.dumps({"judge": "kiro", "event": "answer", "at": 1000}) + "\n").encode())
+        try:
+            res = subprocess.run([sys.executable, "-c",
+                                  "import importlib.util, sys\n"
+                                  f"spec = importlib.util.spec_from_file_location('t', {str(_TRANSLATE)!r})\n"
+                                  "t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t)\n"
+                                  f"print(t.read_events({str(status)!r}))\n"],
+                                 capture_output=True, text=True, timeout=RUN_LIMIT_S)
+            events_ok = res.returncode == 0 and res.stdout.strip() == "[]"
+            detail = (res.stdout, res.stderr)
+        except subprocess.TimeoutExpired:
+            events_ok, detail = False, f"still running after {RUN_LIMIT_S} s"
+    finally:
+        os.close(status_writer)
+        os.close(status_reader)
+    check("...nor one with a writer holding it open and an event in it", events_ok, detail)
 
     # A large regular file renamed over the status file while Probity runs
     # was read to its end after the deadline: 4 MB of lines that are not
