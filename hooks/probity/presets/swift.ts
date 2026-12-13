@@ -149,7 +149,10 @@ export type SwiftPresetOptions = {
    *  only by `presetReviewRoutes`, so routing a view to design review
    *  does not also hold it to the thin-adapter rules. Unset, the route
    *  takes `drivingAdapterGlobs`; with neither, it covers resources only
-   *  and `probity-scope-report` warns. No default. */
+   *  and `probity-scope-report` warns. When both are set, it replaces
+   *  `drivingAdapterGlobs` in the design route rather than adding to it.
+   *  `[]` says the project has no UI source: the route stays on the
+   *  resources, with no warning. No default. */
   designReviewGlobs?: readonly string[]
   /** Field names whose comparison to an enum case or literal in a view
    *  is a domain decision (e.g. `['role', 'status']`); blocks net-new

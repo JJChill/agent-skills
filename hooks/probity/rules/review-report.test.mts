@@ -204,6 +204,14 @@ test('should keep the full skip reason in JSON, and give none for a history with
   assert.deepEqual(summarizeReviewRecords([]).skipReasons, [])
 })
 
+test('should group skip reasons that differ only in runs of whitespace', () => {
+  const { skipReasons } = summarizeReviewRecords([
+    commit('Reviewed-by-agent: r-space (skipped: no visual change)'),
+    commit('Reviewed-by-agent: r-space (skipped: no  visual \t change)'),
+  ])
+  assert.deepEqual(skipReasons[0]!.top, [{ reason: 'no visual change', count: 2 }])
+})
+
 // Issue #287: skip reasons come from commit messages, so a terminal escape
 // in one must not reach the terminal through the text table.
 test('should print control characters in a skip reason as a visible placeholder, and keep them raw in JSON', () => {
