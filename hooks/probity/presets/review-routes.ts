@@ -13,7 +13,6 @@
  * `code-reviewer` is not routed here.
  */
 import type { ReviewRoute } from '../rules/review-config.js'
-import type { Globs } from '../rules/scoping.js'
 import { JS_ADAPTER_GLOBS, KMP_ADAPTER_GLOBS, KOTLIN_ADAPTER_GLOBS, SWIFT_ADAPTER_GLOBS } from './default-globs.js'
 import type { JsPresetOptions } from './js.js'
 import type { KmpPresetOptions } from './kmp.js'
@@ -56,7 +55,7 @@ const APPLE_UI_RESOURCES = ['**/*.xcassets/**', '**/*.storyboard', '**/*.xib', '
 type RoutedOptions = {
   drivingAdapterGlobs?: readonly string[]
   designReviewGlobs?: readonly string[]
-  adapterGlobs?: Globs
+  adapterGlobs?: readonly string[]
   vendorAdapterGlobs?: readonly string[]
 }
 
