@@ -325,10 +325,16 @@ export function reviewReportText(report: ReviewReport, options: { allFirstParent
   return lines.join('\n')
 }
 
-/** `reason`, cut to {@link SKIP_REASON_MAX_CHARS} code points with an ellipsis. */
+/** Stands in for a control character in a printed skip reason. */
+const CONTROL_PLACEHOLDER = '\uFFFD'
+
+/** `reason` with each C0 or C1 control character (and DEL) shown as
+ *  {@link CONTROL_PLACEHOLDER}, so a terminal escape taken from a commit
+ *  message prints as text (#287), then cut to
+ *  {@link SKIP_REASON_MAX_CHARS} code points with an ellipsis. */
 function shortReason(reason: string): string {
-  const chars = Array.from(reason)
-  return chars.length <= SKIP_REASON_MAX_CHARS ? reason : `${chars.slice(0, SKIP_REASON_MAX_CHARS - 1).join('').trimEnd()}\u2026`
+  const chars = Array.from(reason.replace(/\p{Cc}/gu, CONTROL_PLACEHOLDER))
+  return chars.length <= SKIP_REASON_MAX_CHARS ? chars.join('') : `${chars.slice(0, SKIP_REASON_MAX_CHARS - 1).join('').trimEnd()}\u2026`
 }
 
 function skipLines(report: ReviewReport): string[] {
