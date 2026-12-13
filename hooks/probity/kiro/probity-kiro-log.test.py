@@ -323,6 +323,68 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a log write that stalls is cut off by its 0.5 s timer, and stderr says so",
           took < 2 and "took longer than 0.5 s" in caught.getvalue(), (took, caught.getvalue()))
 
+    # A timer can be set only from the main thread; elsewhere the write
+    # goes ahead without one.
+    import threading
+    thread_log = log_dir / "thread.jsonl"
+    thread_errors = []
+
+    def in_thread():
+        try:
+            translate.write_log(str(thread_log), {"outcome": "allow"})
+        except BaseException as error:
+            thread_errors.append(error)
+    real_stderr = translate.sys.stderr
+    caught = translate.sys.stderr = __import__("io").StringIO()
+    try:
+        worker = threading.Thread(target=in_thread)
+        worker.start()
+        worker.join(10)
+    finally:
+        translate.sys.stderr = real_stderr
+    check("write_log off the main thread writes the record, without its timer",
+          not thread_errors and thread_log.exists() and thread_log.read_text().strip() == '{"outcome": "allow"}'
+          and caught.getvalue() == "", (thread_errors, caught.getvalue()))
+
+    # The notice must never hold back the verdict: a stderr pipe that is
+    # full, or has no reader, loses the notice and nothing else.
+    def run_step_stderr(log, stderr_fd):
+        env = dict(os.environ, PROBITY_KIRO_LOG=str(log), PROBITY_KIRO_HOOK_STARTED=str(time.time()))
+        started = time.time()
+        try:
+            res = subprocess.run([sys.executable, str(_TRANSLATE), "run", str(DEADLINE_S), sys.executable, str(stub)],
+                                 input=PAYLOAD, stdout=subprocess.PIPE, stderr=stderr_fd, text=True,
+                                 timeout=RUN_LIMIT_S, env=env)
+        except subprocess.TimeoutExpired as error:
+            return False, None, error.stdout or "", f"still running after {RUN_LIMIT_S} s"
+        return time.time() - started < DEADLINE_S, res.returncode, res.stdout, ""
+
+    full_read, full_write = os.pipe()
+    os.set_blocking(full_write, False)
+    try:
+        while True:
+            os.write(full_write, b"x" * 4096)
+    except BlockingIOError:
+        pass
+    os.set_blocking(full_write, True)
+    try:
+        result = run_step_stderr(group_dir / "shim-log.jsonl", full_write)
+        still_blocking = os.get_blocking(full_write)
+    finally:
+        os.close(full_write)
+        os.close(full_read)
+    check("a full stderr pipe: the deny comes back inside the deadline, losing only the notice",
+          denied(result), result)
+    check("...and stderr is left blocking, as the shim that shares it expects", still_blocking)
+
+    gone_read, gone_write = os.pipe()
+    os.close(gone_read)
+    try:
+        result = run_step_stderr(group_dir / "shim-log.jsonl", gone_write)
+    finally:
+        os.close(gone_write)
+    check("a stderr pipe with no reader: the deny comes back inside the deadline", denied(result), result)
+
     # Rotation renames the log to .1 past 5 MB. A rename replaces whatever
     # is at .1 without opening it, and a log that isn't a plain file of
     # ours is neither renamed nor written.
