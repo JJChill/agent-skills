@@ -204,6 +204,22 @@ test('should keep the full skip reason in JSON, and give none for a history with
   assert.deepEqual(summarizeReviewRecords([]).skipReasons, [])
 })
 
+// Issue #287: skip reasons come from commit messages, so a terminal escape
+// in one must not reach the terminal through the text table.
+test('should print control characters in a skip reason as a visible placeholder, and keep them raw in JSON', () => {
+  const colour = '\x1b[31mred\x1b[0m'
+  const link = '\x1b]8;;http://example.test\x07link\x1b]8;;\x07 \u009b2k'
+  const report = summarizeReviewRecords([
+    commit(`Reviewed-by-agent: r-esc (skipped: ${colour})`),
+    commit(`Reviewed-by-agent: r-link (skipped: ${link})`),
+  ])
+  const text = reviewReportText(report)
+  assert.doesNotMatch(text, /[\x00-\x09\x0b-\x1f\x7f-\x9f]/)
+  assert.match(text, /^r-esc\s+0\s+1\s+\uFFFD\[31mred\uFFFD\[0m \(1\)$/m)
+  assert.match(text, /^r-link\s+0\s+1\s+\uFFFD\]8;;http:\/\/example\.test\uFFFDlink\uFFFD\]8;;\uFFFD \uFFFD2k \(1\)$/m)
+  assert.deepEqual(report.skipReasons.map(({ top }) => top[0]!.reason), [colour, link])
+})
+
 // --- review follow-up ------------------------------------------------------------
 
 const notFixedOf = (...lines: string[]) => summarizeReviewRecords([commit(...lines)]).reviewers[0]!.notFixed
