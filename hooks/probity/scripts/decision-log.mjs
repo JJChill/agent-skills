@@ -330,7 +330,12 @@ function safeCwd() {
  * the first 8 hex digits of a SHA-256 of the git common directory's real
  * path. Every worktree of a repository shares its common directory, so
  * they share a key, and removing a worktree doesn't change it. Found
- * from `.git` with file reads only, no `git` process. Outside git, the
+ * from `.git` with file reads only, no `git` process. The search goes
+ * up from `dir` and stops at the first folder holding an entry named
+ * `.git`; when that entry is not a directory or a `.git` file leading
+ * to one (an orphaned worktree's `.git` file, a FIFO, a symlink to a
+ * file, a file over 4,096 bytes), the key comes from that folder, so it
+ * is the same from every subfolder. Outside git, the
  * key comes from `dir`'s own real path. The real path is the one
  * `realpath(3)` gives, which on a case- or normalization-insensitive
  * file system is the name on disk, not the one asked for; see
@@ -341,8 +346,8 @@ function safeCwd() {
  */
 export function repositoryKey(dir) {
   const start = realOrResolved(dir)
-  const common = gitCommonDirectory(start)
-  return keyForPath(common ?? start, common !== null)
+  const anchor = gitAnchor(start)
+  return anchor === null ? keyForPath(start, false) : keyForPath(anchor.path, anchor.isGit)
 }
 
 /**
@@ -352,6 +357,14 @@ export function repositoryKey(dir) {
  * replaces each code point outside `A-Za-z0-9._-` with one `_`. A pure
  * function of its arguments: `scripts/decision-log-keys.json` holds
  * vectors that every port of it checks.
+ *
+ * A path that is not valid UTF-8 (possible on Linux) reaches this
+ * function as Node decodes it, with each invalid sequence replaced by
+ * U+FFFD, so two names that differ only in their invalid bytes share a
+ * key. A port must decode the path's bytes the same way before anything
+ * else: in Python, `os.fsencode(path).decode('utf-8', errors='replace')`,
+ * not the `surrogateescape` string `os.fsdecode` gives, whose UTF-8
+ * encoding raises.
  */
 export function keyForPath(path, isGit) {
   const anchor = path.normalize('NFC')
@@ -371,27 +384,40 @@ function repositoryLabel(anchor, isGit) {
   return label || 'repo'
 }
 
-/** The real path of the git common directory for `start`, or null outside git. */
-function gitCommonDirectory(start) {
+/**
+ * What the key is computed from for `start`: the real path of the git
+ * common directory, the folder holding a `.git` that exists in some form
+ * but leads to no git directory, or null outside git. The walk upward
+ * stops at the first folder holding an entry named `.git`, whatever it
+ * is, so every subfolder of one checkout gets the same key.
+ */
+function gitAnchor(start) {
   for (let dir = start; ; dir = dirname(dir)) {
     const dotGit = join(dir, '.git')
     const entry = openedEntry(dotGit, { linkedDirectory: true })
-    if (entry?.kind === 'directory') return realOrResolved(dotGit)
-    if (entry?.kind === 'file') return commonFromGitFile(dotGit, entry.text)
+    if (entry?.kind === 'directory') return { path: realOrResolved(dotGit), isGit: true }
+    if (entry?.kind === 'file') {
+      const common = commonFromGitFile(dotGit, entry.text)
+      return common === null ? { path: dir, isGit: false } : { path: common, isGit: true }
+    }
+    if (entry?.kind === 'other') return { path: dir, isGit: false }
     if (dirname(dir) === dir) return null
   }
 }
 
 /**
- * A `.git` file says `gitdir: <path>`. A linked worktree's gitdir holds
- * `commondir`, the path to the common directory; a submodule's gitdir is
- * its own common directory. Null when the file doesn't lead to a
- * directory.
+ * A `.git` file starts with `gitdir:` and names the gitdir on the rest of
+ * its first line, without the spaces and tabs around it, as git reads it; anything else in the file is ignored,
+ * and a file that doesn't start that way leads nowhere. A linked
+ * worktree's gitdir holds `commondir`, the path to the common directory;
+ * a submodule's gitdir is its own common directory. Null when the file
+ * doesn't lead to a directory.
  */
 function commonFromGitFile(dotGit, text) {
-  const match = /^gitdir:\s*(.+?)\s*$/m.exec(text)
-  if (!match) return null
-  const gitdir = resolve(dirname(dotGit), match[1])
+  const match = /^gitdir:[ \t]*([^\r\n]*)/.exec(text)
+  const named = match ? match[1].replace(/[ \t]+$/, '') : ''
+  if (!named) return null
+  const gitdir = resolve(dirname(dotGit), named)
   if (!isDirectory(gitdir)) return null
   const commondir = openedEntry(join(gitdir, 'commondir'))
   const pointer = commondir?.kind === 'file' ? commondir.text.trim() : ''
@@ -410,14 +436,16 @@ const SMALL_FILE = 4096
 
 /**
  * What is at `path`, from one open with {@link READ_FLAGS}: a directory,
- * a regular file of at most 4,096 bytes with its text, or null for
- * anything else (nothing, a FIFO, a device, a longer file, a symlink).
+ * a regular file of at most 4,096 bytes with its text, `other` for an
+ * entry that exists but is neither (a FIFO, a device, a socket, a longer
+ * file, a symlink), or null when nothing is there.
  * The type and size come from `fstat` on the descriptor and the text from
  * one bounded read of that same descriptor, so swapping the path for a
  * FIFO or a device between a look and the read can't make it block.
- * With `linkedDirectory`, a symlink is followed only to say whether it
- * leads to a directory (some tools link `.git` to one); `stat` never
- * opens what it looks at. Never throws.
+ * With `linkedDirectory`, an entry that can't be opened this way is
+ * looked at with `stat` to say whether it leads to a directory (some
+ * tools link `.git` to one); `stat` and `lstat` never open what they
+ * look at. Never throws.
  */
 function openedEntry(path, { linkedDirectory = false } = {}) {
   if (READ_FLAGS === null) return null
@@ -426,19 +454,29 @@ function openedEntry(path, { linkedDirectory = false } = {}) {
     fd = openSync(path, READ_FLAGS)
     const stats = fstatSync(fd)
     if (stats.isDirectory()) return { kind: 'directory' }
-    if (!stats.isFile() || stats.size > SMALL_FILE) return null
+    if (!stats.isFile() || stats.size > SMALL_FILE) return { kind: 'other' }
     const buffer = Buffer.alloc(SMALL_FILE)
     const length = readSync(fd, buffer, 0, SMALL_FILE, 0)
     return { kind: 'file', text: buffer.toString('utf8', 0, length) }
-  } catch (error) {
-    const symlink = error?.code === 'ELOOP' || error?.code === 'EMLINK'
-    return symlink && linkedDirectory && isDirectory(path) ? { kind: 'directory' } : null
+  } catch {
+    if (linkedDirectory && isDirectory(path)) return { kind: 'directory' }
+    return exists(path) ? { kind: 'other' } : null
   } finally {
     if (fd !== undefined) {
       try {
         closeSync(fd)
       } catch {}
     }
+  }
+}
+
+/** Whether there is an entry at `path` of any kind, a dangling symlink included. Only looks. */
+function exists(path) {
+  try {
+    lstatSync(path)
+    return true
+  } catch {
+    return false
   }
 }
 

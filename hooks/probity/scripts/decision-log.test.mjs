@@ -283,6 +283,46 @@ test('the same folder named in NFC and in NFD gets one key', (t) => {
   assert.match(repositoryKey(decomposed), /^caf_-[0-9a-f]{8}$/)
 })
 
+test('an orphaned worktree, whose .git file names a gitdir that is gone, gets one key from every depth', (t) => {
+  const lane = join(scratch(t), 'lane')
+  mkdirSync(join(lane, 'src', 'deep'), { recursive: true })
+  writeFileSync(join(lane, '.git'), `gitdir: ${join(dirname(lane), 'main', '.git', 'worktrees', 'lane')}\n`)
+  const key = repositoryKey(lane)
+  assert.equal(key, keyForPath(lane, false))
+  assert.equal(repositoryKey(join(lane, 'src')), key)
+  assert.equal(repositoryKey(join(lane, 'src', 'deep')), key)
+})
+
+test('a .git that exists in another form but leads nowhere keys the folder holding it, from any depth', (t) => {
+  const base = scratch(t)
+  const project = repository(base)
+  const realGitdir = join(project, '.git')
+  const target = join(base, 'gitfile')
+  writeFileSync(target, `gitdir: ${realGitdir}\n`)
+  const forms = {
+    'a FIFO': (dotGit) => execFileSync('mkfifo', [dotGit]),
+    'a symlink to a file': (dotGit) => symlinkSync(target, dotGit),
+    'a symlink to /dev/null': (dotGit) => symlinkSync('/dev/null', dotGit),
+    'a dangling symlink': (dotGit) => symlinkSync(join(base, 'nowhere'), dotGit),
+    'a file over 4,096 bytes': (dotGit) => writeFileSync(dotGit, `gitdir: ${realGitdir}\n`.padEnd(5000, '\n')),
+    'a file with junk before the gitdir line': (dotGit) => writeFileSync(dotGit, `junk\ngitdir: ${realGitdir}\n`),
+    'a file whose gitdir line starts with a space': (dotGit) => writeFileSync(dotGit, ` gitdir: ${realGitdir}\n`),
+  }
+  for (const [form, make] of Object.entries(forms)) {
+    const holder = join(base, form.replace(/[^a-z0-9]+/gi, '-'))
+    mkdirSync(join(holder, 'sub'), { recursive: true })
+    make(join(holder, '.git'))
+    const key = keyForPath(holder, false)
+    assert.equal(repositoryKey(holder), key, form)
+    assert.equal(repositoryKey(join(holder, 'sub')), key, `${form}, from a subfolder`)
+  }
+  // The same gitdir line, alone and at the start of a small file, is followed.
+  const good = join(base, 'good')
+  mkdirSync(join(good, 'sub'), { recursive: true })
+  writeFileSync(join(good, '.git'), `gitdir: ${realGitdir}\n`)
+  assert.equal(repositoryKey(join(good, 'sub')), repositoryKey(project))
+})
+
 test('a broken .git file still gives a key, without throwing', (t) => {
   const base = scratch(t)
   const broken = join(base, 'broken')

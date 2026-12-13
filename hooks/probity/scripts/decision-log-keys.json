@@ -14,6 +14,9 @@
     { "note": "one code point outside the BMP is one _", "path": "/home/u/x\ud83d\ude00y", "git": false, "key": "x_y-ab2e14b0" },
     { "note": "the label is cut at 40 characters", "path": "/home/u/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "git": false, "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-00d71ed6" },
     { "note": "leading dots are dropped", "path": "/home/u/..dots", "git": false, "key": "dots-9badc95a" },
-    { "note": "an empty label becomes repo", "path": "/", "git": false, "key": "repo-8a5edab2" }
+    { "note": "an empty label becomes repo", "path": "/", "git": false, "key": "repo-8a5edab2" },
+    { "note": "a name made only of non-ASCII characters is one _ each, not repo", "path": "/home/u/\u65e5\u672c", "git": false, "key": "__-09c60ba7" },
+    { "note": "a name ending in .git.git drops one .git", "path": "/srv/git/x.git.git", "git": true, "key": "x.git-e8159053" },
+    { "note": "a name whose byte 0xFF was not valid UTF-8, decoded to U+FFFD before hashing", "path": "/home/u/\ufffd", "git": false, "key": "_-06123485" }
   ]
 }
