@@ -271,6 +271,33 @@ for (const [label, skip, expected] of badSkips) {
   })
 }
 
+// Issue #287: probity-review-route prints `agent|why`, one line per agent,
+// so a `|` or a line break in a printed field would corrupt that output.
+const badText: [string, ReviewConfig, RegExp][] = [
+  ['a why with a |', reviewConfig({ routes: [{ ...UI_ROUTE, why: 'UI | design' }] }),
+    /^Error: Invalid review route for design-conformance-reviewer: why "UI \| design" holds a \| or a line break/],
+  ['a why with a newline', reviewConfig({ routes: [{ ...UI_ROUTE, why: 'UI\nchanged' }] }),
+    /^Error: Invalid review route for design-conformance-reviewer: why "UI\\nchanged" holds a \| or a line break/],
+  ['a why with a carriage return', reviewConfig({ routes: [{ ...UI_ROUTE, why: 'UI\rchanged' }] }),
+    /^Error: Invalid review route for design-conformance-reviewer: why/],
+  ['a route agent with a |', reviewConfig({ routes: [{ ...UI_ROUTE, agent: 'design|reviewer' }] }),
+    /^Error: Invalid review route for "design\|reviewer": agent holds a \| or a line break/],
+  ['an always agent with a newline', reviewConfig({ always: ['code-reviewer\nsecurity-auditor'] }),
+    /^Error: Invalid review config: always agent "code-reviewer\\nsecurity-auditor" holds a \| or a line break/],
+  ['a fallback agent with a |', reviewConfig({ fallback: ['code|reviewer'] }),
+    /^Error: Invalid review config: fallback agent "code\|reviewer" holds a \| or a line break/],
+]
+for (const [label, config, expected] of badText) {
+  test(`should refuse ${label}, since it would break the agent|why text output`, () => {
+    assert.throws(() => validateReviewConfig(config), expected)
+    assert.throws(() => routeReview(config, diff({}, ['ui/Screen.kt']), ROOT), expected)
+  })
+}
+
+test('should accept a why with ; and : in it, which the text output can carry', () => {
+  validateReviewConfig(reviewConfig({ routes: [{ ...UI_ROUTE, why: 'UI changed: check it; then the theme' }] }))
+})
+
 // --- collecting the diff from git -------------------------------------------
 
 function repo(t: { after(fn: () => void): void }) {
