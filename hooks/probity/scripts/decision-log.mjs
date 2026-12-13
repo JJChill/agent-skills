@@ -62,7 +62,11 @@ export function fileProblem(stats, uid) {
  * answer in time runs this off its own path.
  *
  * A `{ problem }` target from {@link decisionLogTarget} returns its
- * problem and creates nothing.
+ * problem and creates nothing. A null target means the log is off, and
+ * the caller checks for it first: passed here, it gives `no target`,
+ * which a caller that reports every reason would then report on every
+ * call while the user has the log turned off. A caller that reports a
+ * reason names `target.file` beside it, since the reason holds no path.
  *
  * `target.base` is created `0700` when missing and may be a symlink the
  * user made; it must then be a directory the user owns that no one else
@@ -282,6 +286,10 @@ const OFF = new Set(['off', '0', 'false', 'no', 'none'])
  * A target's `file` is the path to append to; `base` must be a
  * directory only the user can write to, and each of `levels` a real
  * directory below it (see {@link appendLine}).
+ *
+ * The default location runs {@link repositoryKey}, whose calls are not
+ * bounded in time, so neither is this. A caller that must answer in
+ * time does not call this on its own path.
  */
 export function decisionLogTarget({ env = process.env, home = safeHome(), projectDir = safeCwd(), now = new Date() } = {}) {
   const setting = typeof env.PROBITY_DECISION_LOG === 'string' ? env.PROBITY_DECISION_LOG.trim() : ''
@@ -342,7 +350,9 @@ function safeCwd() {
  * {@link keyForPath} for the rest. Never throws. Never waits on a FIFO
  * or reads a device, but its `realpath`, `open`, `stat` and `read`
  * calls are synchronous and not bounded in time, as in
- * {@link appendLine}.
+ * {@link appendLine}: the agent controls `.git`, so it can point the
+ * lookup at a stalled mount. A caller that must answer in time does not
+ * call this on its own path.
  */
 export function repositoryKey(dir) {
   const start = realOrResolved(dir)
