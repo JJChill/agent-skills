@@ -60,6 +60,16 @@ type RoutedOptions = {
   vendorAdapterGlobs?: readonly string[]
 }
 
+/**
+ * Marks a design route built from an explicit `designReviewGlobs: []`:
+ * the project has no UI source, so a route on resources alone is what it
+ * asked for. A registered symbol, so the mark is the same key when the
+ * config is loaded through jiti as a second instance of this module, and
+ * a symbol key, so `JSON.stringify` and the route's validation ignore it.
+ * Object spread copies it.
+ */
+const NO_UI_SOURCE = Symbol.for('@jjchill/probity-rules/no-ui-source')
+
 /** The visual resources each mobile preset's design route takes, so a route made of these alone can be named. */
 const MOBILE_UI_RESOURCES: [ReviewRoutesPreset, readonly string[]][] = [
   ['kotlin', ANDROID_UI_RESOURCES],
@@ -70,7 +80,8 @@ const MOBILE_UI_RESOURCES: [ReviewRoutesPreset, readonly string[]][] = [
 /**
  * Routes for `preset`, read from the same options the preset takes:
  * `design-conformance-reviewer` on the UI (`designReviewGlobs` when set,
- * else the `drivingAdapterGlobs`; for JS, unless they are set,
+ * else the `drivingAdapterGlobs`; an explicit `designReviewGlobs: []`
+ * says the project has no UI source; for JS, unless they are set,
  * `src/ui/**` and `src/components/**`; plus the platform's visual
  * resources),
  * skippable only as `no-visual-change` or `no-design-source`; and
@@ -87,6 +98,7 @@ export function presetReviewRoutes<P extends ReviewRoutesPreset>(preset: P, opti
   // The UI source the mobile design routes take: its own option first, so
   // routing a screen to design review need not hold it to the thin-adapter rules.
   const uiSources = designReviewGlobs ?? drivingAdapterGlobs ?? []
+  const noUiSource = designReviewGlobs?.length === 0
   switch (preset) {
     case 'js':
       return [
@@ -95,17 +107,17 @@ export function presetReviewRoutes<P extends ReviewRoutesPreset>(preset: P, opti
       ]
     case 'kotlin':
       return [
-        designRoute(uiSources, ANDROID_UI_RESOURCES),
+        designRoute(uiSources, ANDROID_UI_RESOURCES, noUiSource),
         ...observabilityRoute([...(adapterGlobs ?? KOTLIN_ADAPTER_GLOBS), ...vendorAdapterGlobs]),
       ]
     case 'kmp':
       return [
-        designRoute(uiSources, [...COMPOSE_UI_RESOURCES, ...ANDROID_UI_RESOURCES]),
+        designRoute(uiSources, [...COMPOSE_UI_RESOURCES, ...ANDROID_UI_RESOURCES], noUiSource),
         ...observabilityRoute([...KMP_ADAPTER_GLOBS, ...vendorAdapterGlobs]),
       ]
     case 'swift':
       return [
-        designRoute(uiSources, APPLE_UI_RESOURCES),
+        designRoute(uiSources, APPLE_UI_RESOURCES, noUiSource),
         ...observabilityRoute([...(adapterGlobs ?? SWIFT_ADAPTER_GLOBS), ...vendorAdapterGlobs]),
       ]
   }
@@ -116,11 +128,13 @@ export function presetReviewRoutes<P extends ReviewRoutesPreset>(preset: P, opti
  * The mobile preset (`'kotlin'`, `'kmp'` or `'swift'`) whose design route
  * among `routes` includes that preset's visual resources and nothing
  * else, or `undefined` when there is none. Such a route never fires on a
- * screen's source; `probity-scope-report` warns about it (#287).
+ * screen's source; `probity-scope-report` warns about it (#287). A route
+ * built from an explicit `designReviewGlobs: []` is left out: the project
+ * said it has no UI source.
  */
 export function resourceOnlyDesignPreset(routes: readonly ReviewRoute[]): ReviewRoutesPreset | undefined {
   for (const route of routes) {
-    if (route.agent !== DESIGN_REVIEWER || !route.paths) continue
+    if (route.agent !== DESIGN_REVIEWER || !route.paths || NO_UI_SOURCE in route) continue
     const includes = route.paths.filter((glob) => !glob.startsWith('!'))
     for (const [preset, resources] of MOBILE_UI_RESOURCES) {
       const resourceIncludes = resources.filter((glob) => !glob.startsWith('!'))
@@ -132,13 +146,14 @@ export function resourceOnlyDesignPreset(routes: readonly ReviewRoute[]): Review
 
 /** Always has an include glob: the resources. A `!` glob, from the
  *  sources or the resources, excludes files from the whole route. */
-function designRoute(uiSources: readonly string[], resources: readonly string[]): ReviewRoute {
-  return {
+function designRoute(uiSources: readonly string[], resources: readonly string[], noUiSource = false): ReviewRoute {
+  const route: ReviewRoute = {
     agent: DESIGN_REVIEWER,
     why: 'UI sources or visual resources changed: check the screens against the design',
     paths: [...uiSources, ...resources],
     skip: [...DESIGN_SKIP_KEYS],
   }
+  return noUiSource ? Object.assign(route, { [NO_UI_SOURCE]: true }) : route
 }
 
 /** None when no include glob is left: a list of only `!` globs would match every file. */

@@ -473,6 +473,14 @@ for (const preset of ['kotlin', 'kmp', 'swift']) {
     assert.equal(code, 1, out)
     assert.match(out, new RegExp(`the ${preset} preset's design-conformance-reviewer route covers visual resources only`), out)
     assert.match(out, /set designReviewGlobs/, out)
+    assert.match(out, /designReviewGlobs: \[\] if the project has no UI source/, out)
+  })
+
+  test(`still warns under --strict when the ${preset} options set only drivingAdapterGlobs: []`, (t) => {
+    const dir = workspace(t, { 'probity.config.mjs': routedConfig(preset, { drivingAdapterGlobs: [] }), 'src/a.kt': 'x' })
+    const { code, out } = strictReport(dir)
+    assert.equal(code, 1, out)
+    assert.match(out, /covers visual resources only/, out)
   })
 }
 
@@ -480,6 +488,9 @@ for (const [name, preset, options] of [
   ['designReviewGlobs', 'kotlin', { designReviewGlobs: ['**/ui/**'] }],
   ['drivingAdapterGlobs', 'swift', { drivingAdapterGlobs: ['App/**/*View.swift'] }],
   ['the JS preset', 'js', {}],
+  ['kotlin designReviewGlobs []', 'kotlin', { designReviewGlobs: [] }],
+  ['kmp designReviewGlobs []', 'kmp', { designReviewGlobs: [] }],
+  ['swift designReviewGlobs []', 'swift', { designReviewGlobs: [] }],
 ]) {
   test(`does not warn about the design route with ${name}`, (t) => {
     const dir = workspace(t, { 'probity.config.mjs': routedConfig(preset, options), 'src/a.kt': 'x' })
