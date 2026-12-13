@@ -428,6 +428,18 @@ test('a hard link at the log path is refused and the other file left alone', (t)
   assert.equal(readFileSync(other, 'utf8'), 'mine\n')
 })
 
+test('a log file with any group or other permission bit is refused and left as it is', (t) => {
+  for (const bits of [0o666, 0o644, 0o640, 0o604, 0o610]) {
+    const { target } = stateTarget(t)
+    makeLevels(target)
+    writeFileSync(target.file, 'mine\n')
+    chmodSync(target.file, bits)
+    assert.equal(appendLine(target, 'x\n'), 'log file: open to others', bits.toString(8))
+    assert.equal(readFileSync(target.file, 'utf8'), 'mine\n')
+    assert.equal(mode(target.file), bits)
+  }
+})
+
 test('a directory at the log path is refused', (t) => {
   const { target } = stateTarget(t)
   makeLevels(target)
@@ -521,6 +533,7 @@ test('directoryProblem and fileProblem name what is wrong, owner included', (t) 
   assert.equal(fileProblem(stats, uid), null)
   assert.equal(fileProblem(as(stats, { uid: uid + 1 }), uid), 'owner')
   assert.equal(fileProblem(as(stats, { nlink: 2 }), uid), 'links')
+  assert.equal(fileProblem(as(stats, { mode: stats.mode | 0o004 }), uid), 'open to others')
   assert.equal(fileProblem(statSync(base), uid), 'not a regular file')
 })
 
