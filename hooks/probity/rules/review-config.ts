@@ -118,10 +118,36 @@ export function routedAgentsRequired(config: ReviewConfig): boolean {
 }
 
 const SKIP_KEY = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+/** `probity-review-route` prints one `agent|why` line per agent (#287), so
+ *  no printed field may hold a `|`, a control character (C0, DEL, C1,
+ *  which covers tab, the line breaks, ESC and U+0085) or U+2028/U+2029. */
+export const TEXT_OUTPUT_BREAK = /[|\p{Cc}\u2028\u2029]/u
+const BREAKS_TEXT = 'holds a |, a line break or another control character, which would break the agent|why lines probity-review-route prints'
 
-/** Throws on a route field the router cannot use; the message names the route's agent. */
+/** `text` quoted, with the characters `JSON.stringify` leaves raw (C1, U+2028, U+2029) escaped too. */
+function quote(text: string): string {
+  return JSON.stringify(text).replace(/[\u0080-\u009f\u2028\u2029]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`)
+}
+
+/**
+ * Throws on a field the router cannot use; the message names the route's
+ * agent. An agent name that would break the text output is refused here,
+ * since it can never match a record. A route's `why` is display text and
+ * is checked only where it is printed (`textOutputProblems`), so a bad one
+ * leaves the config loading and the merge gate working (#287).
+ */
 export function validateReviewConfig(config: ReviewConfig): void {
+  for (const list of ['always', 'fallback'] as const) {
+    for (const agent of config[list] ?? []) {
+      if (TEXT_OUTPUT_BREAK.test(agent)) {
+        throw new Error(`Invalid review config: ${list} agent ${quote(agent)} ${BREAKS_TEXT}`)
+      }
+    }
+  }
   for (const route of config.routes ?? []) {
+    if (TEXT_OUTPUT_BREAK.test(route.agent)) {
+      throw new Error(`Invalid review route for ${quote(route.agent)}: agent ${BREAKS_TEXT}`)
+    }
     const fail = (what: string): never => {
       throw new Error(`Invalid review route for ${route.agent}: ${what}`)
     }
@@ -136,4 +162,21 @@ export function validateReviewConfig(config: ReviewConfig): void {
       seen.add(key as string)
     }
   }
+}
+
+/**
+ * The display text that `probity-review-route`'s text output cannot
+ * carry: a route's `why` or an obligation's `check` holding a `|`, a
+ * control character or U+2028/U+2029, one message per entry, naming it.
+ * Empty when every field prints (#287).
+ */
+export function textOutputProblems(config: ReviewConfig, obligations: readonly { id: string; check: string }[] = []): string[] {
+  return [
+    ...(config.routes ?? [])
+      .filter((route) => TEXT_OUTPUT_BREAK.test(route.why))
+      .map((route) => `Invalid review route for ${route.agent}: why ${quote(route.why)} ${BREAKS_TEXT}`),
+    ...obligations
+      .filter((obligation) => TEXT_OUTPUT_BREAK.test(obligation.check))
+      .map((obligation) => `Invalid review obligation ${quote(obligation.id)}: check ${quote(obligation.check)} ${BREAKS_TEXT}`),
+  ]
 }

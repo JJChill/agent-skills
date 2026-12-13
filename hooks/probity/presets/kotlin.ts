@@ -114,6 +114,17 @@ export type KotlinPresetOptions = {
    *  - a UI-only app on a core SDK: its `ui/` packages, plus `coreApiPaths`.
    *  Every matching write costs an AI call, before the TDD judge. */
   drivingAdapterGlobs?: readonly string[]
+  /** UI source files `presetReviewRoutes` routes to
+   *  design-conformance-reviewer, beside the visual resources: Compose
+   *  screens, e.g. `['**\/src/main/**\/ui/**']`. Read only by
+   *  `presetReviewRoutes`, so routing a screen to design review does not
+   *  also hold it to the thin-adapter rules. Unset, the route takes
+   *  `drivingAdapterGlobs`; with neither, it covers resources only and
+   *  `probity-scope-report` warns. When both are set, it replaces
+   *  `drivingAdapterGlobs` in the design route rather than adding to it.
+   *  `[]` says the project has no UI source: the route stays on the
+   *  resources, with no warning. No default. */
+  designReviewGlobs?: readonly string[]
   /** Fields whose comparison to a domain value in a driving adapter is
    *  a domain decision (e.g. `['role', 'status']`): net-new
    *  `role == Role.ADMIN`, `when (viewer.role)` or `status is

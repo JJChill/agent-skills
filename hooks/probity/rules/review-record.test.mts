@@ -138,6 +138,21 @@ test('should pass a merge into a branch that is not protected', async () => {
   assert.equal(result.kind, 'pass')
 })
 
+// Issue #287: a why that probity-review-route cannot print as text does not
+// stop the config from loading, so the merge gate keeps working.
+test('should build the merge gate and judge with a route whose why holds a | and a line break', async () => {
+  const review = reviewConfig({
+    routes: [{ agent: 'security-auditor', why: 'auth | session\nchanged', paths: ['src/**'] }],
+    record: { enforceForPaths: /^src\// },
+  })
+  const rule = requireReviewRecord(review, { git: fakeGit(), routeMerge: () => routeReview(review, { files: ['src/app.kt'], added: {}, binary: [] }, '/repo') })
+  const missing = await rule(action(`git merge --no-ff b -m ${VALID}`))
+  assert.equal(missing.kind, 'violation')
+  assert.match(missing.reason ?? '', /security-auditor/)
+  const ran = '"Merge b\n\nReviewed-by-agent: security-auditor (ran, 0 findings)"'
+  assert.equal((await rule(action(`git merge --no-ff b -m ${ran}`))).kind, 'pass')
+})
+
 test('should pass a merge that touches no enforced path', async () => {
   const result = await judge('git merge --no-ff b -m "Merge b"', fakeGit({ mergeFiles: () => ['README.md'] }))
   assert.equal(result.kind, 'pass')
