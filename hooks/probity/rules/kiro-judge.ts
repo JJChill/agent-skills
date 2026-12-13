@@ -182,6 +182,10 @@ export type KiroJudgeOptions = {
 
 const DEFAULT_TIMEOUT_MS = 60_000
 const DEFAULT_FALLBACK_RESERVE_MS = 20_000
+// Directories this module creates are private whatever the umask: the
+// default, <tmpdir>/probity-kiro-judge, also holds the Kiro shim's log,
+// which refuses a group- or world-writable directory (#268).
+const PRIVATE_DIR = 0o700
 // Less time than this left before the deadline is not worth a kiro-cli
 // start: a typical verdict takes 5–12 s.
 const MIN_RUN_MS = 10_000
@@ -239,7 +243,7 @@ export function kiroJudge(options: KiroJudgeOptions = {}): NamedJudge {
       const meta = (extra: { deadlineLimited?: true } = {}) => ({ judge: 'kiro', model, effort, durationMs: Date.now() - started, ...(task && { task }), ...(concurrent && { concurrent }), ...extra })
       try {
         if (agent === KIRO_JUDGE_AGENT) writeJudgeAgent(cwd)
-        else mkdirSync(cwd, { recursive: true })
+        else mkdirSync(cwd, { recursive: true, mode: PRIVATE_DIR })
       } catch (error) {
         return unavailable(`cannot prepare its working directory ${cwd}: ${message(error)}`, meta())
       }
@@ -290,7 +294,7 @@ function writeJudgeAgent(cwd: string): void {
     current = undefined
   }
   if (current === KIRO_JUDGE_AGENT_CONFIG) return
-  mkdirSync(dir, { recursive: true })
+  mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR })
   // Renamed into place, so a kiro-cli another process starts never reads it half written.
   writeRenamed(file, KIRO_JUDGE_AGENT_CONFIG)
 }
@@ -677,7 +681,7 @@ function writeUnavailable(file: string, name: string, until: number | undefined)
     } else {
       state[name] = until
     }
-    mkdirSync(dirname(file), { recursive: true })
+    mkdirSync(dirname(file), { recursive: true, mode: PRIVATE_DIR })
     writeRenamed(file, JSON.stringify(state))
   } catch {
     // Fall back to this run's memory.

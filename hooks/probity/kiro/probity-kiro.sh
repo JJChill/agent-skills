@@ -25,7 +25,7 @@
 # (green-gate, TDD) work, then convert a deny response into `exit 2`.
 #
 # Fail-safe posture: a genuine rule violation blocks (exit 2). An event the
-# shim can't parse warns on STDERR and ALLOWS (exit 0) so a tooling bug never
+# shim can't parse ALLOWS (exit 0), with nothing on STDERR, so a tooling bug never
 # wedges the session; the commit green-gate remains the correctness backstop.
 # Once a call is known to need judging, every failure blocks: a call the
 # translator can't express, Probity running past the deadline, and Probity
@@ -132,10 +132,12 @@ fi
 # Probity sees the deadline too, so kiroJudge leaves time for a fallback
 # judge; the block reason names the judge the call was waiting on (#200).
 # Every judged call is logged with its judges' timings (PROBITY_KIRO_LOG),
-# since Kiro keeps no hook output.
+# since Kiro keeps no hook output. The run step drops Probity's stderr but
+# passes on its own, which says when that log could not be written (#268):
+# on a block, Kiro returns it to the model with the reason.
 DEADLINE="$(printf '%s' "$EVENT" | python3 "$TRANSLATE" deadline)"
 stage deadline
-RESPONSE="$(printf '%s' "$PAYLOAD" | PROBITY_KIRO_STAGES="$STAGES" python3 "$TRANSLATE" run "${DEADLINE:-0}" "$PROBITY" --agent claude-code 2>/dev/null)"
+RESPONSE="$(printf '%s' "$PAYLOAD" | PROBITY_KIRO_STAGES="$STAGES" python3 "$TRANSLATE" run "${DEADLINE:-0}" "$PROBITY" --agent claude-code)"
 RAN=$?
 if [ "$RAN" -eq 124 ]; then
   printf '%s\n' "${RESPONSE:-Probity took longer than ${DEADLINE}s to judge this call, so the shim blocks it. Retry it.}" >&2
