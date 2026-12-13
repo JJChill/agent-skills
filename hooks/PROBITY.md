@@ -87,7 +87,7 @@ Probity lives in the **consuming project** (the codebase you're building), not i
    cp node_modules/@jjchill/probity-rules/probity.config.ts .   # or probity.config.kotlin.ts / .kmp.ts / .swift.ts
    ```
 
-3. **Edit the preset's options.** The template calls a preset factory with an options object, and that object is what you edit, not the package internals. Point the core-purity option at your real core code, the spec option at your real spec layer, and the commit-gate option at your real test command. With the Kotlin, KMP or Swift preset, also set `designReviewGlobs` to your UI source folders (Compose screens, SwiftUI views): until it or `drivingAdapterGlobs` is set, design review is routed only for resource changes, and the scope report below warns. The [preset pages](#presets) list each preset's defaults.
+3. **Edit the preset's options.** The template calls a preset factory with an options object, and that object is what you edit, not the package internals. Point the core-purity option at your real core code, the spec option at your real spec layer, and the commit-gate option at your real test command. With the Kotlin, KMP or Swift preset, also set `designReviewGlobs` to your UI source folders (Compose screens, SwiftUI views): until it or `drivingAdapterGlobs` is set, design review is routed only for resource changes, and the scope report below warns. If the project has no UI source, set `designReviewGlobs: []`. The [preset pages](#presets) list each preset's defaults.
 
 4. **Check the scoping** before the first agent session finds out the hard way:
 
