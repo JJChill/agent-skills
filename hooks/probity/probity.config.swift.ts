@@ -43,6 +43,10 @@ const ROOT = dirname(fileURLToPath(import.meta.url))
 
 // The preset's options, shared by its rules and the review routes below.
 const OPTIONS: SwiftPresetOptions = {
+  // Your UI source, routed to design-conformance-reviewer (until set, only
+  // resource changes are; probity-scope-report warns). With no UI source in
+  // the project, set designReviewGlobs: [] instead:
+  // designReviewGlobs: ['App/Sources/**/Views/**', 'App/Sources/**/*View.swift', '!**/*Tests.swift', '!**/Previews/**'],
   // drivingAdapterGlobs: ['App/Sources/**/Views/**', 'App/Sources/**/*View.swift', '!**/*Tests.swift', '!**/Previews/**'],
   // domainDiscriminants: ['role'],
   // coreExportsInJudge: true,

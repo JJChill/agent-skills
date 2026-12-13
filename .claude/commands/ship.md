@@ -18,7 +18,7 @@ In Claude Code, each call passes `subagent_type` matching the persona's `name` f
 
 Test gaps are part of `code-reviewer`'s pass: it reviews the tests before the implementation (Step 2 of `code-review-and-quality`) and reports missing tests, weak tests and untested edge cases or error paths as findings. `test-engineer` is not part of this fan-out. It writes tests when asked, so invoke it after the merge phase if the findings call for new tests.
 
-In other harnesses without an Agent tool, invoke each persona's system prompt sequentially and treat their outputs as if returned in parallel — the merge phase still works.
+In other harnesses without an Agent tool, invoke each persona's system prompt sequentially and treat their outputs as if returned in parallel — the merge phase still works. Personas run this way are not separate agents, so the review record (code-review-and-quality, Step 6) lists each as skipped, with the reason `no separate reviewer ran; this session reviewed it, see above`, and the merge message body says what that review covered and found. Where the router's skip policy or an obligation refuses that skip (Step 6), the only way through is to start the reviewer in another session.
 
 Constraints (from Claude Code's subagent model):
 - Subagents cannot spawn other subagents — do not let one persona delegate to another.
@@ -71,4 +71,4 @@ Produce a single output:
 2. Personas do not call each other. The main agent merges in Phase B.
 3. The rollback plan is mandatory before any GO decision.
 4. If any persona returns a Critical finding, the default verdict is NO-GO unless the user explicitly accepts the risk.
-5. **Skip the fan-out only if all of the following are true:** the change touches 2 files or fewer, the diff is under 50 lines, and it does not touch auth, payments, data access, or config/env. Otherwise, default to fan-out. `/ship` is designed for production-bound changes — when the blast radius is non-trivial, run the parallel review even if the diff looks small.
+5. **Skip the fan-out only if all of the following are true:** the change touches 2 files or fewer, the diff is under 50 lines, and it does not touch auth, payments, data access, or config/env. Otherwise, default to fan-out. `/ship` is designed for production-bound changes — when the blast radius is non-trivial, run the parallel review even if the diff looks small. When the fan-out is skipped, the review record lists both personas as skipped the same way.

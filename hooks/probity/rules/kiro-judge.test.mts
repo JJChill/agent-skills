@@ -2,7 +2,7 @@
 // judges, so judged writes keep working when the Claude login's spend
 // limit is reached (requested by a consuming project).
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
@@ -59,6 +59,26 @@ test('writes a judge agent with no tools and no hooks into its working directory
   assert.deepEqual(config.tools, [])
   assert.deepEqual(config.hooks, {})
   assert.deepEqual(config.resources, [])
+})
+
+test('the working directory and chain state directory it creates are private (0700), whatever the umask (#268)', async () => {
+  // The default is <tmpdir>/probity-kiro-judge, which the Kiro shim's log
+  // shares and refuses when group- or world-writable.
+  const previous = process.umask(0o002)
+  try {
+    const dir = join(cwd(), 'probity-kiro-judge')
+    await kiroJudge({ run: fakeRun(ok('{"kind":"pass","reason":""}')).run, cwd: dir }).reason('p')
+    assert.equal(statSync(dir).mode & 0o777, 0o700)
+    const named_ = join(cwd(), 'named-agent-dir')
+    await kiroJudge({ run: fakeRun(ok('{"kind":"pass","reason":""}')).run, cwd: named_, agent: 'my-judge' }).reason('p')
+    assert.equal(statSync(named_).mode & 0o777, 0o700)
+    const stateDir = join(cwd(), 'state-dir')
+    const down = named('kiro', { kind: 'violation', reason: 'Kiro judge unavailable: down' })
+    await judgeChain([down.agent, named('claude', { kind: 'pass', reason: '' }).agent], { stateFile: join(stateDir, 'judge-chain.json') }).reason('p')
+    assert.equal(statSync(stateDir).mode & 0o777, 0o700)
+  } finally {
+    process.umask(previous)
+  }
 })
 
 test('a named agent is used as is, and no judge agent is written', async () => {
