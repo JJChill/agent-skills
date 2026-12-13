@@ -73,6 +73,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 # kiro-cli 2.x: `fs_write`/`write` with a `command` (create, strReplace,
@@ -384,8 +385,10 @@ def _overrun(signum, frame):
 
 
 def _bounded(seconds, fn, *args):
-    """fn(*args), raising _Overrun once it has run `seconds`."""
-    if not hasattr(signal, "setitimer"):
+    """fn(*args), raising _Overrun once it has run `seconds`. A SIGALRM
+    timer can be set only from the main thread; elsewhere fn runs without
+    one, so the call is still made."""
+    if not hasattr(signal, "setitimer") or threading.current_thread() is not threading.main_thread():
         return fn(*args)
     previous = signal.signal(signal.SIGALRM, _overrun)
     try:
@@ -614,10 +617,31 @@ def write_log(path, record):
     else:
         return
     try:
-        sys.stderr.write(notice)
-        sys.stderr.flush()
+        _say(notice)
     except Exception:
         pass
+
+
+def _say(text):
+    """Writes `text` to stderr in one non-blocking write, so a stderr pipe
+    that is full or has no reader loses the text and holds back nothing.
+    The write goes straight to the descriptor: text left in sys.stderr's
+    buffer would be flushed at exit, where a broken pipe turns the exit
+    status into 120. The descriptor is shared with the shim, which blocks
+    on it, so it is made blocking again straight after."""
+    try:
+        fd = sys.stderr.fileno()
+    except (AttributeError, ValueError, OSError):
+        sys.stderr.write(text)  # Not a file (a test's stand-in).
+        return
+    blocking = os.get_blocking(fd)
+    if blocking:
+        os.set_blocking(fd, False)
+    try:
+        os.write(fd, text.encode("utf-8", "replace"))
+    finally:
+        if blocking:
+            os.set_blocking(fd, True)
 
 
 def deny_reason(out):
