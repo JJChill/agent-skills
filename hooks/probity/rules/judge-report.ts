@@ -1,7 +1,19 @@
-import { STARTED_EARLY_NOTE } from './concurrent-judges.js'
-import { SECOND_QUESTION_TASKS, isJudgeUnavailable, isUnjudgedDeny } from './gates.js'
+import { SECOND_QUESTION_TASKS } from './gates.js'
 import { taskOf } from './judge-task.js'
-import { KOTLIN_FAST_PATH_DECLINE_REASONS, KOTLIN_FAST_PATH_DECLINED_NOTE } from './kotlin.js'
+import {
+  CHAIN,
+  KOTLIN_FAST_PATH_DECLINE_REASONS,
+  KOTLIN_FAST_PATH_DECLINED_NOTE,
+  NAME,
+  NOTE_KINDS,
+  OTHER,
+  PART,
+  STARTED_EARLY_NOTE,
+  isJudgeUnavailable,
+  isUnjudgedDeny,
+} from './trace-forms.js'
+
+export { NOTE_KINDS }
 
 /**
  * Sums a Probity `--debug` log into where judge time goes: per judging
@@ -94,24 +106,8 @@ export type JudgeReport = {
   weeks: WeekRow[]
 }
 
-/** A task name, note kind or judge label as printed; anything else becomes `(other)`. */
-const NAME = /^[A-Za-z][\w.:()-]{0,79}$/
-/** A rule name that is a wrapper chain, such as `characterizationTest(mutationProbe(enforceTdd))`. */
-const CHAIN = /^[\w().:-]{1,400}$/
-const OTHER = '(other)'
 const UNLABELLED = '(unlabelled)'
 const AFTER_FALLBACK = '(after fallback)'
-/** One part of a judge label (`judge`, `model`, `effort`), checked before they are joined. */
-const PART = /^[A-Za-z][\w.-]{0,79}$/
-/**
- * The note kinds this package's rules write. Only these print, since a
- * kind from a project's own rule could name its code; the decline
- * reasons are closed the same way.
- */
-export const NOTE_KINDS: readonly string[] = [
-  'fast-path', 'mechanical-edit', 'no-wording-change', 'mutation-probe', 'characterization', 'characterization-resolved',
-  'extraction-under-green', 'kotlin-fast-path-unavailable', STARTED_EARLY_NOTE,
-]
 const DECLINE_REASONS: readonly string[] = KOTLIN_FAST_PATH_DECLINE_REASONS
 
 type Json = Record<string, unknown>
