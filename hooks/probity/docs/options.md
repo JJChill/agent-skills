@@ -241,17 +241,17 @@ export const review = reviewConfig({
 
 It returns up to two routes. `code-reviewer` is not one of them: put it in `always`, not `fallback`. `fallback` is decided per merge, not per file: it runs only when no route fired anywhere in the merge, so a merge that touches one resource or adapter file plus unrelated source would get only the routed reviewer. In `always` it runs on every change, docs-only ones included.
 
-- **`agent-skills:design-conformance-reviewer`**, on the UI: the preset's `drivingAdapterGlobs` (with their `!` exclusions) plus the platform's visual resources. Its skip policy is `['no-visual-change', 'no-design-source']`, so the record may skip it only with one of those reasons.
+- **`agent-skills:design-conformance-reviewer`**, on the UI: for Kotlin, KMP and Swift, the preset's `designReviewGlobs` when set, else its `drivingAdapterGlobs` (with their `!` exclusions); for JS, `drivingAdapterGlobs` as in the table. Plus the platform's visual resources. Its skip policy is `['no-visual-change', 'no-design-source']`, so the record may skip it only with one of those reasons.
 - **`agent-skills:observability-coverage-auditor`**, on the integration points: the adapter globs the preset holds to boundary observability, plus `vendorAdapterGlobs`. No skip policy.
 
 | Preset | Design route globs | Observability route globs |
 |---|---|---|
 | `js` | `drivingAdapterGlobs` when set, else `src/ui/**` and `src/components/**` minus `*.test.*`, `*.spec.*` and `*.stories.*` (narrower than the preset's own default, which takes every `src/**/*.tsx`); plus `src/**/*.{css,scss,sass,less}` and `src/assets/**/*.{svg,png,jpg,jpeg,gif,webp,avif,ico,woff,woff2,ttf,otf}` | none: the JS preset has no adapter option |
-| `kotlin` | `drivingAdapterGlobs` (default none), `**/src/*/res/{layout,drawable,mipmap,color,font,anim,animator}*/**`, `**/src/*/res/values*/{color,dimens,styles,themes}*.xml` (so `color.xml` and `colors.xml`) | `adapterGlobs` (default `**/src/main/**/adapter/**`, `**/src/main/**/adapters/**`, `**/src/main/**/data/**`), `vendorAdapterGlobs` |
-| `kmp` | `drivingAdapterGlobs` (default none), `**/src/*Main/composeResources/{drawable,font}*/**`, and the Android resource globs above | `**/src/*Main/kotlin/**/adapter/**`, `vendorAdapterGlobs` |
-| `swift` | `drivingAdapterGlobs` (default none), `**/*.xcassets/**`, `**/*.storyboard`, `**/*.xib`, minus `**/Preview Content/**` | `adapterGlobs` (default `App/Sources/**/Adapters/**`, `App/Sources/**/Services/**`, `App/Sources/**/Analytics/**`), `vendorAdapterGlobs` |
+| `kotlin` | `designReviewGlobs`, else `drivingAdapterGlobs` (default none), `**/src/*/res/{layout,drawable,mipmap,color,font,anim,animator}*/**`, `**/src/*/res/values*/{color,dimens,styles,themes}*.xml` (so `color.xml` and `colors.xml`) | `adapterGlobs` (default `**/src/main/**/adapter/**`, `**/src/main/**/adapters/**`, `**/src/main/**/data/**`), `vendorAdapterGlobs` |
+| `kmp` | `designReviewGlobs`, else `drivingAdapterGlobs` (default none), `**/src/*Main/composeResources/{drawable,font}*/**`, and the Android resource globs above | `**/src/*Main/kotlin/**/adapter/**`, `vendorAdapterGlobs` |
+| `swift` | `designReviewGlobs`, else `drivingAdapterGlobs` (default none), `**/*.xcassets/**`, `**/*.storyboard`, `**/*.xib`, minus `**/Preview Content/**` | `adapterGlobs` (default `App/Sources/**/Adapters/**`, `App/Sources/**/Services/**`, `App/Sources/**/Analytics/**`), `vendorAdapterGlobs` |
 
-- **Resources only, until you name your screens.** The Kotlin, KMP and Swift presets have no default `drivingAdapterGlobs`, so their design route fires only on resource changes until you set it. Strings (`values/strings.xml`) are left out: a copy change is rarely a design change.
+- **Resources only, until you name your screens.** The Kotlin, KMP and Swift presets have no default UI source globs, so their design route fires only on resource changes until you set `designReviewGlobs` to your UI source folders, for example `['**/src/main/**/ui/**', '!**/*Preview*.kt']` or `['App/Sources/**/Views/**', 'App/Sources/**/*View.swift']`. `presetReviewRoutes` is the only thing that reads it, so a screen routed to design review is not also held to the [thin-adapter rules](#driving-adapters-by-project-layout-drivingadapterglobs); setting `drivingAdapterGlobs` does both. With neither set, `probity-scope-report` warns (exit 1 under `--strict`) and names `designReviewGlobs`. Strings (`values/strings.xml`) are left out: a copy change is rarely a design change.
 - **To drop a route,** filter it out: `presetReviewRoutes('kotlin', OPTIONS).filter((route) => route.agent !== 'agent-skills:observability-coverage-auditor')`. **To change one,** map over the list and replace its `paths`, `why` or `skip`. **To add one,** list it after the preset's.
 - **Nothing is implicit.** `reviewConfig` adds no routes; a config that doesn't call the helper gets none of these.
 - **Enforcement.** Two checks each require the routed reviewers in every merge's record, skip keys included: the merge gate, `requireReviewRecord(review)` in the rules (every template adds it), and the [CI job](../../PROBITY.md#ci)'s `probity-review-record --routed-range`, which judges every pushed merge. Both follow `record.requireRoutedAgents`, which is on by default for a config with `routes`, `fallback` or `always` (see below). To keep routing advisory, set `record: { requireRoutedAgents: false }`.
@@ -332,6 +332,8 @@ Where the driving adapters live, and where the [thin-adapter judge](rules.md#enf
 | SwiftUI app on a core package or framework | an iOS app depending on the SDK as a Swift package or XCFramework | the app's view layer | `coreApiPaths: ['path/to/Core.xcframework']`, its `.swiftinterface` files (`.private` and `.package` ones are skipped) |
 
 Swift specifics are on the [Swift preset page](presets/swift.md#views-and-the-thin-adapter-judge).
+
+`drivingAdapterGlobs` also feeds the design route of [`presetReviewRoutes`](#preset-review-routes). To route screens to design review without the thin-adapter rules, set `designReviewGlobs` instead; when both are set, the design route takes `designReviewGlobs`.
 
 ## No fixed waits in acceptance code (`fixedWaitGlobs`)
 
