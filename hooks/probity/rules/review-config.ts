@@ -118,13 +118,27 @@ export function routedAgentsRequired(config: ReviewConfig): boolean {
 }
 
 const SKIP_KEY = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+/** `probity-review-route` prints one `agent|why` line per agent (#287), so neither field may hold these. */
+export const TEXT_OUTPUT_BREAK = /[|\r\n]/
+const BREAKS_TEXT = 'holds a | or a line break, which would break the agent|why lines probity-review-route prints'
 
-/** Throws on a route field the router cannot use; the message names the route's agent. */
+/** Throws on a field the router cannot use or print; the message names the route's agent. */
 export function validateReviewConfig(config: ReviewConfig): void {
+  for (const list of ['always', 'fallback'] as const) {
+    for (const agent of config[list] ?? []) {
+      if (TEXT_OUTPUT_BREAK.test(agent)) {
+        throw new Error(`Invalid review config: ${list} agent ${JSON.stringify(agent)} ${BREAKS_TEXT}`)
+      }
+    }
+  }
   for (const route of config.routes ?? []) {
+    if (TEXT_OUTPUT_BREAK.test(route.agent)) {
+      throw new Error(`Invalid review route for ${JSON.stringify(route.agent)}: agent ${BREAKS_TEXT}`)
+    }
     const fail = (what: string): never => {
       throw new Error(`Invalid review route for ${route.agent}: ${what}`)
     }
+    if (TEXT_OUTPUT_BREAK.test(route.why)) fail(`why ${JSON.stringify(route.why)} ${BREAKS_TEXT}`)
     const { skip } = route
     if (skip === undefined || skip === 'reason' || skip === 'never') continue
     if (!Array.isArray(skip)) fail(`skip must be 'reason', 'never' or a list of kebab-case keys, not ${JSON.stringify(skip)}`)

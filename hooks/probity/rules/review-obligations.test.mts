@@ -47,12 +47,22 @@ const invalid: [string, Partial<ReviewedExemption>][] = [
   ['an empty check', { check: ' ' }],
   ['an empty reason', { reason: '' }],
   ['a reviewWith that is not a persona name', { reviewWith: 'Code Reviewer' }],
+  // Issue #287: the check is printed in probity-review-route's agent|why line.
+  ['a check holding a |', { check: 'renders | only' }],
+  ['a check holding a line break', { check: 'renders\nonly' }],
 ]
 for (const [name, override] of invalid) {
   test(`should reject an exemption with ${name}`, () => {
     assert.throws(() => splitReviewedGlobs(['src/**', { ...THIN, ...override }]), /review obligation/)
   })
 }
+
+test('should name the obligation and the field when a check would break the agent|why output', () => {
+  assert.throws(
+    () => splitReviewedGlobs(['src/**', { ...THIN, check: 'a | b' }]),
+    /^Error: Invalid review obligation "thin-rendering": check "a \| b" holds a \| or a line break/,
+  )
+})
 
 test('should reject two obligations with the same id', () => {
   assert.throws(() => splitReviewedGlobs(['src/**', THIN, { ...THIN, glob: '!x/**' }]), /thin-rendering.*twice/)
