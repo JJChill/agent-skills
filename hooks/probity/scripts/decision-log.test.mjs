@@ -600,7 +600,8 @@ test('an XDG_STATE_HOME that is unusable drops the line', (t) => {
 
   const locked = join(base, 'locked')
   mkdirSync(locked, { mode: 0o500 })
-  assert.equal(appendLine(target(join(locked, 'state')), 'x\n'), 'mkdir failed: EACCES', 'not creatable')
+  if (process.getuid() === 0) t.diagnostic('skipped the not-creatable case: root bypasses directory permissions, so mkdir in a 0500 directory succeeds')
+  else assert.equal(appendLine(target(join(locked, 'state')), 'x\n'), 'mkdir failed: EACCES', 'not creatable')
 
   execFileSync('mkfifo', [join(base, 'fifo')])
   assert.match(appendInChild(target(join(base, 'fifo'))).problem, /^mkdir failed: E[A-Z]+$/, 'a FIFO')
