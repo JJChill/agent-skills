@@ -244,12 +244,14 @@ export function logFileName(now) {
  * The default log directory, as a base the user chose (the XDG state
  * directory, which may be a link) and the levels below it that the
  * appender owns and checks one by one. Change the default location here
- * only. Null when there is no home directory to put it in.
+ * only. Null when there is no home directory to put it in: `home` must
+ * be an absolute path, or the log would land inside the working
+ * directory.
  */
 export function defaultLogDirectory(env, home, projectDir) {
   const xdg = env.XDG_STATE_HOME
   // The XDG spec says a relative value is invalid and is to be ignored.
-  const base = typeof xdg === 'string' && isAbsolute(xdg) ? xdg : home ? join(home, '.local', 'state') : null
+  const base = typeof xdg === 'string' && isAbsolute(xdg) ? xdg : usableHome(home) ? join(home, '.local', 'state') : null
   if (!base) return null
   return { base, levels: ['probity', 'decisions', repositoryKey(projectDir)] }
 }
@@ -259,9 +261,11 @@ const OFF = new Set(['off', '0', 'false', 'no', 'none'])
 
 /**
  * Where the decision log goes: a target for {@link appendLine}, null
- * when the log is off, or `{ problem }` when `PROBITY_DECISION_LOG` is
- * set to something unusable, which {@link appendLine} returns as its
- * reason without creating anything.
+ * when the log is off, or `{ problem }` when there is nowhere usable to
+ * put it, which {@link appendLine} returns as its reason without
+ * creating anything. Only an off value gives null, so a caller can
+ * report every `{ problem }`. A missing home or working directory gives
+ * a `{ problem }`, not a throw.
  *
  * `PROBITY_DECISION_LOG` set to `off`, `0`, `false`, `no` or `none`, in
  * any case, turns the log off. A leading `~/` is the home directory,
@@ -270,19 +274,22 @@ const OFF = new Set(['off', '0', 'false', 'no', 'none'])
  * put the log inside a worktree, where it goes when the worktree does.
  * A path ending in `.jsonl` names the file; any other path names a
  * directory of monthly files. Unset or blank, the log goes to
- * {@link defaultLogDirectory}.
+ * {@link defaultLogDirectory}, which needs a home directory that is an
+ * absolute path (or an absolute `XDG_STATE_HOME`) and a working
+ * directory that still exists (`no home directory`, `no working
+ * directory`).
  *
  * A target's `file` is the path to append to; `base` must be a
  * directory only the user can write to, and each of `levels` a real
  * directory below it (see {@link appendLine}).
  */
-export function decisionLogTarget({ env = process.env, home = safeHome(), projectDir = process.cwd(), now = new Date() } = {}) {
+export function decisionLogTarget({ env = process.env, home = safeHome(), projectDir = safeCwd(), now = new Date() } = {}) {
   const setting = typeof env.PROBITY_DECISION_LOG === 'string' ? env.PROBITY_DECISION_LOG.trim() : ''
   if (OFF.has(setting.toLowerCase())) return null
   if (setting) {
     let path = setting
     if (path.startsWith('~/')) {
-      if (!home || !isAbsolute(home)) return { problem: 'PROBITY_DECISION_LOG: no home directory for ~/' }
+      if (!usableHome(home)) return { problem: 'PROBITY_DECISION_LOG: no home directory for ~/' }
       path = join(home, path.slice(2))
     }
     if (!isAbsolute(path)) return { problem: 'PROBITY_DECISION_LOG: not an absolute path' }
@@ -290,14 +297,29 @@ export function decisionLogTarget({ env = process.env, home = safeHome(), projec
     if (path.endsWith('.jsonl')) return { base: dirname(path), levels: [], file: path }
     return { base: path, levels: [], file: join(path, logFileName(now)) }
   }
+  if (typeof projectDir !== 'string' || !projectDir) return { problem: 'no working directory' }
   const directory = defaultLogDirectory(env, home, projectDir)
-  if (!directory) return null
+  if (!directory) return { problem: 'no home directory' }
   return { ...directory, file: join(directory.base, ...directory.levels, logFileName(now)) }
+}
+
+/** Whether `home` can hold the log: a non-empty absolute path. */
+function usableHome(home) {
+  return typeof home === 'string' && home !== '' && isAbsolute(home)
 }
 
 function safeHome() {
   try {
     return homedir()
+  } catch {
+    return ''
+  }
+}
+
+/** The working directory, or `''` when it has been removed or can't be read. */
+function safeCwd() {
+  try {
+    return process.cwd()
   } catch {
     return ''
   }
@@ -429,11 +451,18 @@ function isDirectory(path) {
   }
 }
 
-/** The path as `realpath(3)` gives it, or resolved as typed when it doesn't exist. */
+/**
+ * The path as `realpath(3)` gives it, or resolved as typed when it
+ * doesn't exist, or as typed when even that fails (a relative path once
+ * the working directory is gone). Never throws.
+ */
 function realOrResolved(path) {
   try {
     return realpathSync.native(path)
-  } catch {
+  } catch {}
+  try {
     return resolve(path)
+  } catch {
+    return String(path)
   }
 }
