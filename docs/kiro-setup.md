@@ -68,7 +68,7 @@ The two agents disagree on the hook contract in three ways the shim reconciles:
    2.x's exit-status envelope.
 
 **Fail-safe posture:** a genuine rule violation blocks (exit 2). An
-unparseable event warns on stderr and *allows* (exit 0), so a tooling bug never
+unparseable event is *allowed* (exit 0) with nothing on stderr, so a tooling bug never
 wedges a session — the commit green-gate remains the correctness backstop.
 A missing Probity install does not allow: in a worktree without
 `node_modules` the shim uses the main worktree's install, and when Probity is
@@ -268,6 +268,60 @@ commands already point at the scripts you copied in step 2.
    python3 .kiro/hooks/kiro-transcript-to-claude.py \
      ~/.kiro/sessions/cli/<some-session-id>.jsonl | head           # 2.x
    ```
+
+---
+
+## The shim's log
+
+Kiro keeps no hook output, so the shim appends one JSON line per judged
+call to `<tmpdir>/probity-kiro-judge/shim-log.jsonl`. `PROBITY_KIRO_LOG`
+moves it and `off` turns it off. It rolls over to `.1` at 5 MB. A line can
+quote the code being judged, so keep the log outside the repository.
+
+The log is written after Probity's deadline, and kiro-cli 3.x lets a call
+through once its hook has run 60 s, so a log write that blocked would turn
+a deny into an allow. From the release after 0.4.76 the shim refuses the
+log, and drops the record, when:
+
+- **the directory** is a symlink, is not a directory, belongs to another
+  user, or is group- or world-writable. That includes `/tmp` itself, which
+  is world-writable with the sticky bit: put a custom log in a directory
+  of your own, such as one under the project with mode 755, or under
+  `<tmpdir>/probity-kiro-judge` (created with mode 700). The shim makes the
+  default `<tmpdir>/probity-kiro-judge` 0700 when an older version left it
+  group-writable; it never changes a directory you chose through
+  `PROBITY_KIRO_LOG`.
+- **the file** is not a regular file (a named pipe, a device), belongs to
+  another user, or has more than one link. The shim opens it without
+  following a symlink and without waiting for a named pipe's reader, and
+  stops the write after 0.5 s. Rotation renames the log only when it
+  passes the same checks. A rename that fails (a directory at `.1`) is
+  reported on stderr, and the record is still appended.
+
+When it drops a record, the shim says so on stderr, with the log's path
+and the reason (never the call's input). Kiro returns a hook's stderr to
+the model when the hook exits 2, so the model sees the notice when the
+call is blocked. What kiro-cli does with the stderr of a hook that exits
+0 is not established here, so don't count on anyone seeing the notice
+for an allowed call. The verdict is unaffected either way.
+
+**Keep agents out of the log directory.** The agent being judged runs as
+you, so these checks stop it redirecting the log but not deleting or
+filling it. An agent held to a shell allowlist can't reach the directory.
+For any agent with a free-form shell and a deny list, add the log
+directory (`probity-kiro-judge`, or the directory of your
+`PROBITY_KIRO_LOG`) to that agent's denied shell commands. A deny list on
+a free-form shell can be worked around, so treat it as a stopgap. The
+template in step 3 has no shell rules, so it has nothing to add.
+
+The log directory is not the only way in. An agent that can start a
+process that outlives its shell call (a background job, `nohup`, a
+detached process) can stall any hook from outside it: by stopping the
+hook's process with `SIGSTOP`, or by racing files the hook creates in
+`$TMPDIR`. kiro-cli 3.x lets a call through once its hook has run 60 s,
+so a stalled hook fails open. No check inside the hook prevents that.
+Only a shell allowlist that leaves out such commands does (or kiro-cli
+failing closed on a slow hook, which 3.x does not do).
 
 ---
 
