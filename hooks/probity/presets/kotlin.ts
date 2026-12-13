@@ -120,7 +120,10 @@ export type KotlinPresetOptions = {
    *  `presetReviewRoutes`, so routing a screen to design review does not
    *  also hold it to the thin-adapter rules. Unset, the route takes
    *  `drivingAdapterGlobs`; with neither, it covers resources only and
-   *  `probity-scope-report` warns. No default. */
+   *  `probity-scope-report` warns. When both are set, it replaces
+   *  `drivingAdapterGlobs` in the design route rather than adding to it.
+   *  `[]` says the project has no UI source: the route stays on the
+   *  resources, with no warning. No default. */
   designReviewGlobs?: readonly string[]
   /** Fields whose comparison to a domain value in a driving adapter is
    *  a domain decision (e.g. `['role', 'status']`): net-new

@@ -167,7 +167,7 @@ export function summarizeReviewRecords(
         stats.skips++
         const reasons = skipReasons.get(entry.agent) ?? new Map<string, number>()
         skipReasons.set(entry.agent, reasons)
-        const reason = entry.reason.trim().toLowerCase()
+        const reason = entry.reason.trim().replace(/\s+/g, ' ').toLowerCase()
         reasons.set(reason, (reasons.get(reason) ?? 0) + 1)
         continue
       }
