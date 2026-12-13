@@ -394,7 +394,9 @@ def _overrun(signum, frame):
 def _bounded(seconds, fn, *args):
     """fn(*args), raising _Overrun once it has run `seconds`. A SIGALRM
     timer can be set only from the main thread; elsewhere fn runs without
-    one, so the call is still made."""
+    one, so the call is still made. Not reentrant: it replaces any
+    ITIMER_REAL timer already set, and clears it on return, so a call made
+    inside another, or under a caller's own timer, cancels that timer."""
     if not hasattr(signal, "setitimer") or threading.current_thread() is not threading.main_thread():
         return fn(*args)
     previous = signal.signal(signal.SIGALRM, _overrun)

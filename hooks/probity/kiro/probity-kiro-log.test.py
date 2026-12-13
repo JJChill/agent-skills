@@ -282,6 +282,35 @@ with tempfile.TemporaryDirectory() as tmp:
           swapped and not any(target.iterdir()) and (moved / "shim-log.jsonl").read_text().strip() == '{"outcome": "allow"}'
           and err == "", (list(target.iterdir()), err))
 
+    # The default directory is tightened through its descriptor. A chmod by
+    # path would follow a symlink swapped in after the open and make its
+    # target, any directory of the user's, 0700.
+    tighten_tmp = base / "tighten-swap-tmp"
+    tighten_tmp.mkdir(mode=0o700)
+    directory = tighten_tmp / "probity-kiro-judge"
+    directory.mkdir()
+    directory.chmod(0o775)
+    moved = base / "tighten-swap-moved"
+    target = base / "tighten-swap-target"
+    target.mkdir()
+    target.chmod(0o775)
+    real_tempdir = translate.tempfile.tempdir
+    configured = os.environ.pop("PROBITY_KIRO_LOG", None)
+    translate.tempfile.tempdir = str(tighten_tmp)
+    try:
+        default = translate.log_path() == str(directory / "shim-log.jsonl")
+        swapped, err = write_with_swap(directory, lambda: (directory.rename(moved), directory.symlink_to(target)), True)
+    finally:
+        translate.tempfile.tempdir = real_tempdir
+        if configured is not None:
+            os.environ["PROBITY_KIRO_LOG"] = configured
+    check("a symlink swapped in after the default directory's open: the directory is tightened through its "
+          "descriptor, and the symlink's target keeps its mode",
+          default and swapped and stat.S_IMODE(target.stat().st_mode) == 0o775 and not any(target.iterdir())
+          and stat.S_IMODE(moved.stat().st_mode) == 0o700
+          and (moved / "shim-log.jsonl").read_text().strip() == '{"outcome": "allow"}' and err == "",
+          (default, oct(target.stat().st_mode), oct(moved.stat().st_mode), err))
+
     # The file owner check: fstat of the log file reports another user.
     owner_dir = base / "file-owner"
     owner_dir.mkdir(mode=0o700)
@@ -508,6 +537,10 @@ with tempfile.TemporaryDirectory() as tmp:
     check("read_events stops at its byte cap, dropping a line the cap cuts through",
           len(translate.read_events(str(many), limit=len(event_line) * 3 + 5)) == 3
           and len(translate.read_events(str(many))) == 10)
+    # Cut right after a line's closing brace, the line still parses, but
+    # the cap can't tell whether more of it followed.
+    check("...even when the cut leaves that line's JSON whole",
+          len(translate.read_events(str(many), limit=len(event_line) * 4 - 1)) == 3)
 
     real_loads = translate.json.loads
     translate.json.loads = lambda text: time.sleep(5)
