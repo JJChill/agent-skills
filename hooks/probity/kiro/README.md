@@ -32,6 +32,20 @@ Code: a call is judged in the worktree it targets, including a shell write
 into another worktree by path, and an edit that would break the config is
 blocked before it lands.
 
+**The shim's log.** Each judged call appends one line to
+`<tmpdir>/probity-kiro-judge/shim-log.jsonl` (`PROBITY_KIRO_LOG` moves it,
+`off` turns it off). The log is written after Probity's deadline, and
+kiro-cli 3.x lets a call through once its hook has run 60 s, so a write
+that blocks would turn a deny into an allow (#268). The shim therefore
+writes it only when the directory is a real directory you own that no
+group or other user can write (so not `/tmp` itself), and the file is a
+regular file of yours with one link. It opens the file without following
+a symlink or waiting on a named pipe, and stops the write after 0.5 s.
+Anything else drops the record, and the shim says why on stderr, which
+Kiro shows the model when the call is blocked. An agent with a free-form
+shell can still delete or fill the log, so deny that agent's shell the log
+directory (see [`docs/kiro-setup.md`](../../../docs/kiro-setup.md#the-shims-log)).
+
 **Setup:** see [`docs/kiro-setup.md`](../../../docs/kiro-setup.md).
 
 These are copy-in artifacts (like the `probity.config.*.ts` presets): install

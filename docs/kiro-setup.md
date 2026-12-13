@@ -271,6 +271,45 @@ commands already point at the scripts you copied in step 2.
 
 ---
 
+## The shim's log
+
+Kiro keeps no hook output, so the shim appends one JSON line per judged
+call to `<tmpdir>/probity-kiro-judge/shim-log.jsonl`. `PROBITY_KIRO_LOG`
+moves it and `off` turns it off. It rolls over to `.1` at 5 MB. A line can
+quote the code being judged, so keep the log outside the repository.
+
+The log is written after Probity's deadline, and kiro-cli 3.x lets a call
+through once its hook has run 60 s, so a log write that blocked would turn
+a deny into an allow. From the release after 0.4.76 the shim refuses the
+log, and drops the record, when:
+
+- **the directory** is a symlink, is not a directory, belongs to another
+  user, or is group- or world-writable. That includes `/tmp` itself, which
+  is world-writable with the sticky bit: put a custom log in a directory
+  of your own, such as one under the project with mode 755, or under
+  `<tmpdir>/probity-kiro-judge` (created with mode 700).
+- **the file** is not a regular file (a named pipe, a device), belongs to
+  another user, or has more than one link. The shim opens it without
+  following a symlink and without waiting for a named pipe's reader, and
+  stops the write after 0.5 s. Rotation renames the log only when it
+  passes the same checks.
+
+When it drops a record, the shim says so on stderr, with the log's path
+and the reason (never the call's input). Kiro shows that to the model when
+the call is blocked; for an allowed call nobody sees it. The verdict is
+unaffected either way.
+
+**Keep agents out of the log directory.** The agent being judged runs as
+you, so these checks stop it redirecting the log but not deleting or
+filling it. An agent held to a shell allowlist can't reach the directory.
+For any agent with a free-form shell and a deny list, add the log
+directory (`probity-kiro-judge`, or the directory of your
+`PROBITY_KIRO_LOG`) to that agent's denied shell commands. A deny list on
+a free-form shell can be worked around, so treat it as a stopgap. The
+template in step 3 has no shell rules, so it has nothing to add.
+
+---
+
 ## Limitations
 
 - **History rules need a session transcript.** When the shim finds no session
