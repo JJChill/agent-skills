@@ -158,6 +158,52 @@ test('should state the numbers for a reviewer with no clean run in one sentence'
   assert.match(text, new RegExp(`code-reviewer ran ${PADDING_MIN_RUNS} times and reported at least one finding every time: no run recorded a clean change\\.`))
 })
 
+// --- skip reasons (#287) ---------------------------------------------------------
+
+const SKIPS = [
+  commit('Reviewed-by-agent: design-conformance-reviewer (skipped: no-visual-change)', 'Reviewed-by-agent: code-reviewer (ran, 0 findings)'),
+  commit('Reviewed-by-agent: design-conformance-reviewer (skipped: No-Visual-Change )'),
+  commit('Reviewed-by-agent: design-conformance-reviewer (skipped: no-design-source)'),
+  commit('Reviewed-by-agent: design-conformance-reviewer (skipped: copy only)'),
+  commit('Reviewed-by-agent: design-conformance-reviewer (skipped: docs only)'),
+  commit('Reviewed-by-agent: design-conformance-reviewer (skipped: docs only)'),
+  commit('Reviewed-by-agent: design-conformance-reviewer (ran, 1 finding, 1 fixed)'),
+  commit(`Reviewed-by-agent: security-auditor (skipped: ${'a very long reason '.repeat(6).trim()})`),
+]
+
+test('should count each reviewer as listed ran and listed skipped, with its top three skip reasons grouped by trimmed lower-case text', () => {
+  const { skipReasons } = summarizeReviewRecords(SKIPS)
+  assert.deepEqual(skipReasons.map(({ agent, listedRan, listedSkipped }) => [agent, listedRan, listedSkipped]), [
+    ['design-conformance-reviewer', 1, 6],
+    ['code-reviewer', 1, 0],
+    ['security-auditor', 0, 1],
+  ])
+  assert.deepEqual(skipReasons[0]!.top, [
+    { reason: 'docs only', count: 2 },
+    { reason: 'no-visual-change', count: 2 },
+    { reason: 'copy only', count: 1 },
+  ])
+  assert.equal(skipReasons[0]!.otherSkips, 1)
+  assert.deepEqual(skipReasons[1]!.top, [])
+})
+
+test('should print the skip reasons per reviewer, each cut to fit the table, and say what routed counts would need', () => {
+  const text = reviewReportText(summarizeReviewRecords(SKIPS))
+  assert.match(text, /Skips by reviewer, as listed in the records/)
+  assert.match(text, /^design-conformance-reviewer\s+1\s+6\s+docs only \(2\); no-visual-change \(2\); copy only \(1\); 1 other$/m)
+  const auditor = text.split('\n').find((line) => line.startsWith('security-auditor') && line.includes('a very long'))!
+  assert.match(auditor, /a very long reason a very long reason a\u2026 \(1\)$/)
+  assert.match(text, /^code-reviewer\s+1\s+0\s+-$/m)
+  assert.match(text, /whether a reviewer was routed for a merge is not in its record/)
+  assert.match(text, /probity-review-route/)
+})
+
+test('should keep the full skip reason in JSON, and give none for a history with no records', () => {
+  const [reason] = summarizeReviewRecords(SKIPS).skipReasons[2]!.top
+  assert.equal(reason!.reason, 'a very long reason '.repeat(6).trim())
+  assert.deepEqual(summarizeReviewRecords([]).skipReasons, [])
+})
+
 // --- review follow-up ------------------------------------------------------------
 
 const notFixedOf = (...lines: string[]) => summarizeReviewRecords([commit(...lines)]).reviewers[0]!.notFixed
