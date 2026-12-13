@@ -68,7 +68,7 @@ The two agents disagree on the hook contract in three ways the shim reconciles:
    2.x's exit-status envelope.
 
 **Fail-safe posture:** a genuine rule violation blocks (exit 2). An
-unparseable event warns on stderr and *allows* (exit 0), so a tooling bug never
+unparseable event is *allowed* (exit 0) with nothing on stderr, so a tooling bug never
 wedges a session — the commit green-gate remains the correctness backstop.
 A missing Probity install does not allow: in a worktree without
 `node_modules` the shim uses the main worktree's install, and when Probity is
@@ -299,9 +299,11 @@ log, and drops the record, when:
   reported on stderr, and the record is still appended.
 
 When it drops a record, the shim says so on stderr, with the log's path
-and the reason (never the call's input). Kiro shows that to the model when
-the call is blocked; for an allowed call nobody sees it. The verdict is
-unaffected either way.
+and the reason (never the call's input). Kiro returns a hook's stderr to
+the model when the hook exits 2, so the model sees the notice when the
+call is blocked. What kiro-cli does with the stderr of a hook that exits
+0 is not established here, so don't count on anyone seeing the notice
+for an allowed call. The verdict is unaffected either way.
 
 **Keep agents out of the log directory.** The agent being judged runs as
 you, so these checks stop it redirecting the log but not deleting or
@@ -311,6 +313,15 @@ directory (`probity-kiro-judge`, or the directory of your
 `PROBITY_KIRO_LOG`) to that agent's denied shell commands. A deny list on
 a free-form shell can be worked around, so treat it as a stopgap. The
 template in step 3 has no shell rules, so it has nothing to add.
+
+The log directory is not the only way in. An agent that can start a
+process that outlives its shell call (a background job, `nohup`, a
+detached process) can stall any hook from outside it: by stopping the
+hook's process with `SIGSTOP`, or by racing files the hook creates in
+`$TMPDIR`. kiro-cli 3.x lets a call through once its hook has run 60 s,
+so a stalled hook fails open. No check inside the hook prevents that.
+Only a shell allowlist that leaves out such commands does (or kiro-cli
+failing closed on a slow hook, which 3.x does not do).
 
 ---
 
