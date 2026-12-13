@@ -374,6 +374,13 @@ STATUS_READ_LIMIT = 1024 * 1024
 # nothing else bounds them.
 STATUS_READ_LIMIT_S = 0.5
 LOG_WRITE_LIMIT_S = 0.5
+# The names Probity's judges write ("kiro", "claude", "claude:<model>",
+# and judgeChain's "judge <n>"). The name reaches the model in the timeout
+# message, and anything able to replace the status file chooses it, so an
+# event with any other name is dropped (#268).
+JUDGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,99}|judge [0-9]{1,4}")
+# How much of the log path a notice shows.
+SHOWN_PATH_LIMIT = 300
 
 
 class _Overrun(Exception):
@@ -433,7 +440,8 @@ def _read_status(path, limit):
             continue
         # JSON allows NaN and Infinity, which round() can't convert.
         at = event.get("at")
-        if isinstance(event.get("judge"), str) and isinstance(at, (int, float)) \
+        judge = event.get("judge")
+        if isinstance(judge, str) and JUDGE_NAME.fullmatch(judge) and isinstance(at, (int, float)) \
                 and math.isfinite(at):
             events.append(event)
     return events
@@ -445,7 +453,8 @@ def read_events(path, limit=STATUS_READ_LIMIT):
     is opened without blocking and, like anything but a plain file, not
     read; at most `limit` bytes are read, within 0.5 s, so a large file
     swapped in can't hold back the verdict either (#268). A file that
-    can't be read in time reads as no events."""
+    can't be read in time reads as no events. An event whose judge name
+    isn't one of the short names Probity writes (JUDGE_NAME) is dropped."""
     try:
         return _bounded(STATUS_READ_LIMIT_S, _read_status, path, limit)
     except (OSError, _Overrun):
@@ -611,9 +620,9 @@ def write_log(path, record):
     # every call: on a block Kiro returns stderr to the model, the one
     # reader of hook output known.
     if problem:
-        notice = f"Probity: the Kiro shim did not write this call to its log {path}: {problem}.\n"
+        notice = f"Probity: the Kiro shim did not write this call to its log {_shown(path)}: {problem}.\n"
     elif rotation:
-        notice = (f"Probity: the Kiro shim could not rotate its log {path} to .1 ({rotation}), "
+        notice = (f"Probity: the Kiro shim could not rotate its log {_shown(path)} to .1 ({rotation}), "
                   "so it keeps growing; this call was still written.\n")
     else:
         return
@@ -621,6 +630,17 @@ def write_log(path, record):
         _say(notice)
     except Exception:
         pass
+
+
+def _shown(path):
+    """The log path for a notice: escaped, so a newline or an escape byte in
+    it can't start a line of its own, and cut to its start and end past
+    SHOWN_PATH_LIMIT characters."""
+    shown = repr(path)
+    if len(shown) > SHOWN_PATH_LIMIT:
+        half = SHOWN_PATH_LIMIT // 2
+        shown = f"{shown[:half]}...{shown[-half:]}"
+    return shown
 
 
 def _say(text):
