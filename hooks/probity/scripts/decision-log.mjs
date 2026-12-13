@@ -6,7 +6,7 @@
  * imports it at hook time.
  */
 import { createHash } from 'node:crypto'
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, writeSync } from 'node:fs'
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, statSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 
@@ -246,9 +246,9 @@ function repositoryLabel(anchor, isGit) {
 function gitCommonDirectory(start) {
   for (let dir = start; ; dir = dirname(dir)) {
     const dotGit = join(dir, '.git')
-    const kind = fileKind(dotGit)
-    if (kind === 'directory') return realOrResolved(dotGit)
-    if (kind === 'file') return commonFromGitFile(dotGit)
+    const entry = openedEntry(dotGit, { linkedDirectory: true })
+    if (entry?.kind === 'directory') return realOrResolved(dotGit)
+    if (entry?.kind === 'file') return commonFromGitFile(dotGit, entry.text)
     if (dirname(dir) === dir) return null
   }
 }
@@ -259,34 +259,66 @@ function gitCommonDirectory(start) {
  * its own common directory. Null when the file doesn't lead to a
  * directory.
  */
-function commonFromGitFile(dotGit) {
-  const match = /^gitdir:\s*(.+?)\s*$/m.exec(smallText(dotGit) ?? '')
+function commonFromGitFile(dotGit, text) {
+  const match = /^gitdir:\s*(.+?)\s*$/m.exec(text)
   if (!match) return null
   const gitdir = resolve(dirname(dotGit), match[1])
-  if (fileKind(gitdir) !== 'directory') return null
-  const pointer = smallText(join(gitdir, 'commondir'))?.trim()
+  if (!isDirectory(gitdir)) return null
+  const commondir = openedEntry(join(gitdir, 'commondir'))
+  const pointer = commondir?.kind === 'file' ? commondir.text.trim() : ''
   const common = pointer ? resolve(gitdir, pointer) : gitdir
-  return fileKind(common) === 'directory' ? realOrResolved(common) : null
+  return isDirectory(common) ? realOrResolved(common) : null
 }
 
-/** 'file', 'directory', or null for anything else or nothing. Follows links. */
-function fileKind(path) {
+/** How `.git` and `commondir` are opened: read only, never through a final symlink, never waiting for a FIFO's writer. */
+const READ_FLAG_NAMES = ['O_RDONLY', 'O_NOFOLLOW', 'O_NONBLOCK']
+const READ_FLAGS = READ_FLAG_NAMES.every((name) => typeof constants[name] === 'number')
+  ? READ_FLAG_NAMES.reduce((flags, name) => flags | constants[name], 0)
+  : null
+
+/** The longest `.git` or `commondir` file that is read. */
+const SMALL_FILE = 4096
+
+/**
+ * What is at `path`, from one open with {@link READ_FLAGS}: a directory,
+ * a regular file of at most 4,096 bytes with its text, or null for
+ * anything else (nothing, a FIFO, a device, a longer file, a symlink).
+ * The type and size come from `fstat` on the descriptor and the text from
+ * one bounded read of that same descriptor, so swapping the path for a
+ * FIFO or a device between a look and the read can't make it block.
+ * With `linkedDirectory`, a symlink is followed only to say whether it
+ * leads to a directory (some tools link `.git` to one); `stat` never
+ * opens what it looks at. Never throws.
+ */
+function openedEntry(path, { linkedDirectory = false } = {}) {
+  if (READ_FLAGS === null) return null
+  let fd
   try {
-    const stats = statSync(path)
-    return stats.isFile() ? 'file' : stats.isDirectory() ? 'directory' : null
-  } catch {
-    return null
+    fd = openSync(path, READ_FLAGS)
+    const stats = fstatSync(fd)
+    if (stats.isDirectory()) return { kind: 'directory' }
+    if (!stats.isFile() || stats.size > SMALL_FILE) return null
+    const buffer = Buffer.alloc(SMALL_FILE)
+    const length = readSync(fd, buffer, 0, SMALL_FILE, 0)
+    return { kind: 'file', text: buffer.toString('utf8', 0, length) }
+  } catch (error) {
+    const symlink = error?.code === 'ELOOP' || error?.code === 'EMLINK'
+    return symlink && linkedDirectory && isDirectory(path) ? { kind: 'directory' } : null
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
   }
 }
 
-/** A short regular file's text, or null. Never opens a FIFO or a device. */
-function smallText(path) {
+/** Whether `path` is a directory, following links. Only looks: never opens it. */
+function isDirectory(path) {
   try {
-    const stats = statSync(path)
-    if (!stats.isFile() || stats.size > 4096) return null
-    return readFileSync(path, 'utf8')
+    return statSync(path).isDirectory()
   } catch {
-    return null
+    return false
   }
 }
 

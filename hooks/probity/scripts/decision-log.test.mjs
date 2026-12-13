@@ -198,6 +198,74 @@ test('a broken .git file still gives a key, without throwing', (t) => {
   if (!existsSync('/.git')) assert.match(repositoryKey('/'), /^repo-[0-9a-f]{8}$/)
 })
 
+/**
+ * repositoryKey run in a child process with a 3-second limit, while
+ * `statSync` and `lstatSync` report `swapped` as the small regular file
+ * `decoy`. That is what a look by name sees when a swapper puts the real
+ * file back for an instant, so the read meets the FIFO or device every
+ * time, with no race to win. A read that blocks fails the test instead
+ * of hanging the suite.
+ */
+function keyInChild(dir, swapped, decoy) {
+  const script = `
+    import fs from 'node:fs'
+    import { syncBuiltinESMExports } from 'node:module'
+    const [dir, swapped, decoy] = process.argv.slice(1)
+    const lie = (real) => (path, ...rest) => real(String(path) === swapped ? decoy : path, ...rest)
+    fs.statSync = lie(fs.statSync)
+    fs.lstatSync = lie(fs.lstatSync)
+    syncBuiltinESMExports()
+    const { repositoryKey } = await import(${JSON.stringify(MODULE_URL)})
+    const started = performance.now()
+    const key = repositoryKey(dir)
+    process.stdout.write(JSON.stringify({ key, ms: performance.now() - started }))
+  `
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script, dir, swapped, decoy], {
+    encoding: 'utf8',
+    timeout: 3000,
+    killSignal: 'SIGKILL',
+  })
+  assert.equal(result.error?.code, undefined, 'the key lookup blocked past 3 seconds')
+  assert.equal(result.status, 0, result.stderr)
+  return JSON.parse(result.stdout)
+}
+
+for (const [where, kind] of [['.git', 'a FIFO'], ['.git', 'a symlink to /dev/zero'], ['commondir', 'a FIFO'], ['commondir', 'a symlink to /dev/zero']]) {
+  test(`${kind} at ${where} is never read, even when a look by name says it is a small file`, { timeout: 10000 }, (t) => {
+    const base = scratch(t)
+    if (insideGit(base)) return t.skip('the temp directory is inside a git repository')
+    const tree = join(base, 'tree')
+    const gitdir = join(base, 'gitdir')
+    mkdirSync(tree)
+    mkdirSync(gitdir)
+    const decoy = join(base, 'decoy')
+    writeFileSync(decoy, `gitdir: ${gitdir}\n`)
+    const swapped = join(where === '.git' ? tree : gitdir, where)
+    if (where === 'commondir') writeFileSync(join(tree, '.git'), `gitdir: ${gitdir}\n`)
+    if (kind === 'a FIFO') execFileSync('mkfifo', [swapped])
+    else symlinkSync('/dev/zero', swapped)
+    const { key, ms } = keyInChild(tree, swapped, decoy)
+    assert.match(key, where === '.git' ? /^tree-[0-9a-f]{8}$/ : /^gitdir-[0-9a-f]{8}$/)
+    assert.ok(ms < 1000, `took ${ms} ms`)
+  })
+}
+
+test('a .git that is a symlink to a git directory is followed, and one to a file is not', (t) => {
+  const base = scratch(t)
+  if (insideGit(base)) return t.skip('the temp directory is inside a git repository')
+  const project = repository(base)
+  const linked = join(base, 'linked')
+  mkdirSync(linked)
+  symlinkSync(join(project, '.git'), join(linked, '.git'))
+  assert.equal(repositoryKey(linked), repositoryKey(project))
+  const file = join(base, 'gitfile')
+  writeFileSync(file, `gitdir: ${join(project, '.git')}\n`)
+  const viaFile = join(base, 'via-file')
+  mkdirSync(viaFile)
+  symlinkSync(file, join(viaFile, '.git'))
+  assert.match(repositoryKey(viaFile), /^via-file-[0-9a-f]{8}$/)
+})
+
 // The appender.
 
 /** A target shaped like the default one, under a private state directory. */
