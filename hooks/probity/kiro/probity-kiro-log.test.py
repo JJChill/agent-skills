@@ -335,6 +335,20 @@ with tempfile.TemporaryDirectory() as tmp:
           denied(result) and not (directory / "shim-log.jsonl.1").exists()
           and os.path.getsize(big) == translate.LOG_LIMIT + 1 and notice(result, log, "2 links"), result)
 
+    # A rename onto a directory at .1 fails. That loses the rotation, and
+    # the record is still appended to a log that passes its checks.
+    directory = base / "rotate-onto-dir"
+    log = big_log(directory)
+    (directory / "shim-log.jsonl.1").mkdir()
+    (directory / "shim-log.jsonl.1" / "inside.txt").write_text("keep\n")
+    result = run_step(log, stub)
+    check("rotation onto a directory at .1: the deny comes back, and the record is still appended",
+          denied(result) and os.path.getsize(log) > translate.LOG_LIMIT + 1
+          and log.read_bytes().endswith(b"}\n") and (directory / "shim-log.jsonl.1" / "inside.txt").exists(),
+          (os.path.getsize(log), result))
+    check("...and stderr says the rotation failed and the call was still written",
+          notice(result, log, "could not rotate") and "still written" in result[3], result[3])
+
     # The judges' status file: read after Probity ends, so outside the deadline too.
     status = base / "status-fifo"
     os.mkfifo(status)
