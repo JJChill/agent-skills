@@ -4,7 +4,8 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import fs, { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
@@ -550,6 +551,88 @@ test('directoryProblem and fileProblem name what is wrong, owner included', (t) 
   assert.equal(fileProblem(as(stats, { nlink: 2 }), uid), 'links')
   assert.equal(fileProblem(as(stats, { mode: stats.mode | 0o004 }), uid), 'open to others')
   assert.equal(fileProblem(statSync(base), uid), 'not a regular file')
+})
+
+/**
+ * Runs `run` while `fs[name]` is replaced by `wrap(real)`. The module
+ * imports named functions from `node:fs`, and `syncBuiltinESMExports`
+ * makes those bindings follow the replacement, so this reaches the
+ * appender's own calls.
+ */
+function patched(name, wrap, run) {
+  const real = fs[name]
+  fs[name] = wrap(real)
+  syncBuiltinESMExports()
+  try {
+    return run()
+  } finally {
+    fs[name] = real
+    syncBuiltinESMExports()
+  }
+}
+
+/** A copy of `stats` with `fields` changed. */
+const changed = (stats, fields) => Object.assign(Object.create(Object.getPrototypeOf(stats)), stats, fields)
+
+/** A look that reports `path` with `fields` changed, from its `from`-th call on (counting from 1). */
+const lieAbout = (path, fields, from = 1) => (real) => {
+  let calls = 0
+  return (at, ...rest) => {
+    const stats = real(at, ...rest)
+    return String(at) === path && ++calls >= from ? changed(stats, fields) : stats
+  }
+}
+
+test('a log file another user owns is refused end to end, and gets nothing', (t) => {
+  const { target } = stateTarget(t)
+  const problem = patched('fstatSync', (real) => (fd, ...rest) => changed(real(fd, ...rest), { uid: process.getuid() + 1 }), () => appendLine(target, 'x\n'))
+  assert.equal(problem, 'log file: owner')
+  assert.equal(readFileSync(target.file, 'utf8'), '')
+})
+
+test('a level or a base another user owns is refused end to end, and nothing is opened below it', (t) => {
+  const other = { uid: process.getuid() + 1 }
+  const level = stateTarget(t).target
+  assert.equal(patched('lstatSync', lieAbout(dirname(level.file), other), () => appendLine(level, 'x\n')), 'log directory: owner')
+  assert.equal(existsSync(level.file), false)
+  const base = stateTarget(t).target
+  assert.equal(patched('statSync', lieAbout(base.base, other), () => appendLine(base, 'x\n')), 'base directory: owner')
+  assert.equal(existsSync(join(base.base, base.levels[0])), false)
+})
+
+test('a log file swapped after the open is refused, and nothing is written to it', (t) => {
+  const { target } = stateTarget(t)
+  const problem = patched('lstatSync', lieAbout(target.file, { ino: 1 }), () => appendLine(target, 'x\n'))
+  assert.equal(problem, 'log file moved')
+  assert.equal(readFileSync(target.file, 'utf8'), '')
+})
+
+test('a log directory swapped after the open is refused, and nothing is written', (t) => {
+  const { target } = stateTarget(t)
+  const problem = patched('lstatSync', lieAbout(dirname(target.file), { ino: 1 }, 2), () => appendLine(target, 'x\n'))
+  assert.equal(problem, 'log directory moved')
+  assert.equal(readFileSync(target.file, 'utf8'), '')
+  const base = join(scratch(t), 'logs')
+  const flat = { base, levels: [], file: join(base, 'all.jsonl') }
+  assert.equal(patched('statSync', lieAbout(base, { ino: 1 }, 2), () => appendLine(flat, 'x\n')), 'log directory moved')
+  assert.equal(readFileSync(flat.file, 'utf8'), '')
+})
+
+test('a file that is not directly in the last checked directory is refused and not created', (t) => {
+  const dir = scratch(t)
+  const [checked, elsewhere] = [join(dir, 'checked'), join(dir, 'elsewhere')]
+  mkdirSync(elsewhere, { mode: 0o700 })
+  assert.equal(appendLine({ base: checked, levels: [], file: join(elsewhere, 'x.jsonl') }, 'x\n'), 'file not in the log directory')
+  assert.equal(appendLine({ base: checked, levels: [], file: join(checked, 'sub', 'x.jsonl') }, 'x\n'), 'file not in the log directory')
+  assert.deepEqual(readdirSync(elsewhere), [])
+  assert.deepEqual(readdirSync(checked), [])
+})
+
+test('a write that stops short is reported', (t) => {
+  const { target } = stateTarget(t)
+  const problem = patched('writeSync', (real) => (fd, buffer, offset, length) => real(fd, buffer, offset, Math.floor(length / 2)), () => appendLine(target, '{"n":1}\n'))
+  assert.equal(problem, 'short write')
+  assert.equal(readFileSync(target.file, 'utf8'), '{"n"')
 })
 
 test('8 processes appending 500 lines of 1 to 4 KB each to one file leave every line whole', { timeout: 300000 }, async (t) => {
