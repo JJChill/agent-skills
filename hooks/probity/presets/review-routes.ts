@@ -14,7 +14,7 @@
  */
 import type { ReviewRoute } from '../rules/review-config.js'
 import type { Globs } from '../rules/scoping.js'
-import { KMP_ADAPTER_GLOBS, KOTLIN_ADAPTER_GLOBS, SWIFT_ADAPTER_GLOBS } from './default-globs.js'
+import { JS_ADAPTER_GLOBS, KMP_ADAPTER_GLOBS, KOTLIN_ADAPTER_GLOBS, SWIFT_ADAPTER_GLOBS } from './default-globs.js'
 import type { JsPresetOptions } from './js.js'
 import type { KmpPresetOptions } from './kmp.js'
 import type { KotlinPresetOptions } from './kotlin.js'
@@ -76,11 +76,11 @@ const MOBILE_UI_RESOURCES: [ReviewRoutesPreset, readonly string[]][] = [
  * skippable only as `no-visual-change` or `no-design-source`; and
  * `observability-coverage-auditor` on the integration points
  * (`adapterGlobs`, or the KMP adapter packages, plus
- * `vendorAdapterGlobs`). JS names no adapters, so it gets no
- * observability route. Options are matched structurally: only
+ * `vendorAdapterGlobs`; for JS, `adapterGlobs`, default
+ * `src/adapters/**`). Options are matched structurally: only
  * `drivingAdapterGlobs`, `designReviewGlobs`, `adapterGlobs` and
  * `vendorAdapterGlobs` are read, `designReviewGlobs` only for Kotlin,
- * KMP and Swift, and `adapterGlobs` only for Kotlin and Swift.
+ * KMP and Swift, and `adapterGlobs` for every preset but KMP.
  */
 export function presetReviewRoutes<P extends ReviewRoutesPreset>(preset: P, options?: PresetOptions[P]): ReviewRoute[] {
   const { drivingAdapterGlobs, designReviewGlobs, adapterGlobs, vendorAdapterGlobs = [] } = (options ?? {}) as RoutedOptions
@@ -89,7 +89,10 @@ export function presetReviewRoutes<P extends ReviewRoutesPreset>(preset: P, opti
   const uiSources = designReviewGlobs ?? drivingAdapterGlobs ?? []
   switch (preset) {
     case 'js':
-      return [designRoute(drivingAdapterGlobs ?? JS_DESIGN_SOURCES, JS_UI_RESOURCES)]
+      return [
+        designRoute(drivingAdapterGlobs ?? JS_DESIGN_SOURCES, JS_UI_RESOURCES),
+        ...observabilityRoute(adapterGlobs ?? JS_ADAPTER_GLOBS),
+      ]
     case 'kotlin':
       return [
         designRoute(uiSources, ANDROID_UI_RESOURCES),

@@ -42,6 +42,10 @@ const cases: [string, ReviewRoutesPreset, PresetOptions[ReviewRoutesPreset], str
   ['a JS font under assets', 'js', {}, 'src/assets/fonts/Inter.woff2', { [DESIGN]: DESIGN_KEYS }],
   ['JS styles with drivingAdapterGlobs off', 'js', { drivingAdapterGlobs: [] }, 'src/app.css', { [DESIGN]: DESIGN_KEYS }],
   ['JS components with drivingAdapterGlobs off', 'js', { drivingAdapterGlobs: [] }, 'src/components/Button.tsx', {}],
+  // Issue #287: the JS observability route, on adapterGlobs (default src/adapters/**).
+  ['a JS adapter', 'js', {}, 'src/adapters/http/client.ts', { [OBSERVABILITY]: 'reason' }],
+  ['JS adapters named by adapterGlobs', 'js', { adapterGlobs: ['src/infra/**'] }, 'src/infra/db.ts', { [OBSERVABILITY]: 'reason' }],
+  ['the default JS adapter folder once adapterGlobs is set', 'js', { adapterGlobs: ['src/infra/**'] }, 'src/adapters/http/client.ts', {}],
   ['a JS page named by drivingAdapterGlobs', 'js', { drivingAdapterGlobs: ['src/pages/**'] }, 'src/pages/Home.tsx', { [DESIGN]: DESIGN_KEYS }],
   ['an Android layout', 'kotlin', {}, 'app/src/main/res/layout/activity_main.xml', { [DESIGN]: DESIGN_KEYS }],
   ['Android colours', 'kotlin', {}, 'app/src/main/res/values-night/colors.xml', { [DESIGN]: DESIGN_KEYS }],
@@ -92,8 +96,12 @@ test('should give every preset routes that pass validation, with plain reasons a
   }
 })
 
-test('should give JS no observability route, since its options name no adapters', () => {
-  assert.deepEqual(presetReviewRoutes('js').map((route) => route.agent), [DESIGN])
+test('should give JS an observability route on src/adapters by default', () => {
+  assert.deepEqual(presetReviewRoutes('js').map((route) => route.agent), [DESIGN, OBSERVABILITY])
+})
+
+test('should give JS no observability route when adapterGlobs is empty', () => {
+  assert.deepEqual(presetReviewRoutes('js', { adapterGlobs: [] }).map((route) => route.agent), [DESIGN])
 })
 
 test('should leave the thin-adapter rules off when only designReviewGlobs is set', () => {
