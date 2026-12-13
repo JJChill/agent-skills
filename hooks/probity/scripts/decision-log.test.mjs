@@ -318,14 +318,15 @@ const mode = (path) => statSync(path).mode & 0o777
 
 /**
  * appendLine run in a child process with a 5-second limit, so a write
- * that blocks fails the test instead of hanging the suite.
+ * that blocks fails the test instead of hanging the suite. Gives what
+ * appendLine returned (null when written, else why not) and its time.
  */
 function appendInChild(target, text = '{"v":1}\n') {
   const script = `
     import { appendLine } from ${JSON.stringify(MODULE_URL)}
     const started = performance.now()
-    const ok = appendLine(JSON.parse(process.argv[1]), ${JSON.stringify(text)})
-    process.stdout.write(JSON.stringify({ ok, ms: performance.now() - started }))
+    const problem = appendLine(JSON.parse(process.argv[1]), ${JSON.stringify(text)})
+    process.stdout.write(JSON.stringify({ problem, ms: performance.now() - started }))
   `
   const result = spawnSync(process.execPath, ['--input-type=module', '-e', script, JSON.stringify(target)], {
     encoding: 'utf8',
@@ -339,8 +340,8 @@ function appendInChild(target, text = '{"v":1}\n') {
 
 test('appendLine creates the levels 0700 and the file 0600, and appends', (t) => {
   const { state, target } = stateTarget(t)
-  assert.equal(appendLine(target, '{"n":1}\n'), true)
-  assert.equal(appendLine(target, '{"n":2}\n'), true)
+  assert.equal(appendLine(target, '{"n":1}\n'), null)
+  assert.equal(appendLine(target, '{"n":2}\n'), null)
   assert.equal(readFileSync(target.file, 'utf8'), '{"n":1}\n{"n":2}\n')
   assert.equal(mode(join(state, 'probity')), 0o700)
   assert.equal(mode(join(state, 'probity', 'decisions')), 0o700)
@@ -351,10 +352,10 @@ test('appendLine creates the levels 0700 and the file 0600, and appends', (t) =>
 test('appendLine creates a missing base directory 0700, and the base may be a link the user made', (t) => {
   const base = scratch(t)
   const target = { base: join(base, 'a', 'b'), levels: [], file: join(base, 'a', 'b', 'all.jsonl') }
-  assert.equal(appendLine(target, 'x\n'), true)
+  assert.equal(appendLine(target, 'x\n'), null)
   assert.equal(mode(join(base, 'a', 'b')), 0o700)
   symlinkSync(join(base, 'a', 'b'), join(base, 'link'))
-  assert.equal(appendLine({ base: join(base, 'link'), levels: [], file: join(base, 'link', 'all.jsonl') }, 'y\n'), true)
+  assert.equal(appendLine({ base: join(base, 'link'), levels: [], file: join(base, 'link', 'all.jsonl') }, 'y\n'), null)
   assert.equal(readFileSync(target.file, 'utf8'), 'x\ny\n')
 })
 
@@ -362,8 +363,8 @@ test('a FIFO with no reader at the log path is refused at once instead of blocki
   const { target } = stateTarget(t)
   makeLevels(target)
   execFileSync('mkfifo', [target.file])
-  const { ok, ms } = appendInChild(target)
-  assert.equal(ok, false)
+  const { problem, ms } = appendInChild(target)
+  assert.equal(problem, 'open failed: ENXIO')
   assert.ok(ms < 1000, `took ${ms} ms`)
 })
 
@@ -397,10 +398,10 @@ test('a FIFO with a reader at the log path gets nothing', { timeout: 15000 }, as
   let output = ''
   reader.stdout.setEncoding('utf8').on('data', (chunk) => (output += chunk))
   while (!output.includes('ready')) await once(reader.stdout, 'data')
-  const { ok, ms } = appendInChild(target)
+  const { problem, ms } = appendInChild(target)
   reader.stdin.end()
   await once(reader, 'exit')
-  assert.equal(ok, false)
+  assert.equal(problem, 'log file: not a regular file')
   assert.ok(ms < 1000, `took ${ms} ms`)
   assert.match(output, /read 0$/)
 })
@@ -410,10 +411,10 @@ test('a symlink at the log path is refused and its target left alone', (t) => {
   makeLevels(target)
   const elsewhere = join(state, 'elsewhere.jsonl')
   symlinkSync(elsewhere, target.file)
-  assert.equal(appendLine(target, 'x\n'), false)
+  assert.equal(appendLine(target, 'x\n'), 'open failed: ELOOP')
   assert.equal(existsSync(elsewhere), false, 'the open followed the link and created its target')
   writeFileSync(elsewhere, 'mine\n')
-  assert.equal(appendLine(target, 'x\n'), false)
+  assert.equal(appendLine(target, 'x\n'), 'open failed: ELOOP')
   assert.equal(readFileSync(elsewhere, 'utf8'), 'mine\n')
 })
 
@@ -423,7 +424,7 @@ test('a hard link at the log path is refused and the other file left alone', (t)
   const other = join(state, 'other.txt')
   writeFileSync(other, 'mine\n', { mode: 0o600 })
   linkSync(other, target.file)
-  assert.equal(appendLine(target, 'x\n'), false)
+  assert.equal(appendLine(target, 'x\n'), 'log file: links')
   assert.equal(readFileSync(other, 'utf8'), 'mine\n')
 })
 
@@ -431,7 +432,7 @@ test('a directory at the log path is refused', (t) => {
   const { target } = stateTarget(t)
   makeLevels(target)
   mkdirSync(target.file)
-  assert.equal(appendLine(target, 'x\n'), false)
+  assert.equal(appendLine(target, 'x\n'), 'open failed: EISDIR')
 })
 
 test('a symlink at any level the appender creates is refused, and nothing is written through it', (t) => {
@@ -441,7 +442,7 @@ test('a symlink at any level the appender creates is refused, and nothing is wri
     const elsewhere = join(state, 'elsewhere')
     mkdirSync(join(elsewhere, ...target.levels.slice(index + 1)), { recursive: true, mode: 0o700 })
     symlinkSync(elsewhere, join(parent, target.levels[index]))
-    assert.equal(appendLine(target, 'x\n'), false, `level ${target.levels[index]}`)
+    assert.equal(appendLine(target, 'x\n'), 'log directory: not a directory', `level ${target.levels[index]}`)
     assert.equal(existsSync(join(elsewhere, ...target.levels.slice(index + 1), '2026-12.jsonl')), false)
   }
 })
@@ -452,9 +453,12 @@ test('a log directory, or a level above it, that another user can write to is re
     makeLevels(target)
     const dir = join(target.base, ...target.levels.slice(0, index + 1))
     chmodSync(dir, bits)
-    assert.equal(appendLine(target, 'x\n'), false, `${target.levels[index]} at ${bits.toString(8)}`)
+    assert.equal(appendLine(target, 'x\n'), 'log directory: writable by others', `${target.levels[index]} at ${bits.toString(8)}`)
     assert.equal(existsSync(target.file), false)
   }
+  const { target } = stateTarget(t)
+  chmodSync(target.base, 0o770)
+  assert.equal(appendLine(target, 'x\n'), 'base directory: writable by others')
 })
 
 test('an XDG_STATE_HOME that is unusable drops the line', (t) => {
@@ -465,26 +469,39 @@ test('an XDG_STATE_HOME that is unusable drops the line', (t) => {
   const shared = join(base, 'shared')
   mkdirSync(shared)
   chmodSync(shared, 0o1777)
-  assert.equal(appendLine(target(shared), 'x\n'), false, 'writable by others')
+  assert.equal(appendLine(target(shared), 'x\n'), 'base directory: writable by others')
   assert.deepEqual(readdirSync(shared), [])
 
   writeFileSync(join(base, 'file'), '')
-  assert.equal(appendLine(target(join(base, 'file')), 'x\n'), false, 'a regular file')
-  assert.equal(appendLine(target(join(base, 'file', 'below')), 'x\n'), false, 'below a regular file')
+  assert.match(appendLine(target(join(base, 'file')), 'x\n'), /^mkdir failed: E[A-Z]+$/, 'a regular file')
+  assert.match(appendLine(target(join(base, 'file', 'below')), 'x\n'), /^mkdir failed: E[A-Z]+$/, 'below a regular file')
 
   const locked = join(base, 'locked')
   mkdirSync(locked, { mode: 0o500 })
-  assert.equal(appendLine(target(join(locked, 'state')), 'x\n'), false, 'not creatable')
+  assert.equal(appendLine(target(join(locked, 'state')), 'x\n'), 'mkdir failed: EACCES', 'not creatable')
 
   execFileSync('mkfifo', [join(base, 'fifo')])
-  assert.equal(appendInChild(target(join(base, 'fifo'))).ok, false, 'a FIFO')
+  assert.match(appendInChild(target(join(base, 'fifo'))).problem, /^mkdir failed: E[A-Z]+$/, 'a FIFO')
 })
 
-test('appendLine never throws on a bad target or text', () => {
-  for (const target of [null, undefined, {}, { base: 1 }, { base: '/', levels: 'x', file: '/x' }, { base: '/', levels: [], file: '' }]) {
-    assert.equal(appendLine(target, 'x\n'), false)
+test('appendLine never throws on a bad target or text, and says what was wrong', () => {
+  for (const target of [null, undefined, {}, { base: 1 }, { base: '/', levels: [], file: '' }]) {
+    assert.equal(appendLine(target, 'x\n'), 'no target')
   }
-  assert.equal(appendLine({ base: tmpdir(), levels: [], file: join(tmpdir(), 'never.jsonl') }, 42), false)
+  assert.equal(appendLine({ base: '/', levels: 'x', file: '/x' }, 'x\n'), 'bad levels')
+  assert.equal(appendLine({ base: tmpdir(), levels: ['..'], file: join(tmpdir(), 'never.jsonl') }, 'x\n'), 'bad levels')
+  assert.equal(appendLine({ base: tmpdir(), levels: [], file: join(tmpdir(), 'never.jsonl') }, 42), 'text is not a string')
+})
+
+test('a reason never holds the text or the path', (t) => {
+  const { state, target } = stateTarget(t)
+  makeLevels(target)
+  mkdirSync(target.file)
+  const secret = '{"secret":"do-not-echo"}\n'
+  const problem = appendLine(target, secret)
+  assert.equal(typeof problem, 'string')
+  assert.ok(!problem.includes('do-not-echo') && !problem.includes(state), problem)
+  assert.match(problem, /^[a-z][a-z .:-]*(: E[A-Z0-9]+)?$/)
 })
 
 test('directoryProblem and fileProblem name what is wrong, owner included', (t) => {
@@ -517,7 +534,7 @@ test('8 processes appending 500 lines of 1 to 4 KB each to one file leave every 
       const size = 1024 + ((n * 7919 + writer * 104729) % 3000)
       const head = JSON.stringify({ writer, n, pad: '' })
       const line = head.slice(0, -2) + 'x'.repeat(size - head.length) + '"}\\n'
-      if (!appendLine(target, line)) failed++
+      if (appendLine(target, line) !== null) failed++
     }
     process.stdout.write(String(failed))
   `
@@ -586,8 +603,8 @@ test('an entry that cannot be written as JSON gives no line, and appendDecisionL
   assert.equal(formatDecisionLine('text'), null)
   assert.equal(formatDecisionLine(null), null)
   const { target } = stateTarget(t)
-  assert.equal(appendDecisionLine(target, circular), false)
+  assert.equal(appendDecisionLine(target, circular), 'entry is not JSON')
   assert.equal(existsSync(target.file), false)
-  assert.equal(appendDecisionLine(target, ENTRY), true)
+  assert.equal(appendDecisionLine(target, ENTRY), null)
   assert.deepEqual(JSON.parse(readFileSync(target.file, 'utf8')), ENTRY)
 })
