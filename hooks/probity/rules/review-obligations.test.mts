@@ -47,9 +47,6 @@ const invalid: [string, Partial<ReviewedExemption>][] = [
   ['an empty check', { check: ' ' }],
   ['an empty reason', { reason: '' }],
   ['a reviewWith that is not a persona name', { reviewWith: 'Code Reviewer' }],
-  // Issue #287: the check is printed in probity-review-route's agent|why line.
-  ['a check holding a |', { check: 'renders | only' }],
-  ['a check holding a line break', { check: 'renders\nonly' }],
 ]
 for (const [name, override] of invalid) {
   test(`should reject an exemption with ${name}`, () => {
@@ -57,12 +54,15 @@ for (const [name, override] of invalid) {
   })
 }
 
-test('should name the obligation and the field when a check would break the agent|why output', () => {
-  assert.throws(
-    () => splitReviewedGlobs(['src/**', { ...THIN, check: 'a | b' }]),
-    /^Error: Invalid review obligation "thin-rendering": check "a \| b" holds a \| or a line break/,
-  )
-})
+// Issue #287: the check is display text, printed in probity-review-route's
+// agent|why line. It no longer stops the config from loading; that
+// command refuses it instead (rules/review-router.test.mts).
+for (const check of ['renders | only', 'renders\nonly', 'renders\u2028only']) {
+  test(`should accept a check of ${JSON.stringify(check)} when the config loads`, () => {
+    const split = splitReviewedGlobs(['src/**', { ...THIN, check }])
+    assert.equal(split.obligations[0]!.check, check)
+  })
+}
 
 test('should reject two obligations with the same id', () => {
   assert.throws(() => splitReviewedGlobs(['src/**', THIN, { ...THIN, glob: '!x/**' }]), /thin-rendering.*twice/)
