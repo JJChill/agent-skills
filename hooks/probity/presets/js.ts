@@ -97,7 +97,7 @@ export type JsPresetOptions = {
    *  layout this preset's template describes. Read only by
    *  `presetReviewRoutes`: no write-time rule uses it. Pass `[]` for no
    *  observability route. */
-  adapterGlobs?: Globs
+  adapterGlobs?: readonly string[]
   /** Field names whose comparison to a literal in a driving adapter is
    *  a domain decision (e.g. `['role', 'plan']`). OFF by default —
    *  `status === 'loading'` is ordinary view state, so only your model
