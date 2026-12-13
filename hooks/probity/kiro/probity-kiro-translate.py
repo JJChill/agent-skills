@@ -52,7 +52,9 @@ piped payload on stdin, silently producing empty output = allow):
           judge event in ms from the hook's start. $PROBITY_KIRO_STAGES
           ("name=epoch-seconds ...", from the shim) adds when each step
           before CMD finished. Kiro keeps no hook output, so this is the
-          only record of why a call was blocked.
+          only record of why a call was blocked. A log path that isn't a
+          plain file of this user's, in a directory only this user can
+          write, is not written, and the run says so on stderr (#268).
 
   install Read a claude-code payload JSON on stdin; exit 0 when it is a
           shell command that only installs packages (`npm ci`, `npm
@@ -61,6 +63,7 @@ piped payload on stdin, silently producing empty output = allow):
           the session can recover (issue #90).
 """
 import glob
+import errno
 import json
 import math
 import os
@@ -331,9 +334,9 @@ def cmd_transcript_path():
 DEFAULT_TIMEOUT_S = 55
 # kiro-cli 3.x lets a call through once its hook has run 60 s. Past the
 # deadline the shim still sends SIGTERM, waits up to 1 s, sends SIGKILL,
-# then reads the judge events and writes the log and the block reason, so
-# the block can land a second or two after the deadline. 57 keeps that
-# inside 60 s with a little margin for a loaded machine.
+# then reads the judge events and writes the log (at most 0.5 s) and the
+# block reason, so the block can land a second or two after the deadline.
+# 57 keeps that inside 60 s with a little margin for a loaded machine.
 MAX_TIMEOUT_S = 57
 
 
@@ -366,10 +369,16 @@ LOG_REASON_LIMIT = 500
 
 
 def read_events(path):
-    """The judge events Probity appended to $PROBITY_JUDGE_STATUS (JSONL)."""
+    """The judge events Probity appended to $PROBITY_JUDGE_STATUS (JSONL).
+    Read after Probity's deadline, so a named pipe swapped in at the path
+    is opened without blocking and, like anything but a plain file, not
+    read (#268)."""
     events = []
     try:
-        with open(path) as f:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd) as f:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return events
             for line in f:
                 try:
                     event = json.loads(line)
@@ -429,31 +438,126 @@ def log_path():
     return configured or os.path.join(tempfile.gettempdir(), "probity-kiro-judge", "shim-log.jsonl")
 
 
-def write_log(path, record):
-    """Appends one line; a log that can't be written only loses the record.
-    The default directory sits in the shared temp directory, so it is
-    created private (0700), used only when it is a real directory this user
-    owns (lstat), and the log file is never opened through a symlink (#216)."""
-    if not path:
-        return
+# The log is written after Probity's deadline, so nothing else bounds it.
+LOG_WRITE_LIMIT_S = 0.5
+
+
+class _LogTimeout(Exception):
+    pass
+
+
+def _log_timeout(signum, frame):
+    raise _LogTimeout()
+
+
+def _directory_problem(info):
+    """Why a log directory can't be used, or None. The agent being judged
+    runs as this user, so ownership alone doesn't keep it out; a group- or
+    world-writable one (/tmp itself, sticky or not) lets others in too."""
+    if stat.S_ISLNK(info.st_mode):
+        return "its directory is a symlink"
+    if not stat.S_ISDIR(info.st_mode):
+        return "its directory is not a directory"
+    if info.st_uid != os.getuid():
+        return "its directory belongs to another user"
+    if info.st_mode & 0o022:
+        return f"its directory is group- or world-writable (mode {stat.S_IMODE(info.st_mode):o})"
+    return None
+
+
+def _file_problem(info):
+    """Why a log file can't be written, or None: only a plain file of this
+    user's with one name is, so a named pipe, a device or a hard link to
+    another file is never written through."""
+    if not stat.S_ISREG(info.st_mode):
+        return "it is not a regular file"
+    if info.st_uid != os.getuid():
+        return "it belongs to another user"
+    if info.st_nlink != 1:
+        return f"it has {info.st_nlink} links"
+    return None
+
+
+def _append_log(path, line):
+    directory = os.path.dirname(path) or "."
+    name = os.path.basename(path)
     try:
-        directory = os.path.dirname(path) or "."
         os.makedirs(directory, mode=0o700, exist_ok=True)
-        info = os.lstat(directory)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
-            return
+    except FileExistsError:
+        pass  # Not a directory: the checks below say so.
+    problem = _directory_problem(os.lstat(directory))
+    if problem:
+        return problem
+    dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        # Checked again on what was opened, so a directory swapped in after
+        # the lstat isn't used; the file is then reached through this one.
+        problem = _directory_problem(os.fstat(dir_fd))
+        if problem:
+            return problem
         try:
-            if os.path.getsize(path) > LOG_LIMIT:
-                os.replace(path, path + ".1")
-        except OSError:
-            pass
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            current = os.lstat(name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            current = None
+        # A rename replaces whatever is at .1 without opening it, so a
+        # symlink, hard link or FIFO there is neither followed nor blocks.
+        if current and current.st_size > LOG_LIMIT and not _file_problem(current):
+            os.replace(name, name + ".1", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        # O_NONBLOCK: a FIFO with no reader fails at once (ENXIO).
+        fd = os.open(name, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     0o600, dir_fd=dir_fd)
         try:
-            os.write(fd, (json.dumps(record) + "\n").encode())
+            problem = _file_problem(os.fstat(fd))
+            if problem:
+                return problem
+            os.write(fd, line)
         finally:
             os.close(fd)
-    except OSError:
-        pass
+    finally:
+        os.close(dir_fd)
+    return None
+
+
+def write_log(path, record):
+    """Appends one line; a log that can't be written only loses the record,
+    and says so on stderr (#268). The default directory sits in the shared
+    temp directory, so it is created private (0700). The log is written
+    only in a real directory this user owns that no one else can write to,
+    only to a plain file of this user's with one link, and never through a
+    symlink (#216). The write runs under a 0.5 s timer, so nothing at the
+    log path can hold back the verdict: kiro-cli 3.x lets a call through
+    once its hook has run 60 s."""
+    if not path:
+        return
+    problem = None
+    timed = hasattr(signal, "setitimer")
+    previous = signal.signal(signal.SIGALRM, _log_timeout) if timed else None
+    try:
+        try:
+            if timed:
+                signal.setitimer(signal.ITIMER_REAL, LOG_WRITE_LIMIT_S)
+            problem = _append_log(path, (json.dumps(record) + "\n").encode())
+        finally:
+            if timed:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+    except _LogTimeout:
+        problem = f"writing it took longer than {LOG_WRITE_LIMIT_S} s"
+    except OSError as error:
+        problem = f"{errno.errorcode.get(error.errno, 'error')}: {error.strerror}"
+    except Exception as error:
+        problem = type(error).__name__
+    finally:
+        if timed:
+            signal.signal(signal.SIGALRM, previous if previous is not None else signal.SIG_DFL)
+    if problem:
+        # Never the record itself: it holds the call's tool input. Said on
+        # every call: Kiro shows hook output only to the model, on a block.
+        try:
+            sys.stderr.write(f"Probity: the Kiro shim did not write this call to its log {path}: "
+                             f"{problem}.\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
 
 
 def deny_reason(out):
@@ -530,8 +634,10 @@ def _run(argv):
     process = None
     try:
         record["probityStartMs"] = ms(time.time())
+        # Probity's stderr is dropped, as the shim always did; the run
+        # step's own stderr (a dropped log record) reaches Kiro.
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   start_new_session=True, env=env)
+                                   stderr=subprocess.DEVNULL, start_new_session=True, env=env)
         try:
             limit = max(0.0, started + seconds - time.time()) if seconds > 0 else None
             out, _ = process.communicate(data, timeout=limit)

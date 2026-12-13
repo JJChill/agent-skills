@@ -1,20 +1,34 @@
 #!/usr/bin/env python3
-"""The Kiro shim's log can't be redirected through another user's files (#216).
+"""The Kiro shim's log can't be redirected through another user's files
+(#216), and can't stall or redirect the verdict (#268).
 
 Run: python3 hooks/probity/kiro/probity-kiro-log.test.py
 
 The log lives in <tmpdir>/probity-kiro-judge, a shared directory on most
 systems. Another local user could create that directory first, or plant a
 symlink at it or at the log file, and have the shim append to a file of
-their choosing.
+their choosing. The agent being judged runs as the same user, so with a
+free-form shell it can put a named pipe, a hard link or a symlink at the
+log path. The shim writes the log after Probity's deadline has ended, and
+kiro-cli 3.x lets a call through once its hook has run 60 s, so a write
+that blocks turns a deny into an allow. Each case below runs the real
+`run` step with a stand-in Probity that denies, under a timeout of its
+own, so old code that blocks fails the suite instead of hanging it.
 """
 import importlib.util
+import json
+import os
 import pathlib
+import shutil
 import stat
+import subprocess
+import sys
 import tempfile
+import time
 
 _HERE = pathlib.Path(__file__).resolve().parent
-_spec = importlib.util.spec_from_file_location("kiro_translate", _HERE / "probity-kiro-translate.py")
+_TRANSLATE = _HERE / "probity-kiro-translate.py"
+_spec = importlib.util.spec_from_file_location("kiro_translate", _TRANSLATE)
 translate = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(translate)
 
@@ -29,19 +43,141 @@ def check(name, condition, detail=""):
             print(f"      {detail}")
 
 
+DENY = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                               "permissionDecisionReason": "judged"}}
+# Tool input the stderr notice must never repeat.
+SECRET = "SECRET-TOOL-INPUT"
+PAYLOAD = json.dumps({"tool_name": "Write", "cwd": "/nowhere",
+                      "tool_input": {"file_path": f"/nowhere/{SECRET}.kt", "content": SECRET}})
+DEADLINE_S = 5
+# Longer than the deadline, so a step that blocks shows up as a failure.
+RUN_LIMIT_S = DEADLINE_S + 5
+
+
+def run_step(log, stub):
+    """Runs the shim's `run` step on PAYLOAD with Probity replaced by `stub`.
+    Returns (finished inside the deadline, exit code, stdout, stderr)."""
+    env = dict(os.environ, PROBITY_KIRO_LOG=str(log), PROBITY_KIRO_HOOK_STARTED=str(time.time()))
+    started = time.time()
+    try:
+        res = subprocess.run([sys.executable, str(_TRANSLATE), "run", str(DEADLINE_S), sys.executable, str(stub)],
+                             input=PAYLOAD, capture_output=True, text=True, timeout=RUN_LIMIT_S, env=env)
+    except subprocess.TimeoutExpired as error:
+        return False, None, error.stdout or "", f"still running after {RUN_LIMIT_S} s"
+    return time.time() - started < DEADLINE_S, res.returncode, res.stdout, res.stderr
+
+
+def denied(result):
+    inside, code, out, _ = result
+    try:
+        verdict = json.loads(out)
+    except ValueError:
+        verdict = None
+    return inside and code == 0 and verdict == DENY
+
+
+def notice(result, log, words):
+    """One stderr line that names the log and the reason, and no tool input."""
+    err = result[3]
+    lines = [line for line in err.splitlines() if line.strip()]
+    return (len(lines) == 1 and str(log) in lines[0] and words in lines[0] and SECRET not in err)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     base = pathlib.Path(tmp).resolve()
+    stub = base / "probity-stub.py"
+    stub.write_text(f"import sys\nsys.stdin.read()\nsys.stdout.write({json.dumps(json.dumps(DENY))})\n")
+
     log_dir = base / "probity-kiro-judge"
     translate.write_log(str(log_dir / "shim-log.jsonl"), {"outcome": "allow"})
     check("write_log creates the log directory with mode 0700",
           log_dir.is_dir() and stat.S_IMODE(log_dir.stat().st_mode) == 0o700, oct(log_dir.stat().st_mode))
     check("...and writes the record", (log_dir / "shim-log.jsonl").read_text().strip() == '{"outcome": "allow"}')
 
+    result = run_step(log_dir / "shim-log.jsonl", stub)
+    check("a plain log file: the deny comes back inside the deadline", denied(result), result)
+    check("...the record is appended", len((log_dir / "shim-log.jsonl").read_text().splitlines()) == 2)
+    check("...and nothing is said on stderr", result[3] == "", result[3])
+
+    # A named pipe with no reader: opening it for writing blocked for ever.
+    fifo_dir = base / "fifo"
+    fifo_dir.mkdir(mode=0o700)
+    fifo = fifo_dir / "shim-log.jsonl"
+    os.mkfifo(fifo)
+    result = run_step(fifo, stub)
+    check("a FIFO with no reader at the log path: the deny comes back inside the deadline", denied(result), result)
+    check("...and stderr says the log was not written, with the reason (ENXIO)",
+          notice(result, fifo, "ENXIO"), result[3])
+
+    # A named pipe with a reader: the open succeeds, so only the fstat check refuses it.
+    reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        result = run_step(fifo, stub)
+        try:
+            read = os.read(reader, 4096)
+        except BlockingIOError:
+            read = b""
+    finally:
+        os.close(reader)
+    check("a FIFO with a reader at the log path: the deny comes back inside the deadline", denied(result), result)
+    check("...nothing is written into the FIFO", read == b"", read)
+    check("...and stderr says it is not a regular file", notice(result, fifo, "not a regular file"), result[3])
+
+    # A hard link: O_NOFOLLOW stops symlinks only.
+    link_dir = base / "hardlink"
+    link_dir.mkdir(mode=0o700)
+    other = link_dir / "other.txt"
+    other.write_text("keep\n")
+    hard = link_dir / "shim-log.jsonl"
+    os.link(other, hard)
+    result = run_step(hard, stub)
+    check("a hard link at the log path: the deny comes back inside the deadline", denied(result), result)
+    check("...the linked file is unchanged", other.read_text() == "keep\n", other.read_text())
+    check("...and stderr says it has 2 links", notice(result, hard, "2 links"), result[3])
+
     elsewhere = base / "elsewhere"
     elsewhere.mkdir()
     (base / "linked-dir").symlink_to(elsewhere)
     translate.write_log(str(base / "linked-dir" / "shim-log.jsonl"), {"outcome": "allow"})
     check("write_log doesn't write through a symlinked log directory", not any(elsewhere.iterdir()))
+    result = run_step(base / "linked-dir" / "shim-log.jsonl", stub)
+    check("a symlinked log directory: the deny comes back inside the deadline", denied(result), result)
+    check("...nothing is written through it", not any(elsewhere.iterdir()), list(elsewhere.iterdir()))
+    check("...and stderr says the directory is a symlink",
+          notice(result, base / "linked-dir" / "shim-log.jsonl", "directory is a symlink"), result[3])
+
+    not_dir = base / "not-a-dir"
+    not_dir.write_text("keep\n")
+    result = run_step(not_dir / "shim-log.jsonl", stub)
+    check("a log directory that is a file: the deny comes back, and stderr says why",
+          denied(result) and notice(result, not_dir / "shim-log.jsonl", "not a directory"), result)
+
+    # Another member of the group could plant a file in it.
+    group_dir = base / "group-writable"
+    group_dir.mkdir()
+    group_dir.chmod(0o770)
+    result = run_step(group_dir / "shim-log.jsonl", stub)
+    check("a group-writable log directory: the deny comes back inside the deadline", denied(result), result)
+    check("...nothing is written", not any(group_dir.iterdir()), list(group_dir.iterdir()))
+    check("...and stderr says the directory is group- or world-writable",
+          notice(result, group_dir / "shim-log.jsonl", "group- or world-writable"), result[3])
+
+    # /tmp is world-writable with the sticky bit; the log refuses it too.
+    sticky_dir = base / "sticky"
+    sticky_dir.mkdir()
+    sticky_dir.chmod(0o1777)
+    result = run_step(sticky_dir / "shim-log.jsonl", stub)
+    check("a world-writable sticky directory such as /tmp is refused",
+          denied(result) and not any(sticky_dir.iterdir()) and notice(result, sticky_dir / "shim-log.jsonl", "world-writable"),
+          result)
+
+    # A project folder with the usual 0755 passes.
+    project_dir = base / "project"
+    project_dir.mkdir()
+    project_dir.chmod(0o755)
+    result = run_step(project_dir / "shim-log.jsonl", stub)
+    check("a log in a 0755 directory of this user's is written",
+          denied(result) and (project_dir / "shim-log.jsonl").exists() and result[3] == "", result)
 
     target = base / "target.txt"
     target.write_text("keep\n")
@@ -56,6 +192,111 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         translate.os.getuid = real_getuid
     check("write_log doesn't write into a log directory another user owns", not (log_dir / "other.jsonl").exists())
+
+    # Whatever else could hold the open or the write (a stalled
+    # filesystem), the write is cut off by its timer.
+    real_append = translate._append_log
+    translate._append_log = lambda path, line: time.sleep(5)
+    real_stderr = translate.sys.stderr
+    caught = translate.sys.stderr = __import__("io").StringIO()
+    try:
+        started = time.time()
+        translate.write_log(str(log_dir / "slow.jsonl"), {"outcome": "allow"})
+        took = time.time() - started
+    finally:
+        translate._append_log = real_append
+        translate.sys.stderr = real_stderr
+    check("a log write that stalls is cut off by its 0.5 s timer, and stderr says so",
+          took < 2 and "took longer than 0.5 s" in caught.getvalue(), (took, caught.getvalue()))
+
+    # Rotation renames the log to .1 past 5 MB. A rename replaces whatever
+    # is at .1 without opening it, and a log that isn't a plain file of
+    # ours is neither renamed nor written.
+    def big_log(directory):
+        directory.mkdir(mode=0o700)
+        log = directory / "shim-log.jsonl"
+        with open(log, "wb") as f:
+            f.truncate(translate.LOG_LIMIT + 1)
+        return log
+
+    for kind in ("symlink", "fifo", "hardlink"):
+        directory = base / f"rotate-{kind}"
+        log = big_log(directory)
+        kept = directory / "kept.txt"
+        kept.write_text("keep\n")
+        rotated = directory / "shim-log.jsonl.1"
+        if kind == "symlink":
+            rotated.symlink_to(kept)
+        elif kind == "fifo":
+            os.mkfifo(rotated)
+        else:
+            os.link(kept, rotated)
+        result = run_step(log, stub)
+        check(f"rotation onto a {kind} at .1: the deny comes back inside the deadline", denied(result), result)
+        check("...the file it pointed at is unchanged, the old log is .1, and a new log has the record",
+              kept.read_text() == "keep\n" and stat.S_ISREG(os.lstat(rotated).st_mode)
+              and os.path.getsize(rotated) == translate.LOG_LIMIT + 1
+              and len(log.read_text().splitlines()) == 1, (kept.read_text(), result[3]))
+
+    directory = base / "rotate-linked-log"
+    directory.mkdir(mode=0o700)
+    big = directory / "big.txt"
+    with open(big, "wb") as f:
+        f.truncate(translate.LOG_LIMIT + 1)
+    log = directory / "shim-log.jsonl"
+    os.link(big, log)
+    result = run_step(log, stub)
+    check("a log past 5 MB that is a hard link is neither renamed nor written",
+          denied(result) and not (directory / "shim-log.jsonl.1").exists()
+          and os.path.getsize(big) == translate.LOG_LIMIT + 1 and notice(result, log, "2 links"), result)
+
+    # The judges' status file: read after Probity ends, so outside the deadline too.
+    status = base / "status-fifo"
+    os.mkfifo(status)
+    try:
+        res = subprocess.run([sys.executable, "-c",
+                              "import importlib.util, sys\n"
+                              f"spec = importlib.util.spec_from_file_location('t', {str(_TRANSLATE)!r})\n"
+                              "t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t)\n"
+                              f"print(t.read_events({str(status)!r}))\n"],
+                             capture_output=True, text=True, timeout=RUN_LIMIT_S)
+        events_ok = res.returncode == 0 and res.stdout.strip() == "[]"
+        detail = (res.stdout, res.stderr)
+    except subprocess.TimeoutExpired:
+        events_ok, detail = False, f"still running after {RUN_LIMIT_S} s"
+    check("a FIFO at the judges' status file is read as no events, without blocking", events_ok, detail)
+
+    # The shim passes the notice on: on a block, Kiro returns stderr to the
+    # model, which is the one reader of hook output. Probity's own stderr
+    # stays out of it.
+    project = base / "shim-project"
+    hooks = project / ".kiro" / "hooks"
+    hooks.mkdir(parents=True)
+    for name in ("probity-kiro.sh", "probity-kiro-translate.py", "kiro-transcript-to-claude.py"):
+        shutil.copy(_HERE / name, hooks / name)
+    bin_dir = project / "node_modules" / ".bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "probity-claude").write_text(
+        "#!/bin/sh\ncat >/dev/null\necho PROBITY-STDERR-NOISE >&2\n"
+        f"printf '%s' '{json.dumps(DENY)}'\n")
+    (bin_dir / "probity-claude").chmod(0o755)
+    event = {"hook_event_name": "PreToolUse", "cwd": str(project), "tool_name": "fs_write",
+             "tool_input": {"path": str(project / f"{SECRET}.kt"), "text": SECRET}}
+    shim_log = group_dir / "shim-log.jsonl"
+    env = {k: v for k, v in os.environ.items() if k not in ("KIRO_SESSION_ID", "NODE_PATH")}
+    env.update(HOME=str(base / "home"), PROBITY_KIRO_LOG=str(shim_log))
+    try:
+        res = subprocess.run(["bash", str(hooks / "probity-kiro.sh")], input=json.dumps(event),
+                             capture_output=True, text=True, timeout=60, env=env)
+        detail = (res.returncode, res.stderr)
+        shim_ok = (res.returncode == 2 and "judged" in res.stderr and str(shim_log) in res.stderr
+                   and "group- or world-writable" in res.stderr)
+        noise_ok = "PROBITY-STDERR-NOISE" not in res.stderr
+    except subprocess.TimeoutExpired:
+        shim_ok = noise_ok = False
+        detail = "still running after 60 s"
+    check("the shim blocks and passes the dropped-record notice on to Kiro's stderr", shim_ok, detail)
+    check("...but not Probity's own stderr", noise_ok, detail)
 
 if failures:
     raise SystemExit(f"{len(failures)} check(s) failed")
