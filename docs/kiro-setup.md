@@ -292,7 +292,8 @@ log, and drops the record, when:
   another user, or has more than one link. The shim opens it without
   following a symlink and without waiting for a named pipe's reader, and
   stops the write after 0.5 s. Rotation renames the log only when it
-  passes the same checks.
+  passes the same checks. A rename that fails (a directory at `.1`) is
+  reported on stderr, and the record is still appended.
 
 When it drops a record, the shim says so on stderr, with the log's path
 and the reason (never the call's input). Kiro shows that to the model when

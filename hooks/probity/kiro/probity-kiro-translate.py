@@ -519,6 +519,10 @@ def _file_problem(info):
     return None
 
 
+def _os_problem(error):
+    return f"{errno.errorcode.get(error.errno, 'error')}: {error.strerror}"
+
+
 def _append_log(path, line):
     directory = os.path.dirname(path) or "."
     name = os.path.basename(path)
@@ -528,35 +532,41 @@ def _append_log(path, line):
         pass  # Not a directory: the checks below say so.
     problem = _directory_problem(os.lstat(directory))
     if problem:
-        return problem
+        return problem, None
     dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         # Checked again on what was opened, so a directory swapped in after
         # the lstat isn't used; the file is then reached through this one.
         problem = _directory_problem(os.fstat(dir_fd))
         if problem:
-            return problem
+            return problem, None
         try:
             current = os.lstat(name, dir_fd=dir_fd)
         except FileNotFoundError:
             current = None
         # A rename replaces whatever is at .1 without opening it, so a
         # symlink, hard link or FIFO there is neither followed nor blocks.
+        # One that fails (a directory at .1) loses the rotation, not the
+        # record.
+        rotation = None
         if current and current.st_size > LOG_LIMIT and not _file_problem(current):
-            os.replace(name, name + ".1", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            try:
+                os.replace(name, name + ".1", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except OSError as error:
+                rotation = _os_problem(error)
         # O_NONBLOCK: a FIFO with no reader fails at once (ENXIO).
         fd = os.open(name, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
                      0o600, dir_fd=dir_fd)
         try:
             problem = _file_problem(os.fstat(fd))
             if problem:
-                return problem
+                return problem, None
             os.write(fd, line)
         finally:
             os.close(fd)
     finally:
         os.close(dir_fd)
-    return None
+    return None, rotation
 
 
 def write_log(path, record):
@@ -570,24 +580,29 @@ def write_log(path, record):
     once its hook has run 60 s."""
     if not path:
         return
-    problem = None
+    problem = rotation = None
     try:
-        problem = _bounded(LOG_WRITE_LIMIT_S, _append_log, path, (json.dumps(record) + "\n").encode())
+        problem, rotation = _bounded(LOG_WRITE_LIMIT_S, _append_log, path, (json.dumps(record) + "\n").encode())
     except _Overrun:
         problem = f"writing it took longer than {LOG_WRITE_LIMIT_S} s"
     except OSError as error:
-        problem = f"{errno.errorcode.get(error.errno, 'error')}: {error.strerror}"
+        problem = _os_problem(error)
     except Exception as error:
         problem = type(error).__name__
+    # Never the record itself: it holds the call's tool input. Said on
+    # every call: Kiro shows hook output only to the model, on a block.
     if problem:
-        # Never the record itself: it holds the call's tool input. Said on
-        # every call: Kiro shows hook output only to the model, on a block.
-        try:
-            sys.stderr.write(f"Probity: the Kiro shim did not write this call to its log {path}: "
-                             f"{problem}.\n")
-            sys.stderr.flush()
-        except Exception:
-            pass
+        notice = f"Probity: the Kiro shim did not write this call to its log {path}: {problem}.\n"
+    elif rotation:
+        notice = (f"Probity: the Kiro shim could not rotate its log {path} to .1 ({rotation}), "
+                  "so it keeps growing; this call was still written.\n")
+    else:
+        return
+    try:
+        sys.stderr.write(notice)
+        sys.stderr.flush()
+    except Exception:
+        pass
 
 
 def deny_reason(out):
