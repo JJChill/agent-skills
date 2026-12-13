@@ -54,11 +54,14 @@ DEADLINE_S = 5
 RUN_LIMIT_S = DEADLINE_S + 5
 
 
-def run_step(log, stub, deadline=DEADLINE_S, within=None):
-    """Runs the shim's `run` step on PAYLOAD with Probity replaced by `stub`.
+def run_step(log, stub, deadline=DEADLINE_S, within=None, env_extra=None):
+    """Runs the shim's `run` step on PAYLOAD with Probity replaced by `stub`
+    (and the default log when `log` is None).
     Returns (finished inside `within` seconds, by default the deadline,
     exit code, stdout, stderr)."""
-    env = dict(os.environ, PROBITY_KIRO_LOG=str(log), PROBITY_KIRO_HOOK_STARTED=str(time.time()))
+    env = dict(os.environ, PROBITY_KIRO_LOG=str(log), PROBITY_KIRO_HOOK_STARTED=str(time.time()), **(env_extra or {}))
+    if log is None:
+        del env["PROBITY_KIRO_LOG"]
     started = time.time()
     try:
         res = subprocess.run([sys.executable, str(_TRANSLATE), "run", str(deadline), sys.executable, str(stub)],
@@ -162,6 +165,32 @@ with tempfile.TemporaryDirectory() as tmp:
     check("...nothing is written", not any(group_dir.iterdir()), list(group_dir.iterdir()))
     check("...and stderr says the directory is group- or world-writable",
           notice(result, group_dir / "shim-log.jsonl", "group- or world-writable"), result[3])
+    check("...and a directory chosen through PROBITY_KIRO_LOG keeps its mode",
+          stat.S_IMODE(group_dir.stat().st_mode) == 0o770, oct(group_dir.stat().st_mode))
+
+    # The default directory, left 0775 by an older kiroJudge under umask
+    # 002, is tightened to 0700 once it is known to be a real directory of
+    # this user's.
+    default_tmp = base / "default-tmp"
+    default_tmp.mkdir(mode=0o700)
+    default_dir = default_tmp / "probity-kiro-judge"
+    default_dir.mkdir()
+    default_dir.chmod(0o775)
+    result = run_step(None, stub, env_extra={"TMPDIR": str(default_tmp)})
+    check("a 0775 default log directory is tightened to 0700 and the record written",
+          denied(result) and stat.S_IMODE(default_dir.stat().st_mode) == 0o700 and result[3] == ""
+          and len((default_dir / "shim-log.jsonl").read_text().splitlines()) == 1,
+          (oct(default_dir.stat().st_mode), result))
+    default_link_tmp = base / "default-link-tmp"
+    default_link_tmp.mkdir(mode=0o700)
+    linked_target = base / "default-link-target"
+    linked_target.mkdir()
+    linked_target.chmod(0o775)
+    (default_link_tmp / "probity-kiro-judge").symlink_to(linked_target)
+    result = run_step(None, stub, env_extra={"TMPDIR": str(default_link_tmp)})
+    check("...but a symlink at the default directory is refused and its target left as it was",
+          denied(result) and stat.S_IMODE(linked_target.stat().st_mode) == 0o775 and not any(linked_target.iterdir())
+          and "directory is a symlink" in result[3], (oct(linked_target.stat().st_mode), result))
 
     # /tmp is world-writable with the sticky bit; the log refuses it too.
     sticky_dir = base / "sticky"
@@ -281,7 +310,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # Whatever else could hold the open or the write (a stalled
     # filesystem), the write is cut off by its timer.
     real_append = translate._append_log
-    translate._append_log = lambda path, line: time.sleep(5)
+    translate._append_log = lambda *args: time.sleep(5)
     real_stderr = translate.sys.stderr
     caught = translate.sys.stderr = __import__("io").StringIO()
     try:

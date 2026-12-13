@@ -491,17 +491,18 @@ def log_path():
     return configured or os.path.join(tempfile.gettempdir(), "probity-kiro-judge", "shim-log.jsonl")
 
 
-def _directory_problem(info):
+def _directory_problem(info, mode=True):
     """Why a log directory can't be used, or None. The agent being judged
     runs as this user, so ownership alone doesn't keep it out; a group- or
-    world-writable one (/tmp itself, sticky or not) lets others in too."""
+    world-writable one (/tmp itself, sticky or not) lets others in too.
+    `mode=False` leaves out the last check."""
     if stat.S_ISLNK(info.st_mode):
         return "its directory is a symlink"
     if not stat.S_ISDIR(info.st_mode):
         return "its directory is not a directory"
     if info.st_uid != os.getuid():
         return "its directory belongs to another user"
-    if info.st_mode & 0o022:
+    if mode and info.st_mode & 0o022:
         return f"its directory is group- or world-writable (mode {stat.S_IMODE(info.st_mode):o})"
     return None
 
@@ -523,21 +524,32 @@ def _os_problem(error):
     return f"{errno.errorcode.get(error.errno, 'error')}: {error.strerror}"
 
 
-def _append_log(path, line):
+def _append_log(path, line, tighten=False):
     directory = os.path.dirname(path) or "."
     name = os.path.basename(path)
     try:
         os.makedirs(directory, mode=0o700, exist_ok=True)
     except FileExistsError:
         pass  # Not a directory: the checks below say so.
-    problem = _directory_problem(os.lstat(directory))
+    problem = _directory_problem(os.lstat(directory), mode=not tighten)
     if problem:
         return problem, None
     dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         # Checked again on what was opened, so a directory swapped in after
         # the lstat isn't used; the file is then reached through this one.
-        problem = _directory_problem(os.fstat(dir_fd))
+        info = os.fstat(dir_fd)
+        problem = _directory_problem(info, mode=False)
+        if problem:
+            return problem, None
+        # The default directory, which an older kiroJudge created with the
+        # umask's mode (0775 under umask 002), is made private once it is
+        # known to be a real directory of this user's. A directory chosen
+        # through $PROBITY_KIRO_LOG is never changed.
+        if tighten and stat.S_IMODE(info.st_mode) != 0o700:
+            os.fchmod(dir_fd, 0o700)
+            info = os.fstat(dir_fd)
+        problem = _directory_problem(info)
         if problem:
             return problem, None
         try:
@@ -577,12 +589,15 @@ def write_log(path, record):
     only to a plain file of this user's with one link, and never through a
     symlink (#216). The write runs under a 0.5 s timer, so nothing at the
     log path can hold back the verdict: kiro-cli 3.x lets a call through
-    once its hook has run 60 s."""
+    once its hook has run 60 s. The default directory, and only that one,
+    is tightened to 0700 when it is a real directory of this user's."""
     if not path:
         return
+    tighten = not os.environ.get("PROBITY_KIRO_LOG") and path == log_path()
     problem = rotation = None
     try:
-        problem, rotation = _bounded(LOG_WRITE_LIMIT_S, _append_log, path, (json.dumps(record) + "\n").encode())
+        problem, rotation = _bounded(LOG_WRITE_LIMIT_S, _append_log, path, (json.dumps(record) + "\n").encode(),
+                                     tighten)
     except _Overrun:
         problem = f"writing it took longer than {LOG_WRITE_LIMIT_S} s"
     except OSError as error:
