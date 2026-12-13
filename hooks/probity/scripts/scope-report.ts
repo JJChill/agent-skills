@@ -374,7 +374,7 @@ if (resourceOnlyPreset) {
     `REVIEW ROUTING: the ${resourceOnlyPreset} preset's design-conformance-reviewer route covers visual resources only, ` +
       "so a change to a screen's source is never routed to design review. In the options passed to presetReviewRoutes, " +
       'set designReviewGlobs to your UI source folders (or drivingAdapterGlobs, which also holds them to the ' +
-      'thin-adapter rules); see docs/options.md, "Review routing".',
+      'thin-adapter rules), or set designReviewGlobs: [] if the project has no UI source; see docs/options.md, "Review routing".',
   )
 }
 

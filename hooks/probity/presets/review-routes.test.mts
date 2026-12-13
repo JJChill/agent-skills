@@ -123,6 +123,15 @@ test('should name the mobile presets whose design route covers resources only', 
   assert.equal(resourceOnlyDesignPreset([]), undefined)
 })
 
+test('should not name a mobile preset whose designReviewGlobs is an explicit [] (no UI source)', () => {
+  for (const preset of ['kotlin', 'kmp', 'swift'] as const) {
+    const routes = presetReviewRoutes(preset, { designReviewGlobs: [] })
+    assert.equal(resourceOnlyDesignPreset(routes), undefined, preset)
+    assert.equal(resourceOnlyDesignPreset(routes.map((route) => ({ ...route }))), undefined, `${preset}, route copied with spread`)
+    assert.equal(resourceOnlyDesignPreset(presetReviewRoutes(preset, { drivingAdapterGlobs: [] })), preset, `${preset}, drivingAdapterGlobs [] alone`)
+  }
+})
+
 test('should compose with a project\'s own routes', () => {
   const own: ReviewRoute = { agent: 'agent-skills:security-auditor', why: 'secrets', added: /password/ }
   const config: ReviewConfig = { routes: [...presetReviewRoutes('kotlin'), own], fallback: ['agent-skills:code-reviewer'] }
