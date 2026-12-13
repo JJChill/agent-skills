@@ -287,7 +287,10 @@ log, and drops the record, when:
   user, or is group- or world-writable. That includes `/tmp` itself, which
   is world-writable with the sticky bit: put a custom log in a directory
   of your own, such as one under the project with mode 755, or under
-  `<tmpdir>/probity-kiro-judge` (created with mode 700).
+  `<tmpdir>/probity-kiro-judge` (created with mode 700). The shim makes the
+  default `<tmpdir>/probity-kiro-judge` 0700 when an older version left it
+  group-writable; it never changes a directory you chose through
+  `PROBITY_KIRO_LOG`.
 - **the file** is not a regular file (a named pipe, a device), belongs to
   another user, or has more than one link. The shim opens it without
   following a symlink and without waiting for a named pipe's reader, and
