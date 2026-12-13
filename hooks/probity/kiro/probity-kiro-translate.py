@@ -334,8 +334,9 @@ def cmd_transcript_path():
 DEFAULT_TIMEOUT_S = 55
 # kiro-cli 3.x lets a call through once its hook has run 60 s. Past the
 # deadline the shim still sends SIGTERM, waits up to 1 s, sends SIGKILL,
-# then reads the judge events and writes the log (at most 0.5 s) and the
-# block reason, so the block can land a second or two after the deadline.
+# then reads the judge events (at most 0.5 s), writes the log (at most
+# 0.5 s) and the block reason, so the block can land a second or two after
+# the deadline.
 # 57 keeps that inside 60 s with a little margin for a loaded machine.
 MAX_TIMEOUT_S = 57
 
@@ -366,34 +367,86 @@ def cmd_deadline():
 
 LOG_LIMIT = 5 * 1024 * 1024
 LOG_REASON_LIMIT = 500
+# The real status file holds a few dozen events, a few kilobytes.
+STATUS_READ_LIMIT = 1024 * 1024
+# The status file and the log are handled after Probity's deadline, so
+# nothing else bounds them.
+STATUS_READ_LIMIT_S = 0.5
+LOG_WRITE_LIMIT_S = 0.5
 
 
-def read_events(path):
+class _Overrun(Exception):
+    pass
+
+
+def _overrun(signum, frame):
+    raise _Overrun()
+
+
+def _bounded(seconds, fn, *args):
+    """fn(*args), raising _Overrun once it has run `seconds`."""
+    if not hasattr(signal, "setitimer"):
+        return fn(*args)
+    previous = signal.signal(signal.SIGALRM, _overrun)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+        try:
+            return fn(*args)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    finally:
+        signal.signal(signal.SIGALRM, previous if previous is not None else signal.SIG_DFL)
+
+
+def _read_status(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return []
+        chunks, size = [], 0
+        while size < limit:
+            try:
+                chunk = os.read(fd, min(65536, limit - size))
+            except BlockingIOError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+    finally:
+        os.close(fd)
+    lines = b"".join(chunks).split(b"\n")
+    if size >= limit:
+        lines.pop()  # The cap may have cut through it.
+    events = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(event, dict):
+            continue
+        # JSON allows NaN and Infinity, which round() can't convert.
+        at = event.get("at")
+        if isinstance(event.get("judge"), str) and isinstance(at, (int, float)) \
+                and math.isfinite(at):
+            events.append(event)
+    return events
+
+
+def read_events(path, limit=STATUS_READ_LIMIT):
     """The judge events Probity appended to $PROBITY_JUDGE_STATUS (JSONL).
     Read after Probity's deadline, so a named pipe swapped in at the path
     is opened without blocking and, like anything but a plain file, not
-    read (#268)."""
-    events = []
+    read; at most `limit` bytes are read, within 0.5 s, so a large file
+    swapped in can't hold back the verdict either (#268). A file that
+    can't be read in time reads as no events."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-        with os.fdopen(fd) as f:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
-                return events
-            for line in f:
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                # JSON allows NaN and Infinity, which round() can't convert.
-                at = event.get("at")
-                if isinstance(event.get("judge"), str) and isinstance(at, (int, float)) \
-                        and math.isfinite(at):
-                    events.append(event)
-    except OSError:
-        pass
-    return events
+        return _bounded(STATUS_READ_LIMIT_S, _read_status, path, limit)
+    except (OSError, _Overrun):
+        return []
 
 
 def timeout_message(seconds, events, started, now, log_path=None):
@@ -436,18 +489,6 @@ def log_path():
     if configured == "off":
         return None
     return configured or os.path.join(tempfile.gettempdir(), "probity-kiro-judge", "shim-log.jsonl")
-
-
-# The log is written after Probity's deadline, so nothing else bounds it.
-LOG_WRITE_LIMIT_S = 0.5
-
-
-class _LogTimeout(Exception):
-    pass
-
-
-def _log_timeout(signum, frame):
-    raise _LogTimeout()
 
 
 def _directory_problem(info):
@@ -530,25 +571,14 @@ def write_log(path, record):
     if not path:
         return
     problem = None
-    timed = hasattr(signal, "setitimer")
-    previous = signal.signal(signal.SIGALRM, _log_timeout) if timed else None
     try:
-        try:
-            if timed:
-                signal.setitimer(signal.ITIMER_REAL, LOG_WRITE_LIMIT_S)
-            problem = _append_log(path, (json.dumps(record) + "\n").encode())
-        finally:
-            if timed:
-                signal.setitimer(signal.ITIMER_REAL, 0)
-    except _LogTimeout:
+        problem = _bounded(LOG_WRITE_LIMIT_S, _append_log, path, (json.dumps(record) + "\n").encode())
+    except _Overrun:
         problem = f"writing it took longer than {LOG_WRITE_LIMIT_S} s"
     except OSError as error:
         problem = f"{errno.errorcode.get(error.errno, 'error')}: {error.strerror}"
     except Exception as error:
         problem = type(error).__name__
-    finally:
-        if timed:
-            signal.signal(signal.SIGALRM, previous if previous is not None else signal.SIG_DFL)
     if problem:
         # Never the record itself: it holds the call's tool input. Said on
         # every call: Kiro shows hook output only to the model, on a block.
