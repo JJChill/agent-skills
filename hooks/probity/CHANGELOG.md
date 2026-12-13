@@ -20,11 +20,11 @@
 - **Now:** all three copies of the command check for each of these and for the two new options above, and propose each edit on its own, applying none without the user's yes. For `designReviewGlobs` it asks the user where the screens live instead of guessing.
 - **Migration:** none.
 
-**Review config text that would break `probity-review-route`'s output is refused** ([#287](https://github.com/JJChill/agent-skills/issues/287)). The text output is one `agent|why` line per agent, so a `|` or a line break in a route's reason printed a corrupt line.
+**Review config text that would break `probity-review-route`'s output is refused** ([#287](https://github.com/JJChill/agent-skills/issues/287)). The text output is one `agent|why` line per agent, so a `|`, a line break or another control character in a route's reason printed a corrupt line.
 
 - **Before:** any text was accepted in a route's `why` and `agent`, in `always` and `fallback`, and in an obligation's `check`.
-- **Now:** `validateReviewConfig` refuses a `|`, a line feed or a carriage return in a route's `agent` or `why` and in an `always` or `fallback` agent, with a message naming the route or agent, raised when `requireReviewRecord` is built and when either CLI loads the config (exit 2). An obligation's `check` is refused the same way when its exemption is read, naming the obligation. Obligation ids and `reviewWith` were already limited to kebab-case names.
-- **Migration:** a config holding one of these characters in those fields no longer loads; replace the `|` (a comma or a semicolon prints fine) or join the lines.
+- **Now:** `validateReviewConfig` refuses a `|`, a control character (C0, DEL and C1, so tab, the line breaks, escape and U+0085) or U+2028/U+2029 in a route's `agent` and in an `always` or `fallback` agent, with a message naming the route or agent, raised when `requireReviewRecord` is built and when either CLI loads the config (exit 2): such a name can never match a record. A route's `why` and an obligation's `check` are display text: `probity-review-route` refuses them in its text output only (exit 2, naming the route or obligation), and `review-config` exports `textOutputProblems`, which makes that check. Obligation ids and `reviewWith` were already limited to kebab-case names.
+- **Migration:** a config with one of these characters in an agent name no longer loads; rename the agent. One with them in a `why` or a `check` still loads, and the merge gate, `probity-review-record` and `probity-review-route --format json` work as before; `probity-review-route`'s text output refuses it until the text is fixed (replace the `|` with a comma, or join the lines).
 
 **`probity-review-report` shows skips and their commonest reasons per reviewer** ([#287](https://github.com/JJChill/agent-skills/issues/287)). How often a reviewer is skipped, and why, is the signal that surfaced #264, and the report gave only the skip count.
 
