@@ -10,7 +10,7 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { LINE_CAP, appendDecisionLine, appendLine, decisionLogTarget, directoryProblem, fileProblem, formatDecisionLine, logFileName, repositoryKey } from './decision-log.mjs'
+import { LINE_CAP, appendDecisionLine, appendLine, decisionLogTarget, directoryProblem, fileProblem, formatDecisionLine, keyForPath, logFileName, repositoryKey } from './decision-log.mjs'
 
 const MODULE_URL = pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'decision-log.mjs')).href
 
@@ -183,6 +183,34 @@ test('a folder with no git is keyed by its own real path', (t) => {
   mkdirSync(odd)
   assert.match(repositoryKey(odd), /^a_b_c_-[0-9a-f]{8}$/)
   assert.match(repositoryKey(join(base, 'does-not-exist')), /^does-not-exist-[0-9a-f]{8}$/)
+})
+
+test('the key of a canonical path matches every vector the ports share', () => {
+  const { vectors } = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'decision-log-keys.json'), 'utf8'))
+  assert.ok(vectors.length >= 10)
+  for (const { note, path, git, key } of vectors) assert.equal(keyForPath(path, git), key, note)
+})
+
+test('the same repository named in another case gets one key', (t) => {
+  const base = scratch(t)
+  const project = repository(join(base, 'a'), 'same')
+  const other = join(base, 'a', 'SAME')
+  if (!existsSync(other)) return t.skip('this file system is case-sensitive, so the case of a path cannot differ for one folder')
+  assert.equal(repositoryKey(other), repositoryKey(project))
+  assert.match(repositoryKey(join(other, 'src')), /^same-[0-9a-f]{8}$/)
+  if (insideGit(base)) return
+  const plain = join(base, 'plain')
+  mkdirSync(plain)
+  assert.equal(repositoryKey(join(base, 'PLAIN')), repositoryKey(plain))
+})
+
+test('the same folder named in NFC and in NFD gets one key', (t) => {
+  const base = scratch(t)
+  const project = repository(base, 'caf\u00e9')
+  const decomposed = join(base, 'cafe\u0301')
+  if (!existsSync(decomposed)) return t.skip('this file system tells NFC and NFD names apart, so they name two folders')
+  assert.equal(repositoryKey(decomposed), repositoryKey(project))
+  assert.match(repositoryKey(decomposed), /^caf_-[0-9a-f]{8}$/)
 })
 
 test('a broken .git file still gives a key, without throwing', (t) => {

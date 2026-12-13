@@ -1,0 +1,19 @@
+{
+  "about": "Repository-key vectors for decision-log.mjs (issue #267). Each path is already canonical (a real path as realpath(3) gives it); git says whether it is a git common directory. The key is the label, a dash, and the first 8 hex digits of SHA-256 over the NFC form of the path in UTF-8. The Node tests and the Python port both check these.",
+  "vectors": [
+    { "note": "a main checkout: the folder holding .git", "path": "/home/u/src/project/.git", "git": true, "key": "project-0d7da718" },
+    { "note": "a bare repository: its own name without .git", "path": "/srv/git/shop.git", "git": true, "key": "shop-5bb895d6" },
+    { "note": "a bare clone in a dot folder: the folder holding it", "path": "/home/u/shop/.bare", "git": true, "key": "shop-208dcb45" },
+    { "note": "a submodule's git directory: its own name", "path": "/home/u/project/.git/modules/libs/lib", "git": true, "key": "lib-afd9d671" },
+    { "note": "leading dots are dropped from the label", "path": "/home/u/.config/.git", "git": true, "key": "config-6b05138c" },
+    { "note": "no git: the folder itself", "path": "/home/u/notes", "git": false, "key": "notes-33030342" },
+    { "note": "no git: .git is kept in the label", "path": "/home/u/proj.git", "git": false, "key": "proj.git-811c78e4" },
+    { "note": "space, colon and a non-ASCII letter each become _", "path": "/tmp/a b:c\u00e9", "git": false, "key": "a_b_c_-2d21c85a" },
+    { "note": "NFC", "path": "/home/u/caf\u00e9/.git", "git": true, "key": "caf_-ebb5c861" },
+    { "note": "NFD: the same key as the NFC spelling", "path": "/home/u/cafe\u0301/.git", "git": true, "key": "caf_-ebb5c861" },
+    { "note": "one code point outside the BMP is one _", "path": "/home/u/x\ud83d\ude00y", "git": false, "key": "x_y-ab2e14b0" },
+    { "note": "the label is cut at 40 characters", "path": "/home/u/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "git": false, "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-00d71ed6" },
+    { "note": "leading dots are dropped", "path": "/home/u/..dots", "git": false, "key": "dots-9badc95a" },
+    { "note": "an empty label becomes repo", "path": "/", "git": false, "key": "repo-8a5edab2" }
+  ]
+}

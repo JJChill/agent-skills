@@ -220,13 +220,28 @@ function safeHome() {
  * path. Every worktree of a repository shares its common directory, so
  * they share a key, and removing a worktree doesn't change it. Found
  * from `.git` with file reads only, no `git` process. Outside git, the
- * key comes from `dir`'s own real path. Never throws.
+ * key comes from `dir`'s own real path. The real path is the one
+ * `realpath(3)` gives, which on a case- or normalization-insensitive
+ * file system is the name on disk, not the one asked for; see
+ * {@link keyForPath} for the rest. Never throws.
  */
 export function repositoryKey(dir) {
   const start = realOrResolved(dir)
   const common = gitCommonDirectory(start)
-  const anchor = common ?? start
-  return `${repositoryLabel(anchor, common !== null)}-${createHash('sha256').update(anchor).digest('hex').slice(0, 8)}`
+  return keyForPath(common ?? start, common !== null)
+}
+
+/**
+ * The key for a path that is already canonical: `isGit` says whether it
+ * is a git common directory. The path is put in Unicode NFC first, so
+ * one folder gets one key however its name is composed, and the label
+ * replaces each code point outside `A-Za-z0-9._-` with one `_`. A pure
+ * function of its arguments: `scripts/decision-log-keys.json` holds
+ * vectors that every port of it checks.
+ */
+export function keyForPath(path, isGit) {
+  const anchor = path.normalize('NFC')
+  return `${repositoryLabel(anchor, isGit)}-${createHash('sha256').update(anchor).digest('hex').slice(0, 8)}`
 }
 
 /**
@@ -238,7 +253,7 @@ export function repositoryKey(dir) {
 function repositoryLabel(anchor, isGit) {
   let name = basename(anchor)
   if (isGit) name = name.startsWith('.') ? basename(dirname(anchor)) : name.replace(/\.git$/, '')
-  const label = name.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 40)
+  const label = name.replace(/[^A-Za-z0-9._-]/gu, '_').replace(/^\.+/, '').slice(0, 40)
   return label || 'repo'
 }
 
@@ -322,9 +337,10 @@ function isDirectory(path) {
   }
 }
 
+/** The path as `realpath(3)` gives it, or resolved as typed when it doesn't exist. */
 function realOrResolved(path) {
   try {
-    return realpathSync(path)
+    return realpathSync.native(path)
   } catch {
     return resolve(path)
   }
