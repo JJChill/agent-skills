@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+**The Kotlin, KMP and Swift design routes can take UI source without the thin-adapter rules** ([#287](https://github.com/JJChill/agent-skills/issues/287)). These presets have no default `drivingAdapterGlobs`, so with a template's options the design route of `presetReviewRoutes` fired only on visual resources (layouts, drawables, asset catalogues), and a change to a Compose or SwiftUI screen was not routed to `design-conformance-reviewer`. Setting `drivingAdapterGlobs` fixed the routing but also put those screens under the thin-adapter judge, an AI call per write.
+
+- **Before:** the design route took `drivingAdapterGlobs` plus the resources, and nothing said that a route of resources alone would miss every screen.
+- **Now:** the three presets' options take `designReviewGlobs`, read only by `presetReviewRoutes`: when set, the design route takes it in place of `drivingAdapterGlobs`. It has no default, since a screen folder guessed wrong would only hide the gap. `probity-scope-report` warns (exit 1 under `--strict`) when a `review` export has one of these presets' design routes made of resources only, and names `designReviewGlobs`; `resourceOnlyDesignPreset` (from `presets/review-routes`) makes the same check. The three templates have a commented `designReviewGlobs` line, and hooks/PROBITY.md, the README and [docs/options.md](docs/options.md#preset-review-routes) say to set it.
+- **Migration:** none for routing: a config without `designReviewGlobs` routes as before. `probity-scope-report --strict` now exits 1 for a Kotlin, KMP or Swift config whose options set neither `designReviewGlobs` nor `drivingAdapterGlobs`, the shipped templates included until it is set.
+
+**The JS preset routes the observability reviewer** ([#287](https://github.com/JJChill/agent-skills/issues/287)). `presetReviewRoutes('js')` returned only the design route, because the JS preset had no option naming its adapters, though its template describes a `src/core` and `src/adapters` layout.
+
+- **Before:** no JS change was routed to `observability-coverage-auditor` by the helper.
+- **Now:** `JsPresetOptions` takes `adapterGlobs`, default `src/adapters/**`, and `presetReviewRoutes('js')` routes `observability-coverage-auditor` on it, with no skip policy, as the other presets' observability routes have. Only the helper reads it: the JS preset still wires no adapter-observability rule. Nothing else in the JS preset named an adapters folder to reuse.
+- **Migration:** a JS project whose `review` export uses `presetReviewRoutes('js', …)` and has files under `src/adapters/` now needs `observability-coverage-auditor` in the record of a merge that changes them, at the merge gate and in `probity-review-record --routed-range`. Set `adapterGlobs` to the project's adapter folders, or to `[]` to keep the old routes.
+
+**`/probity-update` proposes the review-routing migrations** ([#287](https://github.com/JJChill/agent-skills/issues/287)). A project set up before the review routing work keeps its old `review` export, and the command proposed only the record gate and a `review` export built with `presetReviewRoutes`.
+
+- **Before:** nothing offered the preset routes to a config that had its own, the skip policy on an existing design route, `code-reviewer` in `always`, or `--routed-range` in CI.
+- **Now:** all three copies of the command check for each of these and for the two new options above, and propose each edit on its own, applying none without the user's yes. For `designReviewGlobs` it asks the user where the screens live instead of guessing.
+- **Migration:** none.
+
+**Review config text that would break `probity-review-route`'s output is refused** ([#287](https://github.com/JJChill/agent-skills/issues/287)). The text output is one `agent|why` line per agent, so a `|` or a line break in a route's reason printed a corrupt line.
+
+- **Before:** any text was accepted in a route's `why` and `agent`, in `always` and `fallback`, and in an obligation's `check`.
+- **Now:** `validateReviewConfig` refuses a `|`, a line feed or a carriage return in a route's `agent` or `why` and in an `always` or `fallback` agent, with a message naming the route or agent, raised when `requireReviewRecord` is built and when either CLI loads the config (exit 2). An obligation's `check` is refused the same way when its exemption is read, naming the obligation. Obligation ids and `reviewWith` were already limited to kebab-case names.
+- **Migration:** a config holding one of these characters in those fields no longer loads; replace the `|` (a comma or a semicolon prints fine) or join the lines.
+
+**`probity-review-report` shows skips and their commonest reasons per reviewer** ([#287](https://github.com/JJChill/agent-skills/issues/287)). How often a reviewer is skipped, and why, is the signal that surfaced #264, and the report gave only the skip count.
+
+- **Before:** the reviewer table had `runs` and `skipped`, with no reasons.
+- **Now:** a table "Skips by reviewer, as listed in the records" gives each reviewer's listings as ran and as skipped, its three commonest skip reasons with their counts, and a count of its other skips. Reasons are grouped by exact text after trimming and lower-casing, and cut to 40 characters in the table. `--json` has the same as `skipReasons`, with reasons not cut. A record does not say who was routed for its merge, so these are listings, not routed counts; the report says so, and that routed counts would need each merge's diff routed against the config in force then ([docs/options.md](docs/options.md#review-report-probity-review-report)).
+- **Migration:** none. JSON readers see one new top-level field; `version` stays 1.
+
 **The shell-write denial says what is left to redo** ([#266](https://github.com/JJChill/agent-skills/issues/266), seen in a consuming project). `forbidShellWritesToScopedFiles` denied 102 shell commands there in nine weeks with no downward trend. After 91 of them the agent's next relevant call was an Edit or Write call, so the message worked in the moment, but 17 of the commands also ran a build or test and several switched branch first, and the agent had to work out that none of that had run. 58 were inline python scripts, a few of which computed the new text.
 
 - **Before:** the reason named the files, listed the shell idioms that skip the content rules, and asked for the Edit or Write tool, plus the guessed-paths sentence for a script whose write target the text doesn't show.
