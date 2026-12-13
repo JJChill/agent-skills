@@ -43,8 +43,8 @@ export function fileProblem(stats, uid) {
 }
 
 /**
- * Appends `text` to `target.file` (from {@link decisionLogTarget}) in a
- * single write. Returns null when the text was written, and otherwise
+ * Appends `text`, which must be one line (one newline, at its end), to
+ * `target.file` (from {@link decisionLogTarget}) in a single write. Returns null when the text was written, and otherwise
  * why not, as a short fixed string such as `log file: links` or
  * `open failed: ELOOP` that never holds the text or a path, so a caller
  * can report it. Never throws: a log that can't be written safely loses
@@ -70,6 +70,7 @@ export function appendLine(target, text) {
     if (uid === undefined || OPEN_FLAGS === null) return 'unsupported host'
     if (typeof target?.problem === 'string') return target.problem
     if (typeof text !== 'string') return 'text is not a string'
+    if (!text.endsWith('\n') || text.indexOf('\n') !== text.length - 1) return 'text is not one line'
     if (typeof target?.file !== 'string' || !target.file || typeof target.base !== 'string' || !target.base) return 'no target'
     const directory = logDirectory(target, uid)
     if (directory.problem) return directory.problem
@@ -147,7 +148,11 @@ const IDENTITY = new Set(['v', 'id', 'at'])
  * not a plain object that JSON can write. An over-long entry is cut and
  * gets `truncated: true`: items come off the end of its last non-empty
  * array first, then whole keys from the end, keeping `v`, `id` and `at`
- * until nothing else is left. The entry passed in is not changed.
+ * until nothing else is left. While the line is more than twice the cap,
+ * each pass halves what it cuts; nearer the cap, a pass cuts as many
+ * items or keys as cover the excess. After {@link MAX_PASSES} passes,
+ * only the identity is kept. So the time stays close to linear in the
+ * entry's size. The entry passed in is not changed.
  */
 export function formatDecisionLine(entry, cap = LINE_CAP) {
   try {
@@ -155,31 +160,58 @@ export function formatDecisionLine(entry, cap = LINE_CAP) {
     let line = `${JSON.stringify(entry)}\n`
     if (Buffer.byteLength(line) <= cap) return line
     const cut = { ...entry, truncated: true }
-    for (;;) {
+    for (let pass = 0; pass < MAX_PASSES; pass++) {
       line = `${JSON.stringify(cut)}\n`
       const size = Buffer.byteLength(line)
       if (size <= cap) return line
-      if (!shorten(cut, size > 2 * cap)) break
+      if (!shorten(cut, size, cap)) break
     }
+    const identity = { truncated: true }
+    for (const key of IDENTITY) if (key in entry) identity[key] = entry[key]
+    line = `${JSON.stringify(identity)}\n`
+    if (Buffer.byteLength(line) <= cap) return line
     return `${JSON.stringify(typeof entry.v === 'number' ? { v: entry.v, truncated: true } : { truncated: true })}\n`
   } catch {
     return null
   }
 }
 
-/** Makes `cut` shorter by one step, halving an array when it is far over; false when only identity is left. */
-function shorten(cut, far) {
+/** The most passes {@link formatDecisionLine} makes over an over-long entry. */
+const MAX_PASSES = 64
+
+/** Makes `cut`, whose line is `size` bytes, shorter by one pass; false when only identity is left. */
+function shorten(cut, size, cap) {
+  const far = size > 2 * cap
+  const excess = size - cap
   const keys = Object.keys(cut).filter((key) => key !== 'truncated').reverse()
   const list = keys.find((key) => Array.isArray(cut[key]) && cut[key].length > 0)
   if (list) {
     const items = cut[list]
-    cut[list] = items.slice(0, far ? Math.floor(items.length / 2) : items.length - 1)
+    const count = far ? Math.ceil(items.length / 2) : covering(items.slice().reverse(), (item) => jsonBytes(item) + 1, excess)
+    cut[list] = items.slice(0, items.length - count)
     return true
   }
-  const drop = keys.find((key) => !IDENTITY.has(key))
-  if (drop === undefined) return false
-  delete cut[drop]
+  const droppable = keys.filter((key) => !IDENTITY.has(key))
+  if (droppable.length === 0) return false
+  const count = far ? Math.ceil(droppable.length / 2) : covering(droppable, (key) => jsonBytes(key) + jsonBytes(cut[key]) + 2, excess)
+  for (const key of droppable.slice(0, count)) delete cut[key]
   return true
+}
+
+/** How many of `items`, from the first, it takes for their `bytes` to reach `excess`; at least one. */
+function covering(items, bytes, excess) {
+  let total = 0
+  let count = 0
+  for (const item of items) {
+    count++
+    total += bytes(item)
+    if (total >= excess) break
+  }
+  return Math.max(count, 1)
+}
+
+function jsonBytes(value) {
+  return Buffer.byteLength(JSON.stringify(value) ?? '')
 }
 
 /** Formats `entry` ({@link formatDecisionLine}) and appends it ({@link appendLine}): null when written, else why not. */
