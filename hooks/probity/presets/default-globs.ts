@@ -23,3 +23,7 @@ export const SWIFT_ADAPTER_GLOBS = frozen([
   'App/Sources/**/Services/**',
   'App/Sources/**/Analytics/**',
 ])
+
+/** JS `adapterGlobs` default (#287), the `src/adapters` the template names;
+ *  read only by `presetReviewRoutes`. */
+export const JS_ADAPTER_GLOBS = frozen(['src/adapters/**'])
