@@ -37,8 +37,11 @@ export function fileProblem(stats, uid) {
 
 /**
  * Appends `text` to `target.file` (from {@link decisionLogTarget}) in a
- * single write, and says whether it was written. Never throws and never
- * blocks: a log that can't be written safely loses only this text.
+ * single write. Returns null when the text was written, and otherwise
+ * why not, as a short fixed string such as `log file: links` or
+ * `open failed: ELOOP` that never holds the text or a path, so a caller
+ * can report it. Never throws: a log that can't be written safely loses
+ * only this text.
  *
  * `target.base` is created `0700` when missing and may be a symlink the
  * user made; it must then be a directory the user owns that no one else
@@ -54,18 +57,22 @@ export function appendLine(target, text) {
   let fd
   try {
     const uid = process.getuid?.()
-    if (uid === undefined || OPEN_FLAGS === null || typeof text !== 'string') return false
-    if (typeof target?.file !== 'string' || !target.file) return false
+    if (uid === undefined || OPEN_FLAGS === null) return 'unsupported host'
+    if (typeof text !== 'string') return 'text is not a string'
+    if (typeof target?.file !== 'string' || !target.file || typeof target.base !== 'string' || !target.base) return 'no target'
     const directory = logDirectory(target, uid)
-    if (!directory || resolve(dirname(target.file)) !== resolve(directory.path)) return false
+    if (directory.problem) return directory.problem
+    if (resolve(dirname(target.file)) !== resolve(directory.path)) return 'file not in the log directory'
     fd = openSync(target.file, OPEN_FLAGS, 0o600)
     const stats = fstatSync(fd)
-    if (fileProblem(stats, uid)) return false
-    if (!sameEntry(lstatSync(target.file), stats) || !sameEntry(directory.look(directory.path), directory.stats)) return false
+    const problem = fileProblem(stats, uid)
+    if (problem) return `log file: ${problem}`
+    if (!sameEntry(lstatSync(target.file), stats)) return 'log file moved'
+    if (!sameEntry(directory.look(directory.path), directory.stats)) return 'log directory moved'
     const buffer = Buffer.from(text)
-    return writeSync(fd, buffer, 0, buffer.length) === buffer.length
-  } catch {
-    return false
+    return writeSync(fd, buffer, 0, buffer.length) === buffer.length ? null : 'short write'
+  } catch (error) {
+    return failure(error)
   } finally {
     if (fd !== undefined) {
       try {
@@ -75,18 +82,25 @@ export function appendLine(target, text) {
   }
 }
 
+/** A thrown error as a fixed string: the call and the error code, never the message, which names the path. */
+function failure(error) {
+  const call = typeof error?.syscall === 'string' && /^[a-z]+$/.test(error.syscall) ? error.syscall : 'call'
+  return typeof error?.code === 'string' && /^E[A-Z0-9]+$/.test(error.code) ? `${call} failed: ${error.code}` : 'error'
+}
+
 /**
  * The checked log directory for `target`, made where missing: its path,
- * its stats, and how to look at it again. Null when a level fails a
- * check. Throws on a file-system error, which the caller catches.
+ * its stats, and how to look at it again; or `{ problem }` when the base
+ * or a level fails a check. Throws on a file-system error, which the
+ * caller catches.
  */
 function logDirectory({ base, levels }, uid) {
-  if (typeof base !== 'string' || !base || !Array.isArray(levels)) return null
+  if (!Array.isArray(levels) || !levels.every(isLevelName)) return { problem: 'bad levels' }
   mkdirSync(base, { recursive: true, mode: 0o700 })
   let directory = { path: base, look: statSync, stats: statSync(base) }
-  if (directoryProblem(directory.stats, uid)) return null
+  const problem = directoryProblem(directory.stats, uid)
+  if (problem) return { problem: `base directory: ${problem}` }
   for (const level of levels) {
-    if (typeof level !== 'string' || !level || level === '.' || level === '..' || /[\\/]/.test(level)) return null
     const path = join(directory.path, level)
     try {
       mkdirSync(path, { mode: 0o700 })
@@ -94,9 +108,14 @@ function logDirectory({ base, levels }, uid) {
       if (error?.code !== 'EEXIST') throw error
     }
     directory = { path, look: lstatSync, stats: lstatSync(path) }
-    if (directoryProblem(directory.stats, uid)) return null
+    const problem = directoryProblem(directory.stats, uid)
+    if (problem) return { problem: `log directory: ${problem}` }
   }
   return directory
+}
+
+function isLevelName(level) {
+  return typeof level === 'string' && level !== '' && level !== '.' && level !== '..' && !/[\\/]/.test(level)
 }
 
 function sameEntry(a, b) {
@@ -152,10 +171,10 @@ function shorten(cut, far) {
   return true
 }
 
-/** Formats `entry` ({@link formatDecisionLine}) and appends it ({@link appendLine}); false when the line was dropped. */
+/** Formats `entry` ({@link formatDecisionLine}) and appends it ({@link appendLine}): null when written, else why not. */
 export function appendDecisionLine(target, entry) {
   const line = formatDecisionLine(entry)
-  return line !== null && appendLine(target, line)
+  return line === null ? 'entry is not JSON' : appendLine(target, line)
 }
 
 /**
