@@ -1,6 +1,7 @@
 /**
  * The decision log's location, and an appender that writes one line to
- * it safely (issue #267). Nothing calls this module yet.
+ * it safely (issue #267). `decision-log-writer.mjs` calls it, in a child
+ * `probity-claude` starts and does not wait for.
  *
  * Plain JavaScript with no dependency, because `probity-claude.mjs`
  * imports it at hook time.
@@ -145,6 +146,25 @@ function isLevelName(level) {
   return typeof level === 'string' && level !== '' && level !== '.' && level !== '..' && !/[\\/]/.test(level)
 }
 
+/**
+ * The checked directory for `target` (`base` and `levels`, as for
+ * {@link appendLine}), made where missing: `{ path }`, or `{ problem }`
+ * when a level fails a check or the file system refuses. Never throws.
+ * For a file other than the log that must sit beside it under the same
+ * checks, such as the writer's key.
+ */
+export function checkedLogDirectory(target) {
+  try {
+    const uid = process.getuid?.()
+    if (uid === undefined) return { problem: 'unsupported host' }
+    if (typeof target?.base !== 'string' || !target.base) return { problem: 'no target' }
+    const directory = logDirectory(target, uid)
+    return directory.problem ? { problem: directory.problem } : { path: directory.path }
+  } catch (error) {
+    return { problem: failure(error) }
+  }
+}
+
 function sameEntry(a, b) {
   return a.dev === b.dev && a.ino === b.ino
 }
@@ -263,6 +283,12 @@ export function defaultLogDirectory(env, home, projectDir) {
 /** Values of `PROBITY_DECISION_LOG` that turn the log off, compared in lower case. */
 const OFF = new Set(['off', '0', 'false', 'no', 'none'])
 
+/** Whether `env.PROBITY_DECISION_LOG` turns the log off. Reads nothing else, so the hook can ask it on its own path. */
+export function decisionLogOff(env) {
+  const setting = typeof env?.PROBITY_DECISION_LOG === 'string' ? env.PROBITY_DECISION_LOG.trim() : ''
+  return OFF.has(setting.toLowerCase())
+}
+
 /**
  * Where the decision log goes: a target for {@link appendLine}, null
  * when the log is off, or `{ problem }` when there is nowhere usable to
@@ -293,7 +319,7 @@ const OFF = new Set(['off', '0', 'false', 'no', 'none'])
  */
 export function decisionLogTarget({ env = process.env, home = safeHome(), projectDir = safeCwd(), now = new Date() } = {}) {
   const setting = typeof env.PROBITY_DECISION_LOG === 'string' ? env.PROBITY_DECISION_LOG.trim() : ''
-  if (OFF.has(setting.toLowerCase())) return null
+  if (decisionLogOff(env)) return null
   if (setting) {
     let path = setting
     if (path.startsWith('~/')) {
