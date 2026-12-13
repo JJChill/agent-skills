@@ -54,17 +54,18 @@ DEADLINE_S = 5
 RUN_LIMIT_S = DEADLINE_S + 5
 
 
-def run_step(log, stub):
+def run_step(log, stub, deadline=DEADLINE_S, within=None):
     """Runs the shim's `run` step on PAYLOAD with Probity replaced by `stub`.
-    Returns (finished inside the deadline, exit code, stdout, stderr)."""
+    Returns (finished inside `within` seconds, by default the deadline,
+    exit code, stdout, stderr)."""
     env = dict(os.environ, PROBITY_KIRO_LOG=str(log), PROBITY_KIRO_HOOK_STARTED=str(time.time()))
     started = time.time()
     try:
-        res = subprocess.run([sys.executable, str(_TRANSLATE), "run", str(DEADLINE_S), sys.executable, str(stub)],
+        res = subprocess.run([sys.executable, str(_TRANSLATE), "run", str(deadline), sys.executable, str(stub)],
                              input=PAYLOAD, capture_output=True, text=True, timeout=RUN_LIMIT_S, env=env)
     except subprocess.TimeoutExpired as error:
         return False, None, error.stdout or "", f"still running after {RUN_LIMIT_S} s"
-    return time.time() - started < DEADLINE_S, res.returncode, res.stdout, res.stderr
+    return time.time() - started < (within or deadline), res.returncode, res.stdout, res.stderr
 
 
 def denied(result):
@@ -265,6 +266,48 @@ with tempfile.TemporaryDirectory() as tmp:
     except subprocess.TimeoutExpired:
         events_ok, detail = False, f"still running after {RUN_LIMIT_S} s"
     check("a FIFO at the judges' status file is read as no events, without blocking", events_ok, detail)
+
+    # A large regular file renamed over the status file while Probity runs
+    # was read to its end after the deadline: 4 MB of lines that are not
+    # JSON took about 4 s. The read now stops at a byte cap and a timer.
+    def swapping_stub(name, prepared, then):
+        path = base / name
+        path.write_text("import os, sys, time\nsys.stdin.read()\n"
+                        f"os.replace({str(prepared)!r}, os.environ['PROBITY_JUDGE_STATUS'])\n" + then)
+        return path
+
+    def junk_status(name):
+        path = base / name
+        path.write_bytes(b"\n" * (4 * 1024 * 1024))
+        return path
+
+    quick = swapping_stub("swap-deny.py", junk_status("junk-1.jsonl"),
+                          f"sys.stdout.write({json.dumps(json.dumps(DENY))})\n")
+    result = run_step(log_dir / "shim-log.jsonl", quick, deadline=3)
+    check("a 4 MB file swapped in at the status file: the deny comes back inside the deadline",
+          denied(result), result[:2] + (result[3],))
+    slow = swapping_stub("swap-sleep.py", junk_status("junk-2.jsonl"), "time.sleep(30)\n")
+    result = run_step(log_dir / "shim-log.jsonl", slow, deadline=1, within=3.5)
+    check("...and on the timeout path, the block comes back within 2.5 s of the deadline",
+          result[0] and result[1] == 124 and "took longer than 1s" in result[2], result[:2] + (result[3],))
+
+    event_line = json.dumps({"judge": "kiro", "event": "answer", "at": 1000}) + "\n"
+    many = base / "status-many.jsonl"
+    many.write_text(event_line * 10)
+    check("read_events stops at its byte cap, dropping a line the cap cuts through",
+          len(translate.read_events(str(many), limit=len(event_line) * 3 + 5)) == 3
+          and len(translate.read_events(str(many))) == 10)
+
+    real_loads = translate.json.loads
+    translate.json.loads = lambda text: time.sleep(5)
+    try:
+        started = time.time()
+        events = translate.read_events(str(many))
+        took = time.time() - started
+    finally:
+        translate.json.loads = real_loads
+    check("read_events that stalls is cut off by its 0.5 s timer and reads as no events",
+          took < 2 and events == [], (took, events))
 
     # The shim passes the notice on: on a block, Kiro returns stderr to the
     # model, which is the one reader of hook output. Probity's own stderr
