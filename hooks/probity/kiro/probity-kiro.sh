@@ -25,7 +25,7 @@
 # (green-gate, TDD) work, then convert a deny response into `exit 2`.
 #
 # Fail-safe posture: a genuine rule violation blocks (exit 2). An event the
-# shim can't parse warns on STDERR and ALLOWS (exit 0) so a tooling bug never
+# shim can't parse ALLOWS (exit 0), with nothing on STDERR, so a tooling bug never
 # wedges the session; the commit green-gate remains the correctness backstop.
 # Once a call is known to need judging, every failure blocks: a call the
 # translator can't express, Probity running past the deadline, and Probity
