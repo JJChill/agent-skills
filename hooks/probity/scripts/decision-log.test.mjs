@@ -646,38 +646,84 @@ test('a write that stops short is reported', (t) => {
   assert.equal(readFileSync(target.file, 'utf8'), '{"n"')
 })
 
-test('8 processes appending 500 lines of 1 to 4 KB each to one file leave every line whole', { timeout: 300000 }, async (t) => {
-  const { target } = stateTarget(t)
-  const script = `
-    import { appendLine } from ${JSON.stringify(MODULE_URL)}
-    const [target, writer] = [JSON.parse(process.argv[1]), Number(process.argv[2])]
-    let failed = 0
-    for (let n = 0; n < 500; n++) {
-      const size = 1024 + ((n * 7919 + writer * 104729) % 3000)
-      const head = JSON.stringify({ writer, n, pad: '' })
-      const line = head.slice(0, -2) + 'x'.repeat(size - head.length) + '"}\\n'
-      if (appendLine(target, line) !== null) failed++
-    }
-    process.stdout.write(String(failed))
-  `
+/**
+ * Starts 8 child processes running `script` with `target`, their writer
+ * number and a start time shared by all, so their writes overlap; each
+ * prints how many lines it failed to write. Resolves when all are done.
+ */
+async function eightWriters(script, target) {
+  const start = Date.now() + 500
   const children = Array.from({ length: 8 }, (_, writer) => {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', script, JSON.stringify(target), String(writer)], { stdio: ['ignore', 'pipe', 'inherit'] })
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, JSON.stringify(target), String(writer), String(start)], { stdio: ['ignore', 'pipe', 'inherit'] })
     let output = ''
     child.stdout.setEncoding('utf8').on('data', (chunk) => (output += chunk))
     return once(child, 'exit').then(([code]) => ({ code, output }))
   })
   for (const { code, output } of await Promise.all(children)) assert.deepEqual({ code, output }, { code: 0, output: '0' })
+}
 
-  const lines = readFileSync(target.file, 'utf8').split('\n')
+/** The child's line `n` for `writer`: one JSON line of 1,024 to 4,023 bytes, newline included. */
+const LINE_SOURCE = `
+  const lineFor = (writer, n) => {
+    const size = 1024 + ((n * 7919 + writer * 104729) % 3000)
+    const head = JSON.stringify({ writer, n, pad: '' })
+    return head.slice(0, -2) + 'x'.repeat(size - head.length) + '"}\\n'
+  }
+`
+
+/** Every line of `file` parses, is 1 to 4 KB, and the set is exactly `writers` times `perWriter` distinct lines. */
+function assertWhole(file, writers, perWriter) {
+  const lines = readFileSync(file, 'utf8').split('\n')
   assert.equal(lines.pop(), '')
-  assert.equal(lines.length, 4000)
+  assert.equal(lines.length, writers * perWriter)
   const seen = new Set()
   for (const line of lines) {
     const { writer, n } = JSON.parse(line)
     seen.add(`${writer}:${n}`)
     assert.ok(Buffer.byteLength(line) + 1 >= 1024 && Buffer.byteLength(line) + 1 <= 4096)
   }
-  assert.equal(seen.size, 4000)
+  assert.equal(seen.size, writers * perWriter)
+}
+
+test('8 processes writing 500 lines of 1 to 4 KB each through one O_APPEND descriptor each leave every line whole', { timeout: 60000 }, async (t) => {
+  // The appender's open flags, and one writeSync per line, as appendLine
+  // does; but each process opens once, so the writes overlap densely and
+  // no per-line open and close is paid.
+  const { target } = stateTarget(t)
+  makeLevels(target)
+  const script = `
+    import { closeSync, constants as c, openSync, writeSync } from 'node:fs'
+    ${LINE_SOURCE}
+    const [target, writer, start] = [JSON.parse(process.argv[1]), Number(process.argv[2]), Number(process.argv[3])]
+    const fd = openSync(target.file, c.O_WRONLY | c.O_APPEND | c.O_CREAT | c.O_NOFOLLOW | c.O_NONBLOCK, 0o600)
+    while (Date.now() < start) {}
+    let failed = 0
+    for (let n = 0; n < 500; n++) {
+      const buffer = Buffer.from(lineFor(writer, n))
+      if (writeSync(fd, buffer, 0, buffer.length) !== buffer.length) failed++
+    }
+    closeSync(fd)
+    process.stdout.write(String(failed))
+  `
+  await eightWriters(script, target)
+  assertWhole(target.file, 8, 500)
+})
+
+test('8 processes appending 20 lines each through appendLine, with no levels in place, leave every line whole', { timeout: 60000 }, async (t) => {
+  // Every process starts by making the same missing levels at once.
+  const { target } = stateTarget(t)
+  const script = `
+    import { appendLine } from ${JSON.stringify(MODULE_URL)}
+    ${LINE_SOURCE}
+    const [target, writer, start] = [JSON.parse(process.argv[1]), Number(process.argv[2]), Number(process.argv[3])]
+    while (Date.now() < start) {}
+    let failed = 0
+    for (let n = 0; n < 20; n++) if (appendLine(target, lineFor(writer, n)) !== null) failed++
+    process.stdout.write(String(failed))
+  `
+  await eightWriters(script, target)
+  assertWhole(target.file, 8, 20)
+  assert.equal(mode(dirname(target.file)), 0o700)
 })
 
 // The line cap.
