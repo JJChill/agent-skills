@@ -50,6 +50,9 @@ export function fileProblem(stats, uid) {
  * can report it. Never throws: a log that can't be written safely loses
  * only this text.
  *
+ * A `{ problem }` target from {@link decisionLogTarget} returns its
+ * problem and creates nothing.
+ *
  * `target.base` is created `0700` when missing and may be a symlink the
  * user made; it must then be a directory the user owns that no one else
  * can write to. Each of `target.levels` below it is created `0700` and
@@ -65,6 +68,7 @@ export function appendLine(target, text) {
   try {
     const uid = process.getuid?.()
     if (uid === undefined || OPEN_FLAGS === null) return 'unsupported host'
+    if (typeof target?.problem === 'string') return target.problem
     if (typeof text !== 'string') return 'text is not a string'
     if (typeof target?.file !== 'string' || !target.file || typeof target.base !== 'string' || !target.base) return 'no target'
     const directory = logDirectory(target, uid)
@@ -207,23 +211,39 @@ export function defaultLogDirectory(env, home, projectDir) {
   return { base, levels: ['probity', 'decisions', repositoryKey(projectDir)] }
 }
 
+/** Values of `PROBITY_DECISION_LOG` that turn the log off, compared in lower case. */
+const OFF = new Set(['off', '0', 'false', 'no', 'none'])
+
 /**
- * Where the decision log goes, or null when it is off.
+ * Where the decision log goes: a target for {@link appendLine}, null
+ * when the log is off, or `{ problem }` when `PROBITY_DECISION_LOG` is
+ * set to something unusable, which {@link appendLine} returns as its
+ * reason without creating anything.
  *
- * `PROBITY_DECISION_LOG=off` turns it off. A path ending in `.jsonl`
- * names the file; any other path names a directory of monthly files. A
- * relative path is taken from `projectDir`. Unset or blank, the log goes
- * to {@link defaultLogDirectory}.
+ * `PROBITY_DECISION_LOG` set to `off`, `0`, `false`, `no` or `none`, in
+ * any case, turns the log off. A leading `~/` is the home directory,
+ * because a hook config passes the value without a shell to expand it.
+ * Any other value must then be an absolute path: a relative one would
+ * put the log inside a worktree, where it goes when the worktree does.
+ * A path ending in `.jsonl` names the file; any other path names a
+ * directory of monthly files. Unset or blank, the log goes to
+ * {@link defaultLogDirectory}.
  *
- * The result's `file` is the path to append to; `base` must be a
+ * A target's `file` is the path to append to; `base` must be a
  * directory only the user can write to, and each of `levels` a real
  * directory below it (see {@link appendLine}).
  */
 export function decisionLogTarget({ env = process.env, home = safeHome(), projectDir = process.cwd(), now = new Date() } = {}) {
   const setting = typeof env.PROBITY_DECISION_LOG === 'string' ? env.PROBITY_DECISION_LOG.trim() : ''
-  if (setting.toLowerCase() === 'off') return null
+  if (OFF.has(setting.toLowerCase())) return null
   if (setting) {
-    const path = resolve(projectDir, setting)
+    let path = setting
+    if (path.startsWith('~/')) {
+      if (!home || !isAbsolute(home)) return { problem: 'PROBITY_DECISION_LOG: no home directory for ~/' }
+      path = join(home, path.slice(2))
+    }
+    if (!isAbsolute(path)) return { problem: 'PROBITY_DECISION_LOG: not an absolute path' }
+    path = resolve(path)
     if (path.endsWith('.jsonl')) return { base: dirname(path), levels: [], file: path }
     return { base: path, levels: [], file: join(path, logFileName(now)) }
   }

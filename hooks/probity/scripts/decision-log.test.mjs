@@ -42,21 +42,17 @@ test('logFileName is one file per UTC month', () => {
   assert.equal(logFileName(new Date('2027-03-01T00:00:00Z')), '2027-03.jsonl')
 })
 
-test('PROBITY_DECISION_LOG=off turns the log off', () => {
-  assert.equal(decisionLogTarget({ env: { PROBITY_DECISION_LOG: 'off' }, home: '/h', projectDir: '/p', now: NOW }), null)
-  assert.equal(decisionLogTarget({ env: { PROBITY_DECISION_LOG: ' OFF ' }, home: '/h', projectDir: '/p', now: NOW }), null)
+test('PROBITY_DECISION_LOG set to off, 0, false, no or none, in any case, turns the log off', () => {
+  for (const value of ['off', ' OFF ', '0', 'false', 'False', 'no', 'NO', 'none', 'None']) {
+    assert.equal(decisionLogTarget({ env: { PROBITY_DECISION_LOG: value }, home: '/h', projectDir: '/p', now: NOW }), null, value)
+  }
 })
 
-test('PROBITY_DECISION_LOG ending in .jsonl names the file, absolute or relative to the project', () => {
+test('PROBITY_DECISION_LOG ending in .jsonl names the file', () => {
   assert.deepEqual(decisionLogTarget({ env: { PROBITY_DECISION_LOG: '/logs/all.jsonl' }, home: '/h', projectDir: '/p', now: NOW }), {
     base: '/logs',
     levels: [],
     file: '/logs/all.jsonl',
-  })
-  assert.deepEqual(decisionLogTarget({ env: { PROBITY_DECISION_LOG: 'logs/all.jsonl' }, home: '/h', projectDir: '/p', now: NOW }), {
-    base: '/p/logs',
-    levels: [],
-    file: '/p/logs/all.jsonl',
   })
 })
 
@@ -66,11 +62,30 @@ test('any other PROBITY_DECISION_LOG path names a directory of monthly files', (
     levels: [],
     file: '/logs/probity/2026-12.jsonl',
   })
-  assert.deepEqual(decisionLogTarget({ env: { PROBITY_DECISION_LOG: 'logs' }, home: '/h', projectDir: '/p', now: NOW }), {
-    base: '/p/logs',
+})
+
+test('a leading ~/ in PROBITY_DECISION_LOG is the home directory', () => {
+  assert.deepEqual(decisionLogTarget({ env: { PROBITY_DECISION_LOG: '~/logs' }, home: '/h', projectDir: '/p', now: NOW }), {
+    base: '/h/logs',
     levels: [],
-    file: '/p/logs/2026-12.jsonl',
+    file: '/h/logs/2026-12.jsonl',
   })
+  assert.equal(decisionLogTarget({ env: { PROBITY_DECISION_LOG: '~/all.jsonl' }, home: '/h', projectDir: '/p', now: NOW }).file, '/h/all.jsonl')
+  assert.deepEqual(decisionLogTarget({ env: { PROBITY_DECISION_LOG: '~/logs' }, home: '', projectDir: '/p', now: NOW }), {
+    problem: 'PROBITY_DECISION_LOG: no home directory for ~/',
+  })
+})
+
+test('a PROBITY_DECISION_LOG that is not an absolute path is refused with a reason, and nothing is created', (t) => {
+  const project = scratch(t)
+  for (const value of ['logs', 'logs/all.jsonl', './logs', '..', '~', '~other/logs', 'offline']) {
+    const target = decisionLogTarget({ env: { PROBITY_DECISION_LOG: value }, home: '/h', projectDir: project, now: NOW })
+    assert.deepEqual(target, { problem: 'PROBITY_DECISION_LOG: not an absolute path' }, value)
+    assert.equal(appendLine(target, 'x\n'), 'PROBITY_DECISION_LOG: not an absolute path')
+    assert.equal(appendDecisionLine(target, ENTRY), 'PROBITY_DECISION_LOG: not an absolute path')
+  }
+  assert.deepEqual(readdirSync(project), [])
+  assert.deepEqual(readdirSync(dirname(project)).filter((name) => name === 'all.jsonl' || name === '2026-12.jsonl'), [])
 })
 
 test('by default the log is in the per-user state directory, keyed by repository', (t) => {
