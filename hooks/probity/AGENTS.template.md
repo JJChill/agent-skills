@@ -67,7 +67,7 @@ Generated from the agent-skills skills; don't edit between the markers. Each lis
 - Label findings Critical (blocks merge), Required (no prefix), Optional, Nit or FYI, and lead with correctness and security. Don't rubber-stamp, and don't soften a real issue.
 - A new synonym for a glossary term, a domain term with no glossary entry, or a new call from core code to an unowned dependency without a port is a Required finding.
 - Keep a change to one self-contained thing with its tests; split one nearing 1000 changed lines, and submit refactoring apart from new behaviour.
-- Close every review with a review record: git trailers in the last paragraph of the merge commit message, one line per reviewer considered, ran or skipped with a reason. When you merge, use `git merge --no-ff`.
+- Close every review with a review record: git trailers in the last paragraph of the merge commit message, one line per reviewer considered, ran or skipped with a reason. `ran` means a separate agent ran; a review you did yourself lists the persona as skipped. When you merge, use `git merge --no-ff`.
 - Ask before deleting code a change left unused.
 - Prefer the standard library and existing utilities over a new dependency.
 <!-- agent-skills:end -->
