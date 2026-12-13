@@ -104,8 +104,62 @@ test('by default the log is in the per-user state directory, keyed by repository
   assert.equal(decisionLogTarget({ env: { XDG_STATE_HOME: 'state' }, home: '/h', projectDir: project, now: NOW }).base, '/h/.local/state')
 })
 
-test('with no home directory and no XDG_STATE_HOME there is nowhere to write', () => {
-  assert.equal(decisionLogTarget({ env: {}, home: '', projectDir: '/p', now: NOW }), null)
+test('with no home directory and no XDG_STATE_HOME there is nowhere to write, and the target says so', () => {
+  for (const home of ['', 'relhome', './relhome']) {
+    assert.deepEqual(decisionLogTarget({ env: {}, home, projectDir: '/p', now: NOW }), { problem: 'no home directory' }, JSON.stringify(home))
+    assert.equal(decisionLogTarget({ env: { XDG_STATE_HOME: '/state' }, home, projectDir: '/p', now: NOW }).base, '/state')
+  }
+})
+
+test('a home directory that is not an absolute path is no home for ~/ either', () => {
+  for (const home of ['', 'relhome']) {
+    assert.deepEqual(decisionLogTarget({ env: { PROBITY_DECISION_LOG: '~/logs' }, home, projectDir: '/p', now: NOW }), {
+      problem: 'PROBITY_DECISION_LOG: no home directory for ~/',
+    }, JSON.stringify(home))
+  }
+})
+
+/** `script` run in a child process with `env` as its whole environment and a 5-second limit; gives what it printed, parsed. */
+function inChild(script, env = {}) {
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', env, timeout: 5000, killSignal: 'SIGKILL' })
+  assert.equal(result.error?.code, undefined, 'the child took more than 5 seconds')
+  assert.equal(result.status, 0, result.stderr)
+  return JSON.parse(result.stdout)
+}
+
+test('a HOME that is relative or empty gives no default log, and creates nothing', (t) => {
+  const work = scratch(t)
+  for (const home of ['relhome', '']) {
+    const target = inChild(`
+      import { decisionLogTarget } from ${JSON.stringify(MODULE_URL)}
+      process.chdir(${JSON.stringify(work)})
+      process.stdout.write(JSON.stringify(decisionLogTarget({ env: {}, projectDir: '/p' }) ?? 'null'))
+    `, { HOME: home })
+    assert.deepEqual(target, { problem: 'no home directory' }, JSON.stringify(home))
+  }
+  assert.deepEqual(readdirSync(work), [])
+})
+
+test('with the working directory removed, decisionLogTarget and repositoryKey answer without throwing', (t) => {
+  const gone = join(scratch(t), 'gone')
+  const state = join(scratch(t), 'state')
+  const result = inChild(`
+    import { mkdirSync, rmSync } from 'node:fs'
+    import { decisionLogTarget, repositoryKey } from ${JSON.stringify(MODULE_URL)}
+    mkdirSync(${JSON.stringify(gone)})
+    process.chdir(${JSON.stringify(gone)})
+    rmSync(${JSON.stringify(gone)}, { recursive: true })
+    const run = (f) => { try { return { value: f() ?? 'null' } } catch (error) { return { threw: String(error?.code ?? error) } } }
+    process.stdout.write(JSON.stringify({
+      target: run(() => decisionLogTarget({ env: { XDG_STATE_HOME: ${JSON.stringify(state)} }, home: '/h' })),
+      key: run(() => repositoryKey('.')),
+      relative: run(() => repositoryKey('a/b')),
+    }))
+  `)
+  assert.deepEqual(result.target, { value: { problem: 'no working directory' } })
+  assert.match(result.key.value ?? result.key.threw, /^[A-Za-z0-9._-]+-[0-9a-f]{8}$/)
+  assert.match(result.relative.value ?? result.relative.threw, /^b-[0-9a-f]{8}$/)
+  assert.equal(existsSync(state), false)
 })
 
 test('the repository key is the same from the main checkout, a nested worktree and a sibling worktree, and survives their removal', (t) => {
