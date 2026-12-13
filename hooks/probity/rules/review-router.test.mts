@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 
-import { reviewConfig, validateReviewConfig, type ReviewConfig, type ReviewRoute } from './review-config.ts'
+import { reviewConfig, textOutputProblems, validateReviewConfig, type ReviewConfig, type ReviewRoute } from './review-config.ts'
 import { collectDiff, formatRouting, routeReview, type DiffInput } from './review-router.ts'
 
 const HOMELAB: ReviewConfig = reviewConfig({
@@ -272,27 +272,58 @@ for (const [label, skip, expected] of badSkips) {
 }
 
 // Issue #287: probity-review-route prints `agent|why`, one line per agent,
-// so a `|` or a line break in a printed field would corrupt that output.
-const badText: [string, ReviewConfig, RegExp][] = [
-  ['a why with a |', reviewConfig({ routes: [{ ...UI_ROUTE, why: 'UI | design' }] }),
-    /^Error: Invalid review route for design-conformance-reviewer: why "UI \| design" holds a \| or a line break/],
-  ['a why with a newline', reviewConfig({ routes: [{ ...UI_ROUTE, why: 'UI\nchanged' }] }),
-    /^Error: Invalid review route for design-conformance-reviewer: why "UI\\nchanged" holds a \| or a line break/],
-  ['a why with a carriage return', reviewConfig({ routes: [{ ...UI_ROUTE, why: 'UI\rchanged' }] }),
-    /^Error: Invalid review route for design-conformance-reviewer: why/],
+// so a `|`, a line break or another control character in a printed field
+// would corrupt that output. An agent name with one can never match a
+// record, so the config is refused when it loads.
+const badAgent: [string, ReviewConfig, RegExp][] = [
   ['a route agent with a |', reviewConfig({ routes: [{ ...UI_ROUTE, agent: 'design|reviewer' }] }),
-    /^Error: Invalid review route for "design\|reviewer": agent holds a \| or a line break/],
+    /^Error: Invalid review route for "design\|reviewer": agent holds a \|, a line break or another control character/],
   ['an always agent with a newline', reviewConfig({ always: ['code-reviewer\nsecurity-auditor'] }),
-    /^Error: Invalid review config: always agent "code-reviewer\\nsecurity-auditor" holds a \| or a line break/],
+    /^Error: Invalid review config: always agent "code-reviewer\\nsecurity-auditor" holds a \|, a line break or another control character/],
   ['a fallback agent with a |', reviewConfig({ fallback: ['code|reviewer'] }),
-    /^Error: Invalid review config: fallback agent "code\|reviewer" holds a \| or a line break/],
+    /^Error: Invalid review config: fallback agent "code\|reviewer" holds a \|, a line break or another control character/],
+  ['an always agent with a tab', reviewConfig({ always: ['code-reviewer\t'] }),
+    /^Error: Invalid review config: always agent "code-reviewer\\t" holds a \|, a line break or another control character/],
 ]
-for (const [label, config, expected] of badText) {
+for (const [label, config, expected] of badAgent) {
   test(`should refuse ${label}, since it would break the agent|why text output`, () => {
     assert.throws(() => validateReviewConfig(config), expected)
     assert.throws(() => routeReview(config, diff({}, ['ui/Screen.kt']), ROOT), expected)
   })
 }
+
+// A route's why is display text: the config loads and the merge gate
+// routes as before; only the commands that print it as text refuse it.
+const badWhy: [string, string, RegExp][] = [
+  ['a |', 'UI | design', /why "UI \| design" holds a \|/],
+  ['a newline', 'UI\nchanged', /why "UI\\nchanged" holds a \|/],
+  ['a carriage return', 'UI\rchanged', /why "UI\\rchanged" holds a \|/],
+  ['a vertical tab', 'UI\vchanged', /why "UI\\u000bchanged" holds a \|/],
+  ['an escape', 'UI\x1b[2Kchanged', /why "UI\\u001b\[2Kchanged" holds a \|/],
+  ['a next-line (U+0085)', 'UI\u0085changed', /why "UI\\u0085changed" holds a \|/],
+  ['a line separator (U+2028)', 'UI\u2028changed', /why "UI\\u2028changed" holds a \|/],
+  ['a paragraph separator (U+2029)', 'UI\u2029changed', /why "UI\\u2029changed" holds a \|/],
+]
+for (const [label, why, expected] of badWhy) {
+  test(`should load and route a why with ${label}, and name it as unprintable`, () => {
+    const config = reviewConfig({ routes: [{ ...UI_ROUTE, why }] })
+    validateReviewConfig(config)
+    assert.deepEqual(routeReview(config, diff({}, ['ui/Screen.kt']), ROOT).agents.map((a) => a.agent), [UI_ROUTE.agent])
+    const [problem, ...rest] = textOutputProblems(config)
+    assert.deepEqual(rest, [])
+    assert.match(problem!, /^Invalid review route for design-conformance-reviewer: /)
+    assert.match(problem!, expected)
+  })
+}
+
+test('should name an obligation whose check cannot be printed, and pass a printable config', () => {
+  const obligation = { id: 'thin-rendering', check: 'renders | only' }
+  assert.deepEqual(textOutputProblems(reviewConfig({ routes: [UI_ROUTE] }), [obligation]), [
+    'Invalid review obligation "thin-rendering": check "renders | only" holds a |, a line break or another control character, ' +
+      'which would break the agent|why lines probity-review-route prints',
+  ])
+  assert.deepEqual(textOutputProblems(reviewConfig({ routes: [UI_ROUTE] }), [{ id: 'ok', check: 'renders only' }]), [])
+})
 
 test('should accept a why with ; and : in it, which the text output can carry', () => {
   validateReviewConfig(reviewConfig({ routes: [{ ...UI_ROUTE, why: 'UI changed: check it; then the theme' }] }))

@@ -1,6 +1,5 @@
 import type { RuleBlock, RuleEntry } from '@nizos/probity'
 
-import { TEXT_OUTPUT_BREAK } from './review-config.js'
 import { isRuleBlock, type Globs } from './scoping.js'
 
 /**
@@ -51,9 +50,6 @@ function validate(exemption: ReviewedExemption): ReviewedExemption {
   if (!ID.test(exemption.id ?? '')) fail('id must be kebab-case (e.g. thin-rendering)')
   if (!AGENT.test(exemption.reviewWith ?? '')) fail('reviewWith must be a persona name (e.g. code-reviewer)')
   if (!exemption.check?.trim()) fail('check must say what the reviewer confirms')
-  if (TEXT_OUTPUT_BREAK.test(exemption.check)) {
-    fail(`check ${JSON.stringify(exemption.check)} holds a | or a line break, which would break the agent|why lines probity-review-route prints`)
-  }
   if (!exemption.reason?.trim()) fail('reason must say why the files are exempt')
   if (!exemption.glob?.replace(/^!/, '')) fail('glob is empty')
   return { ...exemption, glob: exemption.glob.startsWith('!') ? exemption.glob : `!${exemption.glob}` }
