@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+**A safe appender for the coming decision log, not yet used** ([#267](https://github.com/JJChill/agent-skills/issues/267)). The decision log will keep one short line per hook call for both harnesses. This release adds only the module that says where the log goes and appends a line to it, so its file-safety rules can be reviewed on their own. Nothing calls it yet, and no hook writes anything new.
+
+- **Now:** `scripts/decision-log.mjs` ships in the package. By default it places the log in `${XDG_STATE_HOME:-~/.local/state}/probity/decisions/<repository key>/<UTC year-month>.jsonl`, with one key shared by every worktree of a repository. `PROBITY_DECISION_LOG` names another file or directory, or `off`. Its appender never follows a symlink, never waits on a FIFO, refuses a hard link, a file or directory owned by another user and a directory others can write to, caps a line at 4,096 bytes, and never throws.
+- **Migration:** none.
+
 **The shell-write denial says what is left to redo** ([#266](https://github.com/JJChill/agent-skills/issues/266), seen in a consuming project). `forbidShellWritesToScopedFiles` denied 102 shell commands there in nine weeks with no downward trend. After 91 of them the agent's next relevant call was an Edit or Write call, so the message worked in the moment, but 17 of the commands also ran a build or test and several switched branch first, and the agent had to work out that none of that had run. 58 were inline python scripts, a few of which computed the new text.
 
 - **Before:** the reason named the files, listed the shell idioms that skip the content rules, and asked for the Edit or Write tool, plus the guessed-paths sentence for a script whose write target the text doesn't show.
