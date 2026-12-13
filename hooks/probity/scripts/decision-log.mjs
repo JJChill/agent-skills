@@ -27,11 +27,18 @@ export function directoryProblem(stats, uid) {
   return null
 }
 
-/** What is wrong with an opened log file for user `uid`, or null when it is fine. */
+/**
+ * What is wrong with an opened log file for user `uid`, or null when it
+ * is fine. The appender creates the file `0600`, so a group or other
+ * permission bit means someone changed it, and the file is refused
+ * rather than fixed. Access control lists are not checked: the mode
+ * bits don't show them, and reading them needs `listxattr` or `acl(3)`.
+ */
 export function fileProblem(stats, uid) {
   if (!stats.isFile()) return 'not a regular file'
   if (stats.uid !== uid) return 'owner'
   if (stats.nlink !== 1) return 'links'
+  if (stats.mode & 0o077) return 'open to others'
   return null
 }
 
