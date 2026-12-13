@@ -512,6 +512,17 @@ test('an XDG_STATE_HOME that is unusable drops the line', (t) => {
   assert.match(appendInChild(target(join(base, 'fifo'))).problem, /^mkdir failed: E[A-Z]+$/, 'a FIFO')
 })
 
+test('appendLine takes exactly one line: one newline, at the end', (t) => {
+  const { target } = stateTarget(t)
+  for (const text of ['a\nb\n', '\n\n', 'no newline', '', 'a\n\n', '\nx']) {
+    assert.equal(appendLine(target, text), 'text is not one line', JSON.stringify(text))
+  }
+  assert.equal(existsSync(join(target.base, target.levels[0])), false, 'nothing was created')
+  assert.equal(appendLine(target, '{"n":1}\r\n'), null)
+  assert.equal(appendLine(target, '\n'), null)
+  assert.equal(readFileSync(target.file, 'utf8'), '{"n":1}\r\n\n')
+})
+
 test('appendLine never throws on a bad target or text, and says what was wrong', () => {
   for (const target of [null, undefined, {}, { base: 1 }, { base: '/', levels: [], file: '' }]) {
     assert.equal(appendLine(target, 'x\n'), 'no target')
@@ -705,6 +716,44 @@ test('an over-long single value is dropped before the identity keys', () => {
   const huge = JSON.parse(formatDecisionLine({ v: 1, id: 'y'.repeat(10000) }))
   assert.deepEqual(huge, { v: 1, truncated: true })
 })
+
+/**
+ * formatDecisionLine run in a child process with a 5-second limit, so
+ * a cut that takes quadratic time fails the test instead of stalling the
+ * suite. `build` is the body of a function that returns the entry.
+ */
+function formatInChild(build) {
+  const script = `
+    import { formatDecisionLine } from ${JSON.stringify(MODULE_URL)}
+    const entry = (() => { ${build} })()
+    const started = performance.now()
+    const line = formatDecisionLine(entry)
+    process.stdout.write(JSON.stringify({ line, ms: performance.now() - started }))
+  `
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 5000, killSignal: 'SIGKILL', maxBuffer: 1 << 26 })
+  assert.equal(result.error?.code, undefined, 'formatting took more than 5 seconds')
+  assert.equal(result.status, 0, result.stderr)
+  return JSON.parse(result.stdout)
+}
+
+for (const count of [20000, 1000, 600]) {
+  test(`an entry with ${count} top-level keys is cut in a bounded number of passes, to one valid line`, { timeout: 15000 }, () => {
+    const { line, ms } = formatInChild(`
+      const entry = { v: 1, id: 'abc', at: 'now' }
+      for (let n = 0; n < ${count}; n++) entry['key' + n] = n
+      return entry
+    `)
+    assert.ok(ms < 1000, `took ${ms} ms`)
+    assert.ok(Buffer.byteLength(line) <= LINE_CAP, `${Buffer.byteLength(line)} bytes`)
+    assert.equal(line.indexOf('\n'), line.length - 1)
+    const parsed = JSON.parse(line)
+    assert.equal(parsed.truncated, true)
+    assert.deepEqual([parsed.v, parsed.id, parsed.at], [1, 'abc', 'now'])
+    const kept = Object.keys(parsed).filter((key) => key.startsWith('key'))
+    assert.deepEqual(kept, kept.map((_, n) => `key${n}`), 'the keys kept are the first ones, in order')
+    if (count <= 1000) assert.ok(kept.length > 100, `only ${kept.length} keys kept`)
+  })
+}
 
 test('an entry that cannot be written as JSON gives no line, and appendDecisionLine drops it', (t) => {
   const circular = { v: 1 }
