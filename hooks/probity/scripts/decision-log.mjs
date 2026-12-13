@@ -1,0 +1,299 @@
+/**
+ * The decision log's location, and an appender that writes one line to
+ * it safely (issue #267). Nothing calls this module yet.
+ *
+ * Plain JavaScript with no dependency, because `probity-claude.mjs`
+ * imports it at hook time.
+ */
+import { createHash } from 'node:crypto'
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, statSync, writeSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+
+/**
+ * How the log file is opened: append only, created `0600` when missing,
+ * never through a symlink, and never waiting for a FIFO's reader.
+ */
+const OPEN_FLAG_NAMES = ['O_WRONLY', 'O_APPEND', 'O_CREAT', 'O_NOFOLLOW', 'O_NONBLOCK']
+const OPEN_FLAGS = OPEN_FLAG_NAMES.every((name) => typeof constants[name] === 'number')
+  ? OPEN_FLAG_NAMES.reduce((flags, name) => flags | constants[name], 0)
+  : null
+
+/** What is wrong with a log directory for user `uid`, or null when it is fine. */
+export function directoryProblem(stats, uid) {
+  if (!stats.isDirectory()) return 'not a directory'
+  if (stats.uid !== uid) return 'owner'
+  if (stats.mode & 0o022) return 'writable by others'
+  return null
+}
+
+/** What is wrong with an opened log file for user `uid`, or null when it is fine. */
+export function fileProblem(stats, uid) {
+  if (!stats.isFile()) return 'not a regular file'
+  if (stats.uid !== uid) return 'owner'
+  if (stats.nlink !== 1) return 'links'
+  return null
+}
+
+/**
+ * Appends `text` to `target.file` (from {@link decisionLogTarget}) in a
+ * single write, and says whether it was written. Never throws and never
+ * blocks: a log that can't be written safely loses only this text.
+ *
+ * `target.base` is created `0700` when missing and may be a symlink the
+ * user made; it must then be a directory the user owns that no one else
+ * can write to. Each of `target.levels` below it is created `0700` and
+ * must be a real directory (not a symlink) passing the same checks. The
+ * file must sit directly in the last of them. It is opened with
+ * {@link OPEN_FLAGS}, and after the open it must be a regular file with
+ * one link that the user owns, still at the same path, in the same
+ * directory as was checked. On a host with no user ids (Windows), the
+ * log is off.
+ */
+export function appendLine(target, text) {
+  let fd
+  try {
+    const uid = process.getuid?.()
+    if (uid === undefined || OPEN_FLAGS === null || typeof text !== 'string') return false
+    if (typeof target?.file !== 'string' || !target.file) return false
+    const directory = logDirectory(target, uid)
+    if (!directory || resolve(dirname(target.file)) !== resolve(directory.path)) return false
+    fd = openSync(target.file, OPEN_FLAGS, 0o600)
+    const stats = fstatSync(fd)
+    if (fileProblem(stats, uid)) return false
+    if (!sameEntry(lstatSync(target.file), stats) || !sameEntry(directory.look(directory.path), directory.stats)) return false
+    const buffer = Buffer.from(text)
+    return writeSync(fd, buffer, 0, buffer.length) === buffer.length
+  } catch {
+    return false
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+  }
+}
+
+/**
+ * The checked log directory for `target`, made where missing: its path,
+ * its stats, and how to look at it again. Null when a level fails a
+ * check. Throws on a file-system error, which the caller catches.
+ */
+function logDirectory({ base, levels }, uid) {
+  if (typeof base !== 'string' || !base || !Array.isArray(levels)) return null
+  mkdirSync(base, { recursive: true, mode: 0o700 })
+  let directory = { path: base, look: statSync, stats: statSync(base) }
+  if (directoryProblem(directory.stats, uid)) return null
+  for (const level of levels) {
+    if (typeof level !== 'string' || !level || level === '.' || level === '..' || /[\\/]/.test(level)) return null
+    const path = join(directory.path, level)
+    try {
+      mkdirSync(path, { mode: 0o700 })
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error
+    }
+    directory = { path, look: lstatSync, stats: lstatSync(path) }
+    if (directoryProblem(directory.stats, uid)) return null
+  }
+  return directory
+}
+
+function sameEntry(a, b) {
+  return a.dev === b.dev && a.ino === b.ino
+}
+
+/**
+ * The longest decision line, newline included. Kept to one small write
+ * so that parallel appends on a local file system stay whole.
+ */
+export const LINE_CAP = 4096
+
+/** Keys an over-long line keeps longest: what it is and when it was. */
+const IDENTITY = new Set(['v', 'id', 'at'])
+
+/**
+ * `entry` as one JSON line of at most `cap` bytes, or null when it is
+ * not a plain object that JSON can write. An over-long entry is cut and
+ * gets `truncated: true`: items come off the end of its last non-empty
+ * array first, then whole keys from the end, keeping `v`, `id` and `at`
+ * until nothing else is left. The entry passed in is not changed.
+ */
+export function formatDecisionLine(entry, cap = LINE_CAP) {
+  try {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return null
+    let line = `${JSON.stringify(entry)}\n`
+    if (Buffer.byteLength(line) <= cap) return line
+    const cut = { ...entry, truncated: true }
+    for (;;) {
+      line = `${JSON.stringify(cut)}\n`
+      const size = Buffer.byteLength(line)
+      if (size <= cap) return line
+      if (!shorten(cut, size > 2 * cap)) break
+    }
+    return `${JSON.stringify(typeof entry.v === 'number' ? { v: entry.v, truncated: true } : { truncated: true })}\n`
+  } catch {
+    return null
+  }
+}
+
+/** Makes `cut` shorter by one step, halving an array when it is far over; false when only identity is left. */
+function shorten(cut, far) {
+  const keys = Object.keys(cut).filter((key) => key !== 'truncated').reverse()
+  const list = keys.find((key) => Array.isArray(cut[key]) && cut[key].length > 0)
+  if (list) {
+    const items = cut[list]
+    cut[list] = items.slice(0, far ? Math.floor(items.length / 2) : items.length - 1)
+    return true
+  }
+  const drop = keys.find((key) => !IDENTITY.has(key))
+  if (drop === undefined) return false
+  delete cut[drop]
+  return true
+}
+
+/** Formats `entry` ({@link formatDecisionLine}) and appends it ({@link appendLine}); false when the line was dropped. */
+export function appendDecisionLine(target, entry) {
+  const line = formatDecisionLine(entry)
+  return line !== null && appendLine(target, line)
+}
+
+/**
+ * The log file's name for the time `now`: one file per UTC month, never
+ * renamed. Change the naming here only.
+ */
+export function logFileName(now) {
+  const month = String(now.getUTCMonth() + 1).padStart(2, '0')
+  return `${now.getUTCFullYear()}-${month}.jsonl`
+}
+
+/**
+ * The default log directory, as a base the user chose (the XDG state
+ * directory, which may be a link) and the levels below it that the
+ * appender owns and checks one by one. Change the default location here
+ * only. Null when there is no home directory to put it in.
+ */
+export function defaultLogDirectory(env, home, projectDir) {
+  const xdg = env.XDG_STATE_HOME
+  // The XDG spec says a relative value is invalid and is to be ignored.
+  const base = typeof xdg === 'string' && isAbsolute(xdg) ? xdg : home ? join(home, '.local', 'state') : null
+  if (!base) return null
+  return { base, levels: ['probity', 'decisions', repositoryKey(projectDir)] }
+}
+
+/**
+ * Where the decision log goes, or null when it is off.
+ *
+ * `PROBITY_DECISION_LOG=off` turns it off. A path ending in `.jsonl`
+ * names the file; any other path names a directory of monthly files. A
+ * relative path is taken from `projectDir`. Unset or blank, the log goes
+ * to {@link defaultLogDirectory}.
+ *
+ * The result's `file` is the path to append to; `base` must be a
+ * directory only the user can write to, and each of `levels` a real
+ * directory below it (see {@link appendLine}).
+ */
+export function decisionLogTarget({ env = process.env, home = safeHome(), projectDir = process.cwd(), now = new Date() } = {}) {
+  const setting = typeof env.PROBITY_DECISION_LOG === 'string' ? env.PROBITY_DECISION_LOG.trim() : ''
+  if (setting.toLowerCase() === 'off') return null
+  if (setting) {
+    const path = resolve(projectDir, setting)
+    if (path.endsWith('.jsonl')) return { base: dirname(path), levels: [], file: path }
+    return { base: path, levels: [], file: join(path, logFileName(now)) }
+  }
+  const directory = defaultLogDirectory(env, home, projectDir)
+  if (!directory) return null
+  return { ...directory, file: join(directory.base, ...directory.levels, logFileName(now)) }
+}
+
+function safeHome() {
+  try {
+    return homedir()
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * The key that names a repository's log directory: a readable label and
+ * the first 8 hex digits of a SHA-256 of the git common directory's real
+ * path. Every worktree of a repository shares its common directory, so
+ * they share a key, and removing a worktree doesn't change it. Found
+ * from `.git` with file reads only, no `git` process. Outside git, the
+ * key comes from `dir`'s own real path. Never throws.
+ */
+export function repositoryKey(dir) {
+  const start = realOrResolved(dir)
+  const common = gitCommonDirectory(start)
+  const anchor = common ?? start
+  return `${repositoryLabel(anchor, common !== null)}-${createHash('sha256').update(anchor).digest('hex').slice(0, 8)}`
+}
+
+/**
+ * The label part of a key. For a common directory named `.git` (or any
+ * dot name, such as a bare clone kept in `.bare`), the folder holding
+ * it; otherwise its own name without `.git` (a bare repository, or a
+ * submodule's directory under `.git/modules`).
+ */
+function repositoryLabel(anchor, isGit) {
+  let name = basename(anchor)
+  if (isGit) name = name.startsWith('.') ? basename(dirname(anchor)) : name.replace(/\.git$/, '')
+  const label = name.replace(/[^A-Za-z0-9._-]/g, '_').replace(/^\.+/, '').slice(0, 40)
+  return label || 'repo'
+}
+
+/** The real path of the git common directory for `start`, or null outside git. */
+function gitCommonDirectory(start) {
+  for (let dir = start; ; dir = dirname(dir)) {
+    const dotGit = join(dir, '.git')
+    const kind = fileKind(dotGit)
+    if (kind === 'directory') return realOrResolved(dotGit)
+    if (kind === 'file') return commonFromGitFile(dotGit)
+    if (dirname(dir) === dir) return null
+  }
+}
+
+/**
+ * A `.git` file says `gitdir: <path>`. A linked worktree's gitdir holds
+ * `commondir`, the path to the common directory; a submodule's gitdir is
+ * its own common directory. Null when the file doesn't lead to a
+ * directory.
+ */
+function commonFromGitFile(dotGit) {
+  const match = /^gitdir:\s*(.+?)\s*$/m.exec(smallText(dotGit) ?? '')
+  if (!match) return null
+  const gitdir = resolve(dirname(dotGit), match[1])
+  if (fileKind(gitdir) !== 'directory') return null
+  const pointer = smallText(join(gitdir, 'commondir'))?.trim()
+  const common = pointer ? resolve(gitdir, pointer) : gitdir
+  return fileKind(common) === 'directory' ? realOrResolved(common) : null
+}
+
+/** 'file', 'directory', or null for anything else or nothing. Follows links. */
+function fileKind(path) {
+  try {
+    const stats = statSync(path)
+    return stats.isFile() ? 'file' : stats.isDirectory() ? 'directory' : null
+  } catch {
+    return null
+  }
+}
+
+/** A short regular file's text, or null. Never opens a FIFO or a device. */
+function smallText(path) {
+  try {
+    const stats = statSync(path)
+    if (!stats.isFile() || stats.size > 4096) return null
+    return readFileSync(path, 'utf8')
+  } catch {
+    return null
+  }
+}
+
+function realOrResolved(path) {
+  try {
+    return realpathSync(path)
+  } catch {
+    return resolve(path)
+  }
+}
