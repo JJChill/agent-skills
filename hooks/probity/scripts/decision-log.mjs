@@ -50,6 +50,17 @@ export function fileProblem(stats, uid) {
  * can report it. Never throws: a log that can't be written safely loses
  * only this text.
  *
+ * What is bounded and what is not: the work is a fixed number of system
+ * calls (`mkdir` and `stat` for the base and each level, then `open`,
+ * `fstat`, `lstat`, one `write` of at most the text's size, and
+ * `close`), and no call waits for a FIFO's reader or follows a symlink
+ * at the file. Their time is not bounded. Each call is synchronous, and
+ * on a regular file `O_NONBLOCK` does nothing, so on a stalled network
+ * or FUSE mount or a busy disk, any of
+ * them can block in the kernel for as long as the file system takes,
+ * and nothing in this process can interrupt it. A caller that must
+ * answer in time runs this off its own path.
+ *
  * A `{ problem }` target from {@link decisionLogTarget} returns its
  * problem and creates nothing.
  *
@@ -301,7 +312,10 @@ function safeHome() {
  * key comes from `dir`'s own real path. The real path is the one
  * `realpath(3)` gives, which on a case- or normalization-insensitive
  * file system is the name on disk, not the one asked for; see
- * {@link keyForPath} for the rest. Never throws.
+ * {@link keyForPath} for the rest. Never throws. Never waits on a FIFO
+ * or reads a device, but its `realpath`, `open`, `stat` and `read`
+ * calls are synchronous and not bounded in time, as in
+ * {@link appendLine}.
  */
 export function repositoryKey(dir) {
   const start = realOrResolved(dir)
