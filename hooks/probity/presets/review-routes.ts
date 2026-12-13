@@ -55,54 +55,85 @@ const APPLE_UI_RESOURCES = ['**/*.xcassets/**', '**/*.storyboard', '**/*.xib', '
 /** The fields read, whichever preset's options type they come from. */
 type RoutedOptions = {
   drivingAdapterGlobs?: readonly string[]
+  designReviewGlobs?: readonly string[]
   adapterGlobs?: Globs
   vendorAdapterGlobs?: readonly string[]
 }
 
+/** The visual resources each mobile preset's design route takes, so a route made of these alone can be named. */
+const MOBILE_UI_RESOURCES: [ReviewRoutesPreset, readonly string[]][] = [
+  ['kotlin', ANDROID_UI_RESOURCES],
+  ['kmp', [...COMPOSE_UI_RESOURCES, ...ANDROID_UI_RESOURCES]],
+  ['swift', APPLE_UI_RESOURCES],
+]
+
 /**
  * Routes for `preset`, read from the same options the preset takes:
- * `design-conformance-reviewer` on the UI (the `drivingAdapterGlobs`;
- * for JS, unless they are set, `src/ui/**` and `src/components/**`;
- * plus the platform's visual resources),
+ * `design-conformance-reviewer` on the UI (`designReviewGlobs` when set,
+ * else the `drivingAdapterGlobs`; for JS, unless they are set,
+ * `src/ui/**` and `src/components/**`; plus the platform's visual
+ * resources),
  * skippable only as `no-visual-change` or `no-design-source`; and
  * `observability-coverage-auditor` on the integration points
  * (`adapterGlobs`, or the KMP adapter packages, plus
  * `vendorAdapterGlobs`). JS names no adapters, so it gets no
  * observability route. Options are matched structurally: only
- * `drivingAdapterGlobs`, `adapterGlobs` and `vendorAdapterGlobs` are
- * read, and `adapterGlobs` only for Kotlin and Swift.
+ * `drivingAdapterGlobs`, `designReviewGlobs`, `adapterGlobs` and
+ * `vendorAdapterGlobs` are read, `designReviewGlobs` only for Kotlin,
+ * KMP and Swift, and `adapterGlobs` only for Kotlin and Swift.
  */
 export function presetReviewRoutes<P extends ReviewRoutesPreset>(preset: P, options?: PresetOptions[P]): ReviewRoute[] {
-  const { drivingAdapterGlobs, adapterGlobs, vendorAdapterGlobs = [] } = (options ?? {}) as RoutedOptions
+  const { drivingAdapterGlobs, designReviewGlobs, adapterGlobs, vendorAdapterGlobs = [] } = (options ?? {}) as RoutedOptions
+  // The UI source the mobile design routes take: its own option first, so
+  // routing a screen to design review need not hold it to the thin-adapter rules.
+  const uiSources = designReviewGlobs ?? drivingAdapterGlobs ?? []
   switch (preset) {
     case 'js':
       return [designRoute(drivingAdapterGlobs ?? JS_DESIGN_SOURCES, JS_UI_RESOURCES)]
     case 'kotlin':
       return [
-        designRoute(drivingAdapterGlobs ?? [], ANDROID_UI_RESOURCES),
+        designRoute(uiSources, ANDROID_UI_RESOURCES),
         ...observabilityRoute([...(adapterGlobs ?? KOTLIN_ADAPTER_GLOBS), ...vendorAdapterGlobs]),
       ]
     case 'kmp':
       return [
-        designRoute(drivingAdapterGlobs ?? [], [...COMPOSE_UI_RESOURCES, ...ANDROID_UI_RESOURCES]),
+        designRoute(uiSources, [...COMPOSE_UI_RESOURCES, ...ANDROID_UI_RESOURCES]),
         ...observabilityRoute([...KMP_ADAPTER_GLOBS, ...vendorAdapterGlobs]),
       ]
     case 'swift':
       return [
-        designRoute(drivingAdapterGlobs ?? [], APPLE_UI_RESOURCES),
+        designRoute(uiSources, APPLE_UI_RESOURCES),
         ...observabilityRoute([...(adapterGlobs ?? SWIFT_ADAPTER_GLOBS), ...vendorAdapterGlobs]),
       ]
   }
   throw new Error(`presetReviewRoutes: unknown preset ${JSON.stringify(preset)}; use 'js', 'kotlin', 'kmp' or 'swift'`)
 }
 
+/**
+ * The mobile preset (`'kotlin'`, `'kmp'` or `'swift'`) whose design route
+ * among `routes` includes that preset's visual resources and nothing
+ * else, or `undefined` when there is none. Such a route never fires on a
+ * screen's source; `probity-scope-report` warns about it (#287).
+ */
+export function resourceOnlyDesignPreset(routes: readonly ReviewRoute[]): ReviewRoutesPreset | undefined {
+  for (const route of routes) {
+    if (route.agent !== DESIGN_REVIEWER || !route.paths) continue
+    const includes = route.paths.filter((glob) => !glob.startsWith('!'))
+    for (const [preset, resources] of MOBILE_UI_RESOURCES) {
+      const resourceIncludes = resources.filter((glob) => !glob.startsWith('!'))
+      if (includes.length === resourceIncludes.length && includes.every((glob) => resourceIncludes.includes(glob))) return preset
+    }
+  }
+  return undefined
+}
+
 /** Always has an include glob: the resources. A `!` glob, from the
  *  sources or the resources, excludes files from the whole route. */
-function designRoute(drivingAdapterGlobs: readonly string[], resources: readonly string[]): ReviewRoute {
+function designRoute(uiSources: readonly string[], resources: readonly string[]): ReviewRoute {
   return {
     agent: DESIGN_REVIEWER,
     why: 'UI sources or visual resources changed: check the screens against the design',
-    paths: [...drivingAdapterGlobs, ...resources],
+    paths: [...uiSources, ...resources],
     skip: [...DESIGN_SKIP_KEYS],
   }
 }
