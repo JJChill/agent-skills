@@ -454,3 +454,37 @@ export default { rules: [{ files: ['ui/palace/domain/**'], rules: [forbidContent
   assert.match(out, /claims 1 adapter\/DI\/UI-looking file/, out)
   assert.equal(code, 1, out)
 })
+
+// Issue #287: a mobile preset's design route on resources only never
+// routes a screen's source, so the report names the option to set.
+function routedConfig(preset, options) {
+  return `
+import { presetReviewRoutes } from ${JSON.stringify(join(HERE, '..', 'presets', 'review-routes.ts'))}
+function enforceTdd() { return { kind: 'pass' } }
+export const review = { routes: presetReviewRoutes(${JSON.stringify(preset)}, ${JSON.stringify(options)}) }
+export default { rules: [{ files: ['src/**'], rules: [enforceTdd] }] }
+`
+}
+
+for (const preset of ['kotlin', 'kmp', 'swift']) {
+  test(`warns under --strict when the ${preset} design route covers resources only`, (t) => {
+    const dir = workspace(t, { 'probity.config.mjs': routedConfig(preset, {}), 'src/a.kt': 'x' })
+    const { code, out } = strictReport(dir)
+    assert.equal(code, 1, out)
+    assert.match(out, new RegExp(`the ${preset} preset's design-conformance-reviewer route covers visual resources only`), out)
+    assert.match(out, /set designReviewGlobs/, out)
+  })
+}
+
+for (const [name, preset, options] of [
+  ['designReviewGlobs', 'kotlin', { designReviewGlobs: ['**/ui/**'] }],
+  ['drivingAdapterGlobs', 'swift', { drivingAdapterGlobs: ['App/**/*View.swift'] }],
+  ['the JS preset', 'js', {}],
+]) {
+  test(`does not warn about the design route with ${name}`, (t) => {
+    const dir = workspace(t, { 'probity.config.mjs': routedConfig(preset, options), 'src/a.kt': 'x' })
+    const { code, out } = strictReport(dir)
+    assert.doesNotMatch(out, /covers visual resources only/, out)
+    assert.equal(code, 0, out)
+  })
+}

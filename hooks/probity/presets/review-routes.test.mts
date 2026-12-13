@@ -8,7 +8,14 @@ import { fileURLToPath } from 'node:url'
 
 import { createJiti } from 'jiti'
 
+import type { RuleEntry } from '@nizos/probity'
+
 import { presetReviewRoutes, type PresetOptions, type ReviewRoutesPreset } from '../index.ts'
+import { kmpRuleEntries } from './kmp.ts'
+import { kotlinRuleEntries } from './kotlin.ts'
+import { resourceOnlyDesignPreset } from './review-routes.ts'
+import { swiftRuleEntries } from './swift.ts'
+import { isRuleBlock } from '../rules/scoping.ts'
 import { validateReviewConfig, type ReviewConfig, type ReviewRoute } from '../rules/review-config.ts'
 import { routeReview } from '../rules/review-router.ts'
 
@@ -57,6 +64,13 @@ const cases: [string, ReviewRoutesPreset, PresetOptions[ReviewRoutesPreset], str
   ['an Xcode preview asset', 'swift', {}, 'App/Preview Content/Preview Assets.xcassets/Sample.imageset/Contents.json', {}],
   ['a preview view under Preview Content', 'swift', { drivingAdapterGlobs: ['App/**/*View.swift'] }, 'App/Preview Content/SampleView.swift', {}],
   ['Swift core code', 'swift', {}, 'App/Sources/Modules/Order/Order.swift', {}],
+  // Issue #287: designReviewGlobs names the UI source for the design route alone.
+  ['a Compose screen named by designReviewGlobs', 'kotlin', { designReviewGlobs: ['**/src/main/**/ui/**'] }, 'app/src/main/java/a/ui/Screen.kt', { [DESIGN]: DESIGN_KEYS }],
+  ['a Kotlin driving adapter outside designReviewGlobs', 'kotlin', { drivingAdapterGlobs: ['cli/**'], designReviewGlobs: ['**/ui/**'] }, 'cli/src/main/kotlin/Command.kt', {}],
+  ['an Android layout beside designReviewGlobs', 'kotlin', { designReviewGlobs: ['**/ui/**'] }, 'app/src/main/res/layout/main.xml', { [DESIGN]: DESIGN_KEYS }],
+  ['a KMP screen named by designReviewGlobs', 'kmp', { designReviewGlobs: ['**/composeApp/src/**'] }, 'composeApp/src/commonMain/kotlin/a/Home.kt', { [DESIGN]: DESIGN_KEYS }],
+  ['a SwiftUI view named by designReviewGlobs', 'swift', { designReviewGlobs: ['App/Sources/**/*View.swift'] }, 'App/Sources/Modules/Order/OrderView.swift', { [DESIGN]: DESIGN_KEYS }],
+  ['a Swift driving adapter outside designReviewGlobs', 'swift', { drivingAdapterGlobs: ['App/Sources/**/*View.swift'], designReviewGlobs: ['App/Sources/**/Screens/**'] }, 'App/Sources/Modules/Order/OrderView.swift', {}],
 ]
 
 for (const [label, preset, options, file, expected] of cases) {
@@ -80,6 +94,25 @@ test('should give every preset routes that pass validation, with plain reasons a
 
 test('should give JS no observability route, since its options name no adapters', () => {
   assert.deepEqual(presetReviewRoutes('js').map((route) => route.agent), [DESIGN])
+})
+
+test('should leave the thin-adapter rules off when only designReviewGlobs is set', () => {
+  const thin = (entries: RuleEntry[]) =>
+    entries.some((entry) => isRuleBlock(entry) && entry.rules.some((rule) => /ThinDrivingAdapter/.test(rule.name)))
+  const options = { designReviewGlobs: ['**/ui/**'] }
+  assert.equal(thin(kotlinRuleEntries('/repo', options)), false, 'kotlin')
+  assert.equal(thin(kmpRuleEntries('/repo', options)), false, 'kmp')
+  assert.equal(thin(swiftRuleEntries('/repo', options)), false, 'swift')
+})
+
+test('should name the mobile presets whose design route covers resources only', () => {
+  assert.equal(resourceOnlyDesignPreset(presetReviewRoutes('kotlin')), 'kotlin')
+  assert.equal(resourceOnlyDesignPreset(presetReviewRoutes('kmp')), 'kmp')
+  assert.equal(resourceOnlyDesignPreset(presetReviewRoutes('swift')), 'swift')
+  assert.equal(resourceOnlyDesignPreset(presetReviewRoutes('js', { drivingAdapterGlobs: [] })), undefined)
+  assert.equal(resourceOnlyDesignPreset(presetReviewRoutes('kotlin', { designReviewGlobs: ['**/ui/**'] })), undefined)
+  assert.equal(resourceOnlyDesignPreset(presetReviewRoutes('swift', { drivingAdapterGlobs: ['App/**/*View.swift'] })), undefined)
+  assert.equal(resourceOnlyDesignPreset([]), undefined)
 })
 
 test('should compose with a project\'s own routes', () => {

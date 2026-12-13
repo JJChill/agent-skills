@@ -38,7 +38,11 @@ import { kotlinRuleEntries, type KotlinPresetOptions } from '@jjchill/probity-ru
 const ROOT = dirname(fileURLToPath(import.meta.url))
 
 // The preset's options, shared by its rules and the review routes below.
-const OPTIONS: KotlinPresetOptions = {}
+const OPTIONS: KotlinPresetOptions = {
+  // Your UI source, routed to design-conformance-reviewer (until set, only
+  // resource changes are; probity-scope-report warns):
+  // designReviewGlobs: ['**/src/main/**/ui/**', '!**/*Preview*.kt'],
+}
 
 // Files whose change needs a review record: all but Markdown, plain text
 // and docs/, so a documentation-only merge needs none.
