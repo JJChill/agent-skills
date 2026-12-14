@@ -20,7 +20,7 @@ import { closeSync, constants, fstatSync, linkSync, lstatSync, openSync, readSyn
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { appendLine, checkedLogDirectory, decisionLogTarget, errorsFileFor, fileProblem, formatDecisionLine } from './decision-log.mjs'
+import { OUTSIDE, appendLine, checkedLogDirectory, decisionLogTarget, errorsFileFor, fileProblem, formatDecisionLine } from './decision-log.mjs'
 
 /**
  * The most standard input read. A line is at most 4,096 bytes, so more
@@ -158,10 +158,14 @@ export function hashPath(key, path) {
   return createHmac('sha256', key).update(path).digest('hex').slice(0, 16)
 }
 
+/** `path` hashed under `key`, except the marker {@link OUTSIDE}, which is no path and stays as it is. */
+const hashedOrMarker = (key, path) => (path === OUTSIDE ? path : hashPath(key, path))
+
 /**
  * `line` with `file` and each of `writes` hashed under `key`; with no
  * key, both are dropped and `missing` says so, so no path is ever
- * written in plain when hashing was asked for. Every key keeps its place
+ * written in plain when hashing was asked for. The marker
+ * {@link OUTSIDE} is kept as it is. Every key keeps its place
  * in schema order (`rules`, then `kiro`, then `truncated` last); a new
  * `missing` goes where the schema puts it, after `ms`. The hook measured
  * the line before the paths were hashed, so a line that loses `kiro` to
@@ -182,8 +186,8 @@ export function withHashedPaths(line, key) {
     }
     if (name === 'file' || name === 'writes') {
       if (!key) continue
-      if (name === 'file' && typeof value === 'string') out.file = hashPath(key, value)
-      else if (name === 'writes' && Array.isArray(value)) out.writes = value.map((path) => hashPath(key, String(path)))
+      if (name === 'file' && typeof value === 'string') out.file = hashedOrMarker(key, value)
+      else if (name === 'writes' && Array.isArray(value)) out.writes = value.map((path) => hashedOrMarker(key, String(path)))
       else out[name] = value
       continue
     }

@@ -179,6 +179,13 @@ function sameEntry(a, b) {
 export const LINE_CAP = 4096
 
 /**
+ * What the hook writes in `file` or `writes` for a path outside every
+ * tree, so no absolute path reaches the line. A marker, not a path: the
+ * writer keeps it as it is when it hashes paths.
+ */
+export const OUTSIDE = '(outside)'
+
+/**
  * Keys an over-long line keeps longest: what it is, when it was, and
  * what was decided, by whom and how long it took. The judged agent
  * chooses `file` and `writes`, which come before `decision` in schema
