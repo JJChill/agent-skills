@@ -285,7 +285,7 @@ def cmd_event():
     transcript = os.environ.get("TRANSCRIPT_TMP") or ""
     if transcript:
         payload["transcript_path"] = transcript
-    # The Kiro session, so the shim's log can name it.
+    # The Kiro session, so the decision line can name it.
     session = event.get("session_id")
     if isinstance(session, str) and session:
         payload["session_id"] = session
