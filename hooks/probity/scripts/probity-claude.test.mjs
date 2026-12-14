@@ -655,6 +655,8 @@ function hookEnv(extra = {}) {
   delete env.PROBITY_CLAUDE_TIMEOUT_S
   // A run of the suite from inside a Kiro hook would otherwise label every line kiro.
   delete env.PROBITY_KIRO_HOOK_STARTED
+  delete env.PROBITY_KIRO_STAGES
+  delete env.KIRO_SESSION_ID
   delete env.PROBITY_HARNESS
   return { ...env, ...extra }
 }
@@ -1697,6 +1699,47 @@ test('a call from the Kiro shim is labelled kiro by its start-time marker, and P
   assert.equal('reason' in (await label({ PROBITY_KIRO_HOOK_STARTED: '1797219455', PROBITY_DECISION_LOG_REASONS: '0' })), false)
 })
 
+// Issue #267, PR 3: the shim's stage timings (PROBITY_KIRO_STAGES, epoch
+// seconds) go into the wrapper's line under `kiro`, last, as whole
+// milliseconds from PROBITY_KIRO_HOOK_STARTED, with only names of the
+// report's NAME form.
+test('a call from the Kiro shim carries its stage timings under kiro, last, filtered (#267)', async (t) => {
+  const dir = ruleProject(t, "return { kind: 'violation', reason: 'judged' }")
+  const { log, env } = logSetup(t)
+  const run = async (extra) => {
+    const id = hookId()
+    runHook(dir, { env: env({ PROBITY_HOOK_ID: id, ...extra }) })
+    return (await linesWith(log, id))[0]
+  }
+  const stages = ['worktree=1797219455.012345', 'input=1797219455,5', 'x;y=1797219456', 'CANARY(=nope', 'late=1797299999', 'early=1797219000', `${'n'.repeat(81)}=1797219456`, 'transcript=1797219456.25', 'bare', '=1797219456'].join(' ')
+  const line = await run({ PROBITY_KIRO_HOOK_STARTED: '1797219455', PROBITY_KIRO_STAGES: stages })
+  assert.equal(Object.keys(line).at(-1), 'kiro', JSON.stringify(line))
+  assert.deepEqual(line.kiro, { stages: { worktree: 12, input: 500, transcript: 1250 } })
+  assert.ok(!JSON.stringify(line).includes('CANARY'))
+  assert.equal('kiro' in (await run({ PROBITY_KIRO_STAGES: stages })), false, 'no kiro object without the shim marker')
+  assert.equal('kiro' in (await run({ PROBITY_KIRO_HOOK_STARTED: '1797219455' })), false, 'no kiro object without stages')
+})
+
+// kiro-cli 3.x: KIRO_SESSION_ID is the root conversation, and the event's
+// session_id (which the shim copies into the payload) is the session of
+// the agent that made the call, a sub-agent's own when it differs.
+test('under the Kiro shim the root session is the line\'s session and a differing event session its agent (#267)', async (t) => {
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const { log, env } = logSetup(t)
+  const run = async (extra, session = 'sess_child') => {
+    const id = hookId()
+    runHook(dir, { env: env({ PROBITY_HOOK_ID: id, ...extra }), payload: { session_id: session } })
+    const [line] = await linesWith(log, id)
+    return [line.session, line.agent]
+  }
+  const shim = { PROBITY_KIRO_HOOK_STARTED: '1797219455' }
+  assert.deepEqual(await run({ ...shim, KIRO_SESSION_ID: 'sess_root' }), ['sess_root', 'sess_child'])
+  assert.deepEqual(await run({ ...shim, KIRO_SESSION_ID: 'sess_child' }), ['sess_child', undefined])
+  assert.deepEqual(await run({ ...shim, KIRO_SESSION_ID: 'bad id\nCANARY' }), ['sess_child', undefined])
+  assert.deepEqual(await run({ ...shim, KIRO_SESSION_ID: 'sess_root' }, 'bad id'), ['sess_root', undefined])
+  assert.deepEqual(await run({ KIRO_SESSION_ID: 'sess_root' }), ['sess_child', undefined], 'outside the shim KIRO_SESSION_ID is not read')
+})
+
 test('a Bash call that writes into a second tree gives one line, with trees and the writes (#267)', { skip: !POSIX }, async (t) => {
   const { project, sibling } = siblingLayout(t, { siblingConfig: "export default { rules: [function sib() { return { kind: 'violation', reason: 'sib' } }] }\n" })
   writeFileSync(join(project, 'probity.config.ts'), ALLOW_ALL_CONFIG)
@@ -1885,6 +1928,18 @@ test('a line module that never loads, loads late or throws: one verdict, the sam
       assert.deepEqual(res.handed.map((handed) => handed.stdoutBefore), [res.stdout])
     }
   }
+})
+
+// PR 3: a bare line (the line module not loaded) holds no text it has not
+// checked, so the shim's stage names are left out with the tree and paths.
+test('a bare line leaves out the Kiro shim\'s stages, as it leaves out the tree and paths (#267)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const { log, env } = logSetup(t)
+  const id = hookId()
+  const res = runDriven(dir, { env: env({ PROBITY_HOOK_ID: id, PROBITY_KIRO_HOOK_STARTED: '1797219455', PROBITY_KIRO_STAGES: 'worktree=1797219455.5' }), seams: { load: 'throw' } })
+  assert.equal(res.status, 0, res.stderr)
+  const [line] = await linesWith(log, id)
+  assert.deepEqual([line.harness, line.missing, 'kiro' in line], ['kiro', ['decision-line'], false], JSON.stringify(line))
 })
 
 test('once a verdict is out, no later ending prints a second one or changes the status (#267)', { skip: !POSIX }, (t) => {
