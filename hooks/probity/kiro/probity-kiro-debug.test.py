@@ -10,9 +10,11 @@ environment on, so a prefix on the hook command in the project's own agent
 file is enough. A relative path lands under the project root, where the
 shim runs. With nothing set, no debug log is written.
 
-Lines in the decision log from a Kiro session are labelled by
-PROBITY_HARNESS; the translated payload has no `hook_event_name`, so
-without it the label is `unknown`.
+Lines in the decision log from a Kiro session are labelled `kiro`: the
+translated payload has no `hook_event_name`, but the shim exports
+PROBITY_KIRO_HOOK_STARTED, and probity-claude takes a well-formed value of
+it as the sign of a call from the shim. PROBITY_HARNESS, when set, still
+wins.
 """
 import json
 import os
@@ -111,12 +113,12 @@ with tempfile.TemporaryDirectory() as tmp:
     log = base / "decisions.jsonl"
     shim(PROBITY_DECISION_LOG=str(log))
     found = wait_for_line(log)
-    check("a Kiro call's decision line says harness unknown when PROBITY_HARNESS is not set",
-          len(found) == 1 and found[0]["harness"] == "unknown", found)
+    check("a Kiro call's decision line says harness kiro with nothing set, from the shim's own marker",
+          len(found) == 1 and found[0]["harness"] == "kiro", found)
     log.unlink(missing_ok=True)
-    shim("PROBITY_HARNESS=kiro ", PROBITY_DECISION_LOG=str(log))
+    shim("PROBITY_HARNESS=other ", PROBITY_DECISION_LOG=str(log))
     found = wait_for_line(log)
-    check("...and kiro with PROBITY_HARNESS=kiro on the hook command", len(found) == 1 and found[0]["harness"] == "kiro", found)
+    check("...and PROBITY_HARNESS on the hook command still wins", len(found) == 1 and found[0]["harness"] == "other", found)
 
 if failures:
     raise SystemExit(f"{len(failures)} check(s) failed")
