@@ -345,8 +345,21 @@ test('the wait for a just-linked key ends, and the paths are then left out', { s
 
 test('a key left with two links by a writer that was stopped is refused without waiting', { skip: process.platform === 'win32' }, (t) => {
   const { target } = keyWithTwoLinks(t)
+  // Three seconds either way is outside the two-second window: a clock that stepped back ends the wait too.
+  for (const shift of [3_000, -3_000]) {
+    let pauses = 0
+    assert.equal(pathKey(target, { pause: () => (pauses += 1), now: () => Date.now() + shift }), null, String(shift))
+    assert.equal(pauses, 0, String(shift))
+  }
+})
+
+test('a key refused for another reason is not waited for, however lately it changed', { skip: process.platform === 'win32' }, (t) => {
+  const log = join(temp(t), 'log')
+  const target = decisionLogTarget({ env: { PROBITY_DECISION_LOG: log }, projectDir: log })
+  assert.equal(pathKey(target)?.length, 32)
+  chmodSync(join(log, KEY_NAME), 0o644)
   let pauses = 0
-  assert.equal(pathKey(target, { pause: () => (pauses += 1), now: () => Date.now() + 60_000 }), null)
+  assert.equal(pathKey(target, { pause: () => (pauses += 1) }), null)
   assert.equal(pauses, 0)
 })
 
