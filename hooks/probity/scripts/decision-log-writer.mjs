@@ -11,15 +11,16 @@
  *
  * The first form never throws and always exits 0: a line it cannot
  * write is lost, and when the log directory itself is usable it notes
- * the reason in `errors.jsonl` there. `PROBITY_DECISION_LOG_PATHS=hash`
- * replaces `file` and each of `writes` with a keyed hash.
+ * the reason in the errors file beside the log (`errorsFileFor` in
+ * `decision-log.mjs`). `PROBITY_DECISION_LOG_PATHS=hash` replaces
+ * `file` and each of `writes` with a keyed hash.
  */
 import { createHmac, randomBytes } from 'node:crypto'
-import { closeSync, constants, fstatSync, linkSync, lstatSync, openSync, readSync, realpathSync, unlinkSync, writeSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { closeSync, constants, fstatSync, linkSync, lstatSync, openSync, readSync, readdirSync, realpathSync, unlinkSync, writeSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { appendLine, checkedLogDirectory, decisionLogTarget, fileProblem, formatDecisionLine } from './decision-log.mjs'
+import { appendLine, checkedLogDirectory, decisionLogTarget, errorsFileFor, fileProblem, formatDecisionLine } from './decision-log.mjs'
 
 /**
  * The most standard input read. A line is at most 4,096 bytes, so more
@@ -72,19 +73,26 @@ function keyTarget(target) {
 const KEY_READ_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
 const KEY_CREATE_FLAGS = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW
 
-/** The key at `file`: a regular file of this user's, one link, `0600`, exactly {@link KEY_BYTES} long; else null. */
-function readKey(file, uid) {
+/**
+ * The key at `file`: `{ key }` for a regular file of this user's, one
+ * link, `0600`, exactly {@link KEY_BYTES} long; `{ missing: true }` when
+ * there is none; else `{ problem }` in the log file's words
+ * (`fileProblem`'s, `open failed: <code>`), or `wrong size`.
+ */
+function keyState(file, uid) {
   let fd
   try {
     fd = openSync(file, KEY_READ_FLAGS)
     const stats = fstatSync(fd)
-    if (fileProblem(stats, uid) || stats.size !== KEY_BYTES) return null
+    const problem = fileProblem(stats, uid) ?? (stats.size === KEY_BYTES ? null : 'wrong size')
+    if (problem) return { problem }
     const key = Buffer.alloc(KEY_BYTES)
-    if (readSync(fd, key, 0, KEY_BYTES, 0) !== KEY_BYTES) return null
+    if (readSync(fd, key, 0, KEY_BYTES, 0) !== KEY_BYTES) return { problem: 'wrong size' }
     const now = lstatSync(file)
-    return now.dev === stats.dev && now.ino === stats.ino ? key : null
-  } catch {
-    return null
+    return now.dev === stats.dev && now.ino === stats.ino ? { key, stats } : { problem: 'moved' }
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { missing: true }
+    return { problem: `open failed: ${typeof error?.code === 'string' && /^E[A-Z0-9]+$/.test(error.code) ? error.code : 'error'}` }
   } finally {
     if (fd !== undefined) {
       try {
@@ -92,6 +100,10 @@ function readKey(file, uid) {
       } catch {}
     }
   }
+}
+
+function readKey(file, uid) {
+  return keyState(file, uid).key ?? null
 }
 
 /**
@@ -166,12 +178,12 @@ export function withHashedPaths(line, key) {
   return rules === undefined ? out : { ...out, rules }
 }
 
-/** Notes `problem` in `errors.jsonl` beside the log, through the same appender; best effort. */
+/** Notes `problem` in the errors file beside the log ({@link errorsFileFor}), through the same appender; best effort. */
 function recordDrop(target, problem, now) {
-  if (typeof target.file !== 'string' || basename(target.file) === 'errors.jsonl') return
-  const errors = { ...target, file: join(dirname(target.file), 'errors.jsonl') }
+  const file = errorsFileFor(target)
+  if (file === null) return
   const line = formatDecisionLine({ at: now.toISOString(), problem })
-  if (line) appendLine(errors, line)
+  if (line) appendLine({ ...target, file }, line)
 }
 
 /**
@@ -201,24 +213,120 @@ export function writeDecision(text, { projectDir, env = process.env, home, now =
   }
 }
 
-/** What a user can do about a refused log file or directory, or null. */
+/**
+ * `path` quoted for a POSIX shell, or null when it holds a control
+ * character: a newline would split a pasted command, so such a path
+ * gets a description instead.
+ */
+function shellQuoted(path) {
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/u.test(path)) return null
+  return `'${path.replaceAll("'", "'\\''")}'`
+}
+
+/** What a user can do about a refused log file or directory: a command, `what` to do in words, and `why` beside it. */
+const REMEDIES = [
+  ['open to others', (q) => `chmod 600 ${q}`, 'make the file readable and writable by its owner only'],
+  ['writable by others', (q) => `chmod go-w ${q}`, 'remove write permission for the group and others from the directory'],
+  ['links', (q) => `the file has another hard link: move ${q} away and the next line starts a new one`, 'move the file away, as it has another hard link; the next line starts a new one'],
+  ['not a regular file', (q) => `move ${q} away`, 'move it away'],
+  ['not a directory', (q) => `move ${q} away`, 'move it away'],
+]
+
+/** The remedy line for `problem` at `path`, or null when there is none. */
 function remedy(problem, path) {
-  if (problem.endsWith('open to others')) return `chmod 600 '${path}'`
-  if (problem.endsWith('writable by others')) return `chmod go-w '${path}'`
-  if (problem.endsWith('links')) return `the file has another hard link: move '${path}' away and the next line starts a new one`
-  if (problem.endsWith('not a regular file') || problem.endsWith('not a directory')) return `move '${path}' away`
-  return null
+  const fix = REMEDIES.find(([end]) => problem.endsWith(end))
+  return fix ? fixLine(path, fix[1], fix[2]) : null
+}
+
+/** `To fix it:` with the command for `path`, or the words alone when the path can't be quoted safely. */
+function fixLine(path, command, words) {
+  const quoted = shellQuoted(path)
+  return quoted === null
+    ? `To fix it: ${words}. No command is printed, because the path holds a control character.`
+    : `To fix it: ${command(quoted)}`
+}
+
+/** The names in `directory` of key scratch files whose writer is gone (`.path-hash-key.<pid>.<hex>`). */
+function leftoverKeys(directory) {
+  const pattern = new RegExp(`^${KEY_NAME.replace('.', '\\.')}\\.([1-9]\\d*)\\.[0-9a-f]+$`)
+  let names
+  try {
+    names = readdirSync(directory)
+  } catch {
+    return []
+  }
+  return names.filter((name) => {
+    const pid = pattern.exec(name)?.[1]
+    if (pid === undefined) return false
+    try {
+      process.kill(Number(pid), 0)
+      return false
+    } catch (error) {
+      return error?.code === 'ESRCH'
+    }
+  })
+}
+
+/** The same file system entry, by device and inode; false when either can't be looked at. */
+function sameFile(a, b) {
+  try {
+    const [x, y] = [lstatSync(a), lstatSync(b)]
+    return x.dev === y.dev && x.ino === y.ino
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The `--check` lines about the path-hash key for `target`, and whether
+ * a refused key fails the check. Only looks: the key is made by the
+ * next hook call. A refused key is named in the log file's words, with
+ * a remedy: remove the key, so the next call makes a new one, whose
+ * hashes do not match the old key's. A writer stopped between linking
+ * its scratch file into place and removing it leaves the key with two
+ * links; removing the scratch file then fixes it and keeps the key.
+ * Other scratch files a stopped writer left are listed: they are never
+ * read, but each holds random bytes the user may want gone.
+ */
+function checkKey(target, uid) {
+  const directory = checkedLogDirectory(keyTarget(target))
+  if (directory.problem) return { failed: true, lines: [`The path-hash key has nowhere to go: ${directory.problem}.`] }
+  const file = join(directory.path, KEY_NAME)
+  const leftovers = leftoverKeys(directory.path).map((name) => join(directory.path, name))
+  const state = keyState(file, uid)
+  const lines = []
+  let failed = false
+  if (state.key) lines.push('Paths are hashed.')
+  else if (state.missing) lines.push('Paths are hashed; the key is made on the next hook call.')
+  else {
+    failed = true
+    lines.push(`Paths are hashed, but the key is refused, so lines are written without paths: ${file}: key file: ${state.problem}.`)
+    const linked = state.problem === 'links' ? leftovers.find((leftover) => sameFile(leftover, file)) : undefined
+    if (linked) lines.push(fixLine(linked, (q) => `rm ${q} (the key stays, so hashes keep matching)`, 'remove the leftover scratch file that is the second link; the key stays, so hashes keep matching'))
+    else lines.push(fixLine(file, (q) => `rm ${q} (hashes made after this will not match older ones)`, 'remove the key file; hashes made after this will not match older ones'))
+  }
+  for (const leftover of leftovers) {
+    if (state.problem === 'links' && sameFile(leftover, file)) continue
+    const quoted = shellQuoted(leftover)
+    lines.push(`Left by a writer that was stopped, not in use: ${quoted ?? 'a scratch key file whose path holds a control character'}`)
+  }
+  return { failed, lines }
 }
 
 const CHECK_FLAGS = constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK
 
 /**
  * The `--check` report for `projectDir`: lines to print and the exit
- * code, 0 when the log is off or a line can be written, 1 otherwise. It
- * makes the log's directories as the next hook call would, so their
- * checks are the appender's own, but never the log file itself.
+ * code, 0 when the log is off or a line can be written, 1 otherwise (a
+ * refused path-hash key included, and a host with no user ids, where no
+ * line is ever written). It makes the log's directories as the next
+ * hook call would, so their checks are the appender's own, but never a
+ * file: not the log, and not the path-hash key.
  */
 export function checkLog({ projectDir, env = process.env, home, now = new Date() } = {}) {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined
+  if (uid === undefined) return { code: 1, lines: ['The decision log is not supported on this platform: it needs user ids to check who owns its files.'] }
   const target = decisionLogTarget({ env, projectDir, now, ...(home !== undefined && { home }) })
   if (target === null) return { code: 0, lines: [`The decision log is off (PROBITY_DECISION_LOG=${env.PROBITY_DECISION_LOG}).`] }
   if (target.problem) return { code: 1, lines: [`The decision log has nowhere to go: ${target.problem}.`] }
@@ -226,12 +334,11 @@ export function checkLog({ projectDir, env = process.env, home, now = new Date()
   const fail = (problem, path) => {
     lines.push(`A line cannot be written there: ${path}: ${problem}.`)
     const fix = remedy(problem, path)
-    if (fix) lines.push(`To fix it: ${fix}`)
+    if (fix) lines.push(fix)
     return { code: 1, lines }
   }
   const directory = checkedLogDirectory(target)
   if (directory.problem) return fail(directory.problem, dirname(target.file))
-  const uid = process.getuid?.()
   let fd
   try {
     fd = openSync(target.file, CHECK_FLAGS)
@@ -248,10 +355,9 @@ export function checkLog({ projectDir, env = process.env, home, now = new Date()
       } catch {}
     }
   }
-  if (hashesPaths(env)) {
-    lines.push(pathKey(target) ? 'Paths are hashed.' : 'Paths are hashed, but the key cannot be made or read, so lines are written without paths.')
-  }
-  return { code: 0, lines }
+  if (!hashesPaths(env)) return { code: 0, lines }
+  const key = checkKey(target, uid)
+  return { code: key.failed ? 1 : 0, lines: [...lines, ...key.lines] }
 }
 
 async function main(argv) {

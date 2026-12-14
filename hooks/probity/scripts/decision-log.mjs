@@ -283,6 +283,29 @@ export function logFileName(now) {
 }
 
 /**
+ * Where the writer notes a line it could not write to `target.file`
+ * (a target from {@link decisionLogTarget}). In the default location,
+ * whose folder holds only this repository's log, it is `errors.jsonl`
+ * beside the monthly files. Where `PROBITY_DECISION_LOG` names a file
+ * or a folder, the folder is the user's and may hold other things, so
+ * the name comes from the log file's: `mine.errors.jsonl` beside
+ * `mine.jsonl`, `2026-05.errors.jsonl` beside `2026-05.jsonl`. A reader
+ * of the log skips every file named `errors.jsonl` or ending in
+ * `.errors.jsonl` ({@link isErrorsFile}). Null when `target.file` is
+ * itself such a file, so a refused errors file is not noted anywhere.
+ */
+export function errorsFileFor(target) {
+  if (typeof target?.file !== 'string' || isErrorsFile(basename(target.file))) return null
+  const defaultLocation = Array.isArray(target.levels) && target.levels.length > 0
+  return join(dirname(target.file), defaultLocation ? 'errors.jsonl' : basename(target.file).replace(/(\.jsonl)?$/, '.errors.jsonl'))
+}
+
+/** Whether a file named `name` holds dropped-line notes, not decision lines ({@link errorsFileFor}). */
+export function isErrorsFile(name) {
+  return name === 'errors.jsonl' || name.endsWith('.errors.jsonl')
+}
+
+/**
  * The default log directory, as a base the user chose (the XDG state
  * directory, which may be a link) and the levels below it that the
  * appender owns and checks one by one. Change the default location here

@@ -2,15 +2,15 @@
 // (issue #267). These tests run it as the hook does, as a program with
 // the line on stdin, always under a temp HOME or log directory.
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { logFileName, repositoryKey } from './decision-log.mjs'
-import { KEY_NAME, MAX_INPUT_BYTES } from './decision-log-writer.mjs'
+import { errorsFileFor, logFileName, repositoryKey } from './decision-log.mjs'
+import { KEY_NAME, MAX_INPUT_BYTES, checkLog } from './decision-log-writer.mjs'
 
 const WRITER = join(dirname(fileURLToPath(import.meta.url)), 'decision-log-writer.mjs')
 const LINE = { v: 1, id: '0123456789abcdef', at: '2026-01-05T10:00:00.000Z', harness: 'claude-code', tool: 'Write', file: 'src/Secret/Main.kt', decision: 'allow', ms: 3 }
@@ -76,7 +76,7 @@ test('hashed paths with a key that cannot be read: the paths are dropped, never 
   assert.deepEqual(second.missing, ['paths'])
 })
 
-test('a refused log file: the line is dropped and errors.jsonl beside it says why', (t) => {
+test('a refused log file: the line is dropped and the errors file beside it says why', (t) => {
   const home = temp(t)
   const log = join(home, 'log')
   const env = { HOME: home, PROBITY_DECISION_LOG: log }
@@ -85,7 +85,7 @@ test('a refused log file: the line is dropped and errors.jsonl beside it says wh
   chmodSync(file, 0o644)
   write(home, LINE, env)
   assert.equal(lines(file).length, 1)
-  const errors = lines(join(log, 'errors.jsonl'))
+  const errors = lines(file.replace(/\.jsonl$/, '.errors.jsonl'))
   assert.equal(errors.length, 1)
   assert.deepEqual(Object.keys(errors[0]), ['at', 'problem'])
   assert.equal(errors[0].problem, 'log file: open to others')
@@ -119,4 +119,146 @@ test('--check: off, writable, and a file open to others with its remedy', (t) =>
   const relative = check(home, { HOME: home, PROBITY_DECISION_LOG: 'relative/dir' })
   assert.equal(relative.status, 1)
   assert.deepEqual(readdirSync(home).sort(), ['log'])
+})
+
+// Issue #267, review O5: a folder the user picked may hold other files,
+// so a bare errors.jsonl there could belong to something else.
+test('a refused log the user named: the errors file is named after it, and the default location keeps errors.jsonl', (t) => {
+  const home = temp(t)
+  const mine = join(home, 'picked', 'mine.jsonl')
+  write(home, LINE, { HOME: home, PROBITY_DECISION_LOG: mine })
+  chmodSync(mine, 0o644)
+  write(home, LINE, { HOME: home, PROBITY_DECISION_LOG: mine })
+  assert.deepEqual(readdirSync(join(home, 'picked')).sort(), ['mine.errors.jsonl', 'mine.jsonl'])
+  assert.equal(lines(join(home, 'picked', 'mine.errors.jsonl'))[0].problem, 'log file: open to others')
+  const monthly = join(home, 'monthly')
+  write(home, LINE, { HOME: home, PROBITY_DECISION_LOG: monthly })
+  chmodSync(join(monthly, logFileName(new Date())), 0o644)
+  write(home, LINE, { HOME: home, PROBITY_DECISION_LOG: monthly })
+  assert.ok(existsSync(join(monthly, logFileName(new Date()).replace(/\.jsonl$/, '.errors.jsonl'))))
+  const project = join(home, 'project')
+  mkdirSync(project)
+  write(project, LINE, { HOME: home })
+  const folder = join(home, '.local', 'state', 'probity', 'decisions', repositoryKey(project))
+  chmodSync(join(folder, logFileName(new Date())), 0o644)
+  write(project, LINE, { HOME: home })
+  assert.equal(lines(join(folder, 'errors.jsonl')).length, 1)
+  assert.deepEqual(
+    [errorsFileFor({ base: '/b', levels: [], file: '/b/x.jsonl' }), errorsFileFor({ base: '/b', levels: ['p', 'd', 'k'], file: '/b/p/d/k/2026-01.jsonl' })],
+    ['/b/x.errors.jsonl', '/b/p/d/k/errors.jsonl'],
+  )
+})
+
+// Review O1: a refused key turned hashing off for good with no reason given.
+const keySetups = [
+  ['a symlink', (key) => { writeFileSync(`${key}.real`, Buffer.alloc(32, 1), { mode: 0o600 }); symlinkSync(`${key}.real`, key) }, 'open failed: ELOOP'],
+  ['a FIFO', (key) => execFileSync('mkfifo', [key]), 'not a regular file'],
+  ['31 bytes', (key) => writeFileSync(key, Buffer.alloc(31, 1), { mode: 0o600 }), 'wrong size'],
+  ['mode 0644', (key) => { writeFileSync(key, Buffer.alloc(32, 1)); chmodSync(key, 0o644) }, 'open to others'],
+]
+for (const [what, setup, problem] of keySetups) {
+  test(`--check names why a path-hash key that is ${what} is refused, gives the remedy, and exits 1`, { skip: process.platform === 'win32' }, (t) => {
+    const home = temp(t)
+    const log = join(home, 'log')
+    mkdirSync(log, { mode: 0o700 })
+    const key = join(log, KEY_NAME)
+    setup(key)
+    const res = check(home, { HOME: home, PROBITY_DECISION_LOG: log, PROBITY_DECISION_LOG_PATHS: 'hash' })
+    assert.equal(res.status, 1, res.stdout)
+    assert.ok(res.stdout.includes(`${key}: key file: ${problem}.`), res.stdout)
+    assert.ok(res.stdout.includes(`To fix it: rm '${key}' (hashes made after this will not match older ones)`), res.stdout)
+  })
+}
+
+test('--check on a key with a second link from a stopped writer: remove the leftover, and the hashes keep matching', { skip: process.platform === 'win32' }, (t) => {
+  const home = temp(t)
+  const log = join(home, 'log')
+  const env = { HOME: home, PROBITY_DECISION_LOG: log, PROBITY_DECISION_LOG_PATHS: 'hash' }
+  write(home, LINE, env)
+  const key = join(log, KEY_NAME)
+  const leftover = join(log, `${KEY_NAME}.99999999.abcdef012345`)
+  linkSync(key, leftover)
+  const res = check(home, env)
+  assert.equal(res.status, 1, res.stdout)
+  assert.ok(res.stdout.includes(`${key}: key file: links.`), res.stdout)
+  assert.ok(res.stdout.includes(`To fix it: rm '${leftover}' (the key stays, so hashes keep matching)`), res.stdout)
+  rmSync(leftover)
+  const other = join(log, `${KEY_NAME}.99999998.0123456789ab`)
+  writeFileSync(other, Buffer.alloc(32, 2), { mode: 0o600 })
+  const after = check(home, env)
+  assert.equal(after.status, 0, after.stdout)
+  assert.ok(after.stdout.includes('Paths are hashed.'), after.stdout)
+  assert.ok(after.stdout.includes(`Left by a writer that was stopped, not in use: '${other}'`), after.stdout)
+})
+
+test('--check never makes the key: it says the next hook call will', (t) => {
+  const home = temp(t)
+  const log = join(home, 'log')
+  const res = check(home, { HOME: home, PROBITY_DECISION_LOG: log, PROBITY_DECISION_LOG_PATHS: 'hash' })
+  assert.equal(res.status, 0, res.stdout)
+  assert.ok(res.stdout.includes('the key is made on the next hook call'), res.stdout)
+  assert.deepEqual(readdirSync(log), [])
+})
+
+// Review N2: the remedy is meant to be pasted into a shell.
+test('--check quotes a path with a single quote safely, and gives no command for a path with a control character', { skip: process.platform === 'win32' }, (t) => {
+  const home = temp(t)
+  for (const [name, safe] of [["it's here", true], ['it\nhere', false]]) {
+    const log = join(home, name)
+    write(home, LINE, { HOME: home, PROBITY_DECISION_LOG: log })
+    const file = join(log, logFileName(new Date()))
+    chmodSync(file, 0o644)
+    const res = check(home, { HOME: home, PROBITY_DECISION_LOG: log })
+    assert.equal(res.status, 1, res.stdout)
+    const fix = res.stdout.split('\n').filter((line) => line.startsWith('To fix it:'))
+    assert.equal(fix.length, 1, res.stdout)
+    if (safe) assert.equal(fix[0], `To fix it: chmod 600 '${file.replaceAll("'", "'\\''")}'`)
+    else {
+      assert.ok(!res.stdout.includes('chmod'), res.stdout)
+      assert.match(fix[0], /control character/)
+    }
+  }
+  // What the quoted command does, run by a shell: the file named, nothing else.
+  const file = join(home, "it's here", logFileName(new Date()))
+  const command = check(home, { HOME: home, PROBITY_DECISION_LOG: join(home, "it's here") }).stdout.split('\n').find((line) => line.startsWith('To fix it:')).slice('To fix it: '.length)
+  execFileSync('sh', ['-c', command])
+  assert.equal(statSync(file).mode & 0o777, 0o600)
+})
+
+// Review O3: with no user ids the appender refuses every line.
+test('--check on a host with no user ids says the log is not supported there, and exits 1', () => {
+  const saved = process.getuid
+  process.getuid = undefined
+  try {
+    const { code, lines: said } = checkLog({ projectDir: tmpdir(), env: { PROBITY_DECISION_LOG: join(tmpdir(), 'unused') } })
+    assert.equal(code, 1)
+    assert.deepEqual(said, ['The decision log is not supported on this platform: it needs user ids to check who owns its files.'])
+  } finally {
+    process.getuid = saved
+  }
+})
+
+// Review O6: two writers on first use must end with one key, so both
+// lines hash a path alike. Each pair's input goes out once both have
+// started, so their key creation overlaps.
+test('two writers racing on first use of the key hash a path alike', { skip: process.platform === 'win32', timeout: 30_000 }, async (t) => {
+  const home = temp(t)
+  const env = (dir) => ({ HOME: home, PROBITY_DECISION_LOG: dir, PROBITY_DECISION_LOG_PATHS: 'hash' })
+  const started = (child) => new Promise((done) => child.on('spawn', done))
+  const ended = (child) => new Promise((done) => child.on('close', done))
+  const pairs = Array.from({ length: 20 }, (_, i) => join(home, `race-${i}`))
+  await Promise.all(pairs.map(async (dir) => {
+    const children = [0, 1].map(() => spawn(process.execPath, [WRITER, home], { env: env(dir), stdio: ['pipe', 'ignore', 'ignore'] }))
+    await Promise.all(children.map(started))
+    // Node takes about 30 ms to reach the read; both are then waiting on stdin.
+    await new Promise((done) => setTimeout(done, 100))
+    for (const child of children) child.stdin.end(JSON.stringify(LINE))
+    await Promise.all(children.map(ended))
+  }))
+  for (const dir of pairs) {
+    const written = lines(join(dir, logFileName(new Date())))
+    assert.equal(written.length, 2, dir)
+    assert.match(written[0].file ?? '', /^[0-9a-f]{16}$/, JSON.stringify(written))
+    assert.equal(written[0].file, written[1].file, `${dir}: two keys`)
+  }
 })
