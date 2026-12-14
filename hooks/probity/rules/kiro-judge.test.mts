@@ -62,8 +62,8 @@ test('writes a judge agent with no tools and no hooks into its working directory
 })
 
 test('the working directory and chain state directory it creates are private (0700), whatever the umask (#268)', async () => {
-  // The default is <tmpdir>/probity-kiro-judge, which the Kiro shim's log
-  // shares and refuses when group- or world-writable.
+  // The default is <tmpdir>/probity-kiro-judge, which also holds the judge
+  // chain's state; private whatever the umask.
   const previous = process.umask(0o002)
   try {
     const dir = join(cwd(), 'probity-kiro-judge')

@@ -183,8 +183,7 @@ export type KiroJudgeOptions = {
 const DEFAULT_TIMEOUT_MS = 60_000
 const DEFAULT_FALLBACK_RESERVE_MS = 20_000
 // Directories this module creates are private whatever the umask: the
-// default, <tmpdir>/probity-kiro-judge, also holds the Kiro shim's log,
-// which refuses a group- or world-writable directory (#268).
+// default, <tmpdir>/probity-kiro-judge, holds the judge chain's state.
 const PRIVATE_DIR = 0o700
 // Less time than this left before the deadline is not worth a kiro-cli
 // start: a typical verdict takes 5–12 s.
