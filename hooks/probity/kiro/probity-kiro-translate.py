@@ -846,6 +846,12 @@ def _detached(fn):
             pass
         return
     try:
+        # The first child only starts a session and forks, so the hook's
+        # wait for it is short; the grandchild gives up every descriptor
+        # before it does anything else.
+        os.setsid()
+        if os.fork():
+            os._exit(0)
         null = os.open(os.devnull, os.O_RDWR)
         for fd in (0, 1, 2):
             os.dup2(null, fd)
@@ -854,9 +860,6 @@ def _detached(fn):
         except (ValueError, OSError):
             limit = 1024
         os.closerange(3, min(limit if limit > 0 else 1024, 65536))
-        os.setsid()
-        if os.fork():
-            os._exit(0)
         fn()
     except BaseException:
         pass
