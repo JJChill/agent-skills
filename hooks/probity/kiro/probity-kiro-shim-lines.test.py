@@ -82,6 +82,9 @@ def writers_running(base):
     the call will ever write is on disk. The test needs `ps`; `-ww` keeps
     a long command line from being cut."""
     res = subprocess.run(["ps", "-A", "-ww", "-o", "command="], capture_output=True, text=True, timeout=30)
+    if res.returncode != 0:
+        # A ps that refuses these options must not read as "no writers left".
+        raise SystemExit(f"ps -A -ww -o command= failed (exit {res.returncode}): {res.stderr.strip()[:300]}")
     return [line for line in res.stdout.splitlines() if str(base) in line]
 
 
@@ -465,6 +468,19 @@ with Scratch() as tmp:
     os.environ["PROBITY_DECISION_LOG"] = str(base / "unit.jsonl")
     check(f"the translator's off rule agrees with the appender's for {len(settings)} settings", not disagree,
           [repr(s) for s in disagree])
+
+    # The timeout message points at kiro.stages only when a line can be
+    # written: the log on and the decision-log module beside the translator.
+    clause = "Stage timings: the decision log's kiro.stages."
+    with_module = translate.timeout_message(1, [], time.time(), time.time() + 1)
+    real_path = translate._decision_log_path
+    translate._decision_log_path = lambda: str(base / "no-such-module.py")
+    try:
+        without_module = translate.timeout_message(1, [], time.time(), time.time() + 1)
+    finally:
+        translate._decision_log_path = real_path
+    check("the timeout message names kiro.stages with the module beside the translator, and not without it",
+          clause in with_module and clause not in without_module, (with_module[-80:], without_module[-80:]))
 
     # The module is loaded in the grandchild, not before the verdict: a
     # module that takes 3 s to load does not hold the hook.

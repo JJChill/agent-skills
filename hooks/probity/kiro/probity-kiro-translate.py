@@ -509,7 +509,7 @@ def timeout_message(seconds, events, started, now, log_path=None):
                  "PROBITY_KIRO_TIMEOUT_S (57 at most).")
     if log_path:
         parts.append(f"Timings: {log_path}.")
-    elif not decision_log_off():
+    elif not decision_log_off() and os.path.isfile(_decision_log_path()):
         parts.append("Stage timings: the decision log's kiro.stages.")
     return " ".join(parts)
 
@@ -705,13 +705,17 @@ LINE_JUDGE_EVENTS = 16
 LINE_MAX_MS = 3_600_000
 
 
+def _decision_log_path():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "probity-kiro-decision-log.py")
+
+
 def _decision_log():
     """probity-kiro-decision-log.py from this file's folder, or None when it
     is missing or broken (a project that copied an older shim), so the
     verdict never depends on it. No bytecode is written beside the shim."""
     try:
         import importlib.util
-        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "probity-kiro-decision-log.py")
+        path = _decision_log_path()
         if not os.path.isfile(path):
             return None
         sys.dont_write_bytecode = True
