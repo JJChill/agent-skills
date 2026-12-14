@@ -175,19 +175,34 @@ function sameEntry(a, b) {
  */
 export const LINE_CAP = 4096
 
-/** Keys an over-long line keeps longest: what it is and when it was. */
-const IDENTITY = new Set(['v', 'id', 'at'])
+/**
+ * Keys an over-long line keeps longest: what it is, when it was, and
+ * what was decided, by whom and how long it took. The judged agent
+ * chooses `file` and `writes`, which come before `decision` in schema
+ * order, so dropping keys from the end must never reach these.
+ */
+const IDENTITY = new Set(['v', 'id', 'at', 'decision', 'by', 'class', 'ms'])
+
+/**
+ * The longest identity value, as JSON, that the last cut keeps. Seven
+ * such values stay well under the cap, so the line always fits.
+ */
+const IDENTITY_VALUE_BYTES = 256
 
 /**
  * `entry` as one JSON line of at most `cap` bytes, or null when it is
  * not a plain object that JSON can write. An over-long entry is cut and
  * gets `truncated: true`: items come off the end of its last non-empty
- * array first, then whole keys from the end, keeping `v`, `id` and `at`
- * until nothing else is left. While the line is more than twice the cap,
- * each pass halves what it cuts; nearer the cap, a pass cuts as many
- * items or keys as cover the excess. After {@link MAX_PASSES} passes,
- * only the identity is kept. So the time stays close to linear in the
- * entry's size. The entry passed in is not changed.
+ * array first, then whole keys from the end, keeping the
+ * {@link IDENTITY} keys (`v`, `id`, `at`, `decision`, `by`, `class`,
+ * `ms`) until nothing else is left. While the line is more than twice
+ * the cap, each pass halves what it cuts; nearer the cap, a pass cuts
+ * as many items or keys as cover the excess. After {@link MAX_PASSES}
+ * passes, only the identity is kept, less any value longer than
+ * {@link IDENTITY_VALUE_BYTES} (a hook line's `by` passes the report's
+ * 400-character `CHAIN` form, but a line from elsewhere may not). So the
+ * time stays close to linear in the entry's size. The entry passed in
+ * is not changed.
  */
 export function formatDecisionLine(entry, cap = LINE_CAP) {
   try {
@@ -201,8 +216,11 @@ export function formatDecisionLine(entry, cap = LINE_CAP) {
       if (size <= cap) return line
       if (!shorten(cut, size, cap)) break
     }
-    const identity = { truncated: true }
-    for (const key of IDENTITY) if (key in entry) identity[key] = entry[key]
+    const identity = {}
+    for (const key of Object.keys(entry)) {
+      if (IDENTITY.has(key) && jsonBytes(entry[key]) <= IDENTITY_VALUE_BYTES) identity[key] = entry[key]
+    }
+    identity.truncated = true
     line = `${JSON.stringify(identity)}\n`
     if (Buffer.byteLength(line) <= cap) return line
     return `${JSON.stringify(typeof entry.v === 'number' ? { v: entry.v, truncated: true } : { truncated: true })}\n`
