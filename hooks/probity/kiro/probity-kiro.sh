@@ -44,8 +44,9 @@ export PROBITY_KIRO_HOOK_STARTED="$(date +%s)"
 # bash 3.2 does not, and its RANDOM is a 15-bit generator with a 32-bit seed,
 # so the id there is the start time, the process id and 12 random bits: two
 # calls share one only in the same second with the same process id. No
-# process is started for it.
-if [ -n "${SRANDOM:-}" ]; then
+# process is started for it. The shell's version decides, not whether
+# SRANDOM is set: before 5.1 an exported SRANDOM is an ordinary variable.
+if [ "${BASH_VERSINFO[0]:-0}" -gt 5 ] || { [ "${BASH_VERSINFO[0]:-0}" -eq 5 ] && [ "${BASH_VERSINFO[1]:-0}" -ge 1 ]; }; then
   printf -v PROBITY_HOOK_ID '%08x%08x' "$SRANDOM" "$SRANDOM"
 else
   printf -v PROBITY_HOOK_ID '%08x%05x%03x' "$PROBITY_KIRO_HOOK_STARTED" "$(($$ % 1048576))" "$((RANDOM % 4096))"
