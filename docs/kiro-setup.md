@@ -343,7 +343,8 @@ failing closed on a slow hook, which 3.x does not do).
 ## The debug log
 
 Probity's debug log appends one line per judged call with the payload,
-the response and each rule's trace. `probity-judge-report` reads it (see
+the response and each rule's trace. `probity-judge-report` reads it, and
+also reads the decision log, which needs no setting (see
 [the judge time report](../hooks/probity/docs/options.md#judge-time-report-probity-judge-report)).
 Under Kiro, turn it on with `PROBITY_DEBUG` in front of both `preToolUse`
 hook commands in the project's agent file, `.kiro/agents/<agent-name>.json`:

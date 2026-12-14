@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+
+import { repositoryKey } from './decision-log.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const SCRIPT = join(HERE, 'judge-report.ts')
@@ -263,10 +265,9 @@ test('a missing log is an error with usage', () => {
   assert.equal(res.status, 1)
   assert.match(res.stderr, /cannot read/)
   assert.match(res.stderr, /usage: probity-judge-report/)
-  assert.equal(spawnSync(TSX, [SCRIPT], { encoding: 'utf8' }).status, 1)
 })
 
-test('an unknown option, a second path, a directory or a period that ends before it starts is refused with usage', (t) => {
+test('an unknown option or a period that ends before it starts is refused with usage', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'judge-report-args-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const log = join(dir, 'debug.jsonl')
@@ -274,8 +275,6 @@ test('an unknown option, a second path, a directory or a period that ends before
   const cases = [
     [[log, '--jsno'], /unknown option --jsno/],
     [[log, '-j'], /unknown option -j/],
-    [[log, log], /one debug log/],
-    [[dir], /is a directory/],
     [[log, '--since', '2026-02-01', '--until', '2026-01-01'], /--since must be before --until/],
     [[log, '--since', '2026-01-01', '--until', '2026-01-01'], /--since must be before --until/],
     [[log, '--since'], /--since takes/],
@@ -296,10 +295,10 @@ test('an unknown option, a second path, a directory or a period that ends before
   assert.match(zoned.stdout, /Hook calls read: 3;/)
 })
 
-test('a file in which no line is a hook call gets a hint that it may be compressed or not a debug log', (t) => {
+test('a file in which no line is a hook call gets a hint that it may be compressed or not a Probity log', (t) => {
   const res = report(t, '\u001f\u008b\u0008 binary\n')
   assert.equal(res.status, 0, res.stderr)
-  assert.match(res.stderr, /no line was a Probity hook call: the file may be compressed or not a Probity debug log/)
+  assert.match(res.stderr, /no line was a Probity hook call: the file may be compressed or not a Probity debug log or decision log/)
   assert.equal(report(t, '').stderr, '', 'an empty file gets no hint')
 })
 
@@ -361,4 +360,342 @@ test('nothing from the log but counts, durations, dates and allowed names reache
     assert.doesNotMatch(res.stdout, /CANARY/i, `canary in ${args.join(' ') || 'text'} output`)
     assert.match(res.stdout, /\(other\)/)
   }
+})
+
+// ---- The decision log (#267) ----
+
+const ids = (n) => String(n).repeat(16).slice(0, 16)
+const TDD_CALL = (kind) => ({ judge: 'kiro', model: 'm1', effort: 'high', task: 'enforceTdd', kind, ms: 10 * U })
+/** A wrapper line: one judged rule, allowed. */
+const allowLine = (at, id, over = {}) =>
+  JSON.stringify({ v: 1, id, at, harness: 'kiro', session: 'sess-q7', tool: 'Write', file: 'src/A.kt', decision: 'allow', ms: 12, rules: [{ rule: 'enforceTdd', kind: 'pass', ms: 10, calls: [TDD_CALL('pass')] }], ...over })
+/** A wrapper line: the judge denied. */
+const denyLine = (at, id) =>
+  allowLine(at, id, { decision: 'deny', by: 'enforceTdd', class: 'policy', reasonHash: 'abcdefabcdef', reasonLen: 9, rules: [{ rule: 'enforceTdd', kind: 'violation', ms: 10, calls: [TDD_CALL('violation')] }] })
+const shimLine = (at, id, by, decision, kind) => JSON.stringify({ v: 1, id, at, harness: 'kiro', session: 'sess-q7', tool: 'Write', decision, by, ...(kind && { class: kind }), ms: 55_000 })
+
+function temp(t, prefix) {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return dir
+}
+/** Runs the report with `env` over the test's own, a key set to undefined removed. */
+function run(args, { env = {}, cwd } = {}) {
+  const merged = { ...process.env, ...env }
+  for (const [key, value] of Object.entries(merged)) if (value === undefined) delete merged[key]
+  return spawnSync(TSX, [SCRIPT, ...args], { encoding: 'utf8', env: merged, cwd, timeout: 30_000, maxBuffer: 1 << 26 })
+}
+const json = (res) => {
+  assert.equal(res.status, 0, res.stderr)
+  return JSON.parse(res.stdout)
+}
+
+test('a folder is read: its *.jsonl files in name order, not below it, with errors files and entries that are not regular files skipped unopened', (t) => {
+  const dir = temp(t, 'judge-report-folder-')
+  writeFileSync(join(dir, '2026-01.jsonl'), `${allowLine('2026-01-30T10:00:00.000Z', ids(1))}\n`)
+  writeFileSync(join(dir, '2026-02.jsonl'), `${denyLine('2026-02-02T10:00:00.000Z', ids(2))}\n`)
+  writeFileSync(join(dir, 'errors.jsonl'), `${allowLine('2026-02-03T10:00:00.000Z', ids(3))}\n`)
+  writeFileSync(join(dir, '2026-02.errors.jsonl'), `${allowLine('2026-02-03T10:00:00.000Z', ids(4))}\n`)
+  writeFileSync(join(dir, 'notes.txt'), `${allowLine('2026-02-03T10:00:00.000Z', ids(5))}\n`)
+  mkdirSync(join(dir, 'sub.jsonl'))
+  writeFileSync(join(dir, 'sub.jsonl', '2026-03.jsonl'), `${allowLine('2026-03-03T10:00:00.000Z', ids(6))}\n`)
+  mkdirSync(join(dir, 'nested'))
+  writeFileSync(join(dir, 'nested', '2026-03.jsonl'), `${allowLine('2026-03-03T10:00:00.000Z', ids(7))}\n`)
+  symlinkSync(join(dir, '2026-01.jsonl'), join(dir, 'link.jsonl'))
+  assert.equal(spawnSync('mkfifo', [join(dir, 'pipe.jsonl')]).status, 0, 'mkfifo')
+  const res = run([dir])
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.stdout, /^Read: 0 debug entries, 2 decision lines from 2 files; skipped unread: 2 errors files, 3 entries that are not a regular file$/m)
+  assert.match(res.stdout, /^Hook calls read: 2; lines skipped: 0$/m)
+  assert.match(res.stdout, /^Hook calls from decision lines by harness: kiro 2; by decision: allow 1, deny 1$/m)
+  const summary = json(run([dir, '--json']))
+  assert.deepEqual([summary.files, summary.errorsFiles, summary.notRegularFiles, summary.decisionLines, summary.hookCalls, summary.deniedHookCalls], [2, 2, 3, 2, 2, 1])
+  assert.deepEqual(summary.weeks.map((week) => week.week), ['2026-W05', '2026-W06'])
+  assert.doesNotMatch(res.stdout + res.stderr, new RegExp(dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+})
+
+test('a file reached twice is read once: given twice, given and inside a folder given, or through a link, for decision lines and debug entries alike', (t) => {
+  const dir = temp(t, 'judge-report-twice-')
+  const log = join(dir, '2026-01.jsonl')
+  writeFileSync(log, `${denyLine('2026-01-05T10:00:00.000Z', ids(1))}\n${allowLine('2026-01-05T11:00:00.000Z', ids(2))}\n`)
+  const summary = json(run([log, log, dir, '--json']))
+  assert.deepEqual([summary.files, summary.repeatedFiles, summary.decisionLines, summary.duplicateLines, summary.hookCalls, summary.judgeCalls, summary.deniedHookCalls], [1, 2, 2, 0, 2, 2, 1])
+  assert.match(run([log, log]).stdout, /^Read: 0 debug entries, 2 decision lines from 1 file; skipped unread: 1 file already read$/m)
+  const debug = join(dir, 'debug.log')
+  writeFileSync(debug, LOG)
+  const other = temp(t, 'judge-report-link2-')
+  symlinkSync(debug, join(other, 'via-link.log'))
+  const twice = json(run([debug, debug, join(other, 'via-link.log'), '--json']))
+  assert.deepEqual([twice.files, twice.repeatedFiles, twice.debugEntries, twice.hookCalls], [1, 2, 9, 9])
+})
+
+for (const [by, decision, kind, shimWins] of [
+  ['probity-kiro:timeout', 'timeout', 'timeout', true],
+  ['probity-kiro:error', 'error', 'infra', true],
+  ['probity-kiro:run', 'error', 'infra', true],
+  ['probity-kiro:bare-probity', 'allow', undefined, false],
+  ['probity-kiro:translate', 'deny', 'payload', false],
+]) {
+  test(`a wrapper line and a ${by} line with one id in two files, in either order`, (t) => {
+    const dir = temp(t, 'judge-report-pair-')
+    const wrapper = join(dir, '2026-01.jsonl')
+    const shim = join(dir, '2026-02.jsonl')
+    writeFileSync(wrapper, `${denyLine('2026-01-31T23:59:59.000Z', ids(1))}\n`)
+    writeFileSync(shim, `${shimLine('2026-02-02T00:00:01.000Z', ids(1), by, decision, kind)}\n`)
+    for (const order of [[wrapper, shim], [shim, wrapper], [dir]]) {
+      const summary = json(run([...order, '--json']))
+      const what = `${by}, ${order.length === 1 ? 'the folder' : order[0] === wrapper ? 'wrapper first' : 'shim first'}`
+      assert.deepEqual([summary.hookCalls, summary.duplicateLines, summary.shimDecisions, summary.deniedHookCalls], [1, 0, shimWins ? 1 : 0, shimWins ? 0 : 1], what)
+      assert.deepEqual(summary.decisions, { [shimWins ? decision : 'deny']: 1 }, what)
+      assert.deepEqual(summary.tasks.map((task) => [task.task, task.policyDenies, task.judgeCalls]), [['enforceTdd', 1, 1]], what)
+      assert.deepEqual(summary.weeks.map((week) => week.week), ['2026-W05'], `${what}: the call's week is the wrapper line's`)
+    }
+  })
+}
+
+test('with no path, it reads this repository\'s decision log where the hook writes it, or says why it cannot in one line', (t) => {
+  const home = temp(t, 'judge-report-home-')
+  const project = join(home, 'project')
+  mkdirSync(project)
+  const key = repositoryKey(project)
+  const write = (folder, files) => {
+    mkdirSync(folder, { recursive: true })
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(folder, name), text)
+  }
+  write(join(home, '.local', 'state', 'probity', 'decisions', key), {
+    '2026-01.jsonl': `${allowLine('2026-01-05T10:00:00.000Z', ids(1))}\n`,
+    '2026-02.jsonl': `${allowLine('2026-02-05T10:00:00.000Z', ids(2))}\n`,
+    'errors.jsonl': '{"at":"2026-02-05T10:00:00.000Z","problem":"log file: links"}\n',
+  })
+  write(join(home, 'state', 'probity', 'decisions', key), { '2026-03.jsonl': `${allowLine('2026-03-05T10:00:00.000Z', ids(3))}\n` })
+  write(join(home, 'named'), { '2026-01.jsonl': `${allowLine('2026-01-05T10:00:00.000Z', ids(4))}\n`, '2026-02.jsonl': `${allowLine('2026-02-05T10:00:00.000Z', ids(5))}\n`, '2026-03.jsonl': `${allowLine('2026-03-05T10:00:00.000Z', ids(6))}\n` })
+  write(home, { 'mine.jsonl': `${allowLine('2026-01-05T10:00:00.000Z', ids(7))}\n` })
+  const base = { HOME: home, XDG_STATE_HOME: undefined, PROBITY_DECISION_LOG: undefined }
+  const read = (env) => json(run(['--json'], { env: { ...base, ...env }, cwd: project }))
+  let summary = read({})
+  assert.deepEqual([summary.files, summary.errorsFiles, summary.hookCalls], [2, 1, 2], 'the default folder')
+  assert.deepEqual([read({ XDG_STATE_HOME: join(home, 'state') }).hookCalls], [1], 'under XDG_STATE_HOME')
+  summary = read({ PROBITY_DECISION_LOG: join(home, 'named') })
+  assert.deepEqual([summary.files, summary.hookCalls], [3, 3], 'a named folder: every month')
+  summary = read({ PROBITY_DECISION_LOG: '~/mine.jsonl' })
+  assert.deepEqual([summary.files, summary.hookCalls], [1, 1], 'a named file')
+  const text = run([], { env: base, cwd: project })
+  assert.equal(text.status, 0, text.stderr)
+  assert.ok(!text.stdout.includes(key) && !text.stdout.includes(home), 'no path or key is printed')
+
+  const CHECK = 'node node_modules/@jjchill/probity-rules/scripts/decision-log-writer\\.mjs --check'
+  write(join(home, 'folder.jsonl'), {})
+  for (const [env, message] of [
+    [{ PROBITY_DECISION_LOG: 'off' }, /^probity-judge-report: the decision log is off \(PROBITY_DECISION_LOG\); give a log to read$/],
+    [{ PROBITY_DECISION_LOG: 'relative/x.jsonl' }, /^probity-judge-report: no decision log to read: PROBITY_DECISION_LOG: not an absolute path$/],
+    [{ HOME: join(home, 'empty') }, new RegExp(`^probity-judge-report: no decision log yet at the configured location; run ${CHECK} to see where it is$`)],
+    [{ PROBITY_DECISION_LOG: join(home, 'none.jsonl') }, new RegExp(`^probity-judge-report: no decision log yet at the configured location; run ${CHECK} to see where it is$`)],
+    [{ PROBITY_DECISION_LOG: join(home, 'folder.jsonl') }, /^probity-judge-report: cannot read the decision log: not a regular file$/],
+  ]) {
+    const res = run([], { env: { ...base, ...env }, cwd: project })
+    assert.equal(res.status, 1, JSON.stringify(env))
+    assert.equal(res.stdout, '')
+    assert.equal(res.stderr.trimEnd().split('\n').length, 1, `one line: ${res.stderr}`)
+    assert.match(res.stderr.trimEnd(), message)
+  }
+  assert.ok(!existsSync(join(home, 'empty')), 'reading creates nothing')
+})
+
+test('--since and --until apply to the decision lines of every file, on the boundaries', (t) => {
+  const dir = temp(t, 'judge-report-period-')
+  writeFileSync(join(dir, '2026-01.jsonl'), `${allowLine('2026-01-31T23:59:59.999Z', ids(1))}\n${allowLine('2026-02-01T00:00:00.000Z', ids(2))}\n`)
+  writeFileSync(join(dir, '2026-02.jsonl'), `${allowLine('2026-02-28T23:59:59.999Z', ids(3))}\n${allowLine('2026-03-01T00:00:00.000Z', ids(4))}\n`)
+  const summary = json(run([join(dir, '2026-01.jsonl'), join(dir, '2026-02.jsonl'), '--since', '2026-02-01', '--until', '2026-03-01', '--json']))
+  assert.deepEqual([summary.hookCalls, summary.outsidePeriod, summary.from, summary.to], [2, 2, '2026-02-01T00:00:00.000Z', '2026-02-28T23:59:59.999Z'])
+})
+
+test('debug entries and decision lines in one run are both read, with a line saying a call in both is counted twice', (t) => {
+  const dir = temp(t, 'judge-report-mixed-')
+  writeFileSync(join(dir, 'debug.jsonl'), LOG)
+  writeFileSync(join(dir, '2026-01.jsonl'), `${denyLine('2026-01-05T10:00:00.000Z', ids(1))}\n`)
+  const res = run([join(dir, 'debug.jsonl'), join(dir, '2026-01.jsonl')])
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.stdout, /^Read: 9 debug entries, 1 decision line from 2 files$/m)
+  assert.match(res.stdout, /^Hook calls read: 10; /m)
+  assert.match(res.stdout, /^Debug entries and decision lines were both read: nothing in a debug entry ties it to its decision line, so a hook call in both is counted twice$/m)
+})
+
+test('a line of the decision log reaches the output only as counts and names of the allowed form, and never stderr', (t) => {
+  const dir = join(temp(t, 'judge-report-hostile-'), 'CANARYfolder')
+  mkdirSync(dir)
+  const C = 'CANARY "x"'
+  const lines = [
+    JSON.stringify({ v: 1, id: ids(1), at: '2026-01-05T10:00:00.000Z', harness: C, session: C, tool: C, file: C, writes: [C], decision: C, by: C, class: C, reasonHash: C, reason: C, ms: 1, missing: [C], rules: [{ rule: C, kind: 'violation', ms: 1, notes: [C], calls: [{ judge: C, model: C, effort: C, task: C, kind: C, ms: 1 }] }], kiro: { stages: { [C]: 1 } } }),
+    JSON.stringify({ v: 1, id: ids(2), at: '2026-01-05T10:00:00.000Z', harness: 'kiro', decision: 'deny', by: `probity-kiro:${C}`, class: C, ms: 1 }),
+    JSON.stringify({ v: 1, id: ids(3), at: '2026-01-05T10:00:00.000Z', decision: 'allow', harness: C.repeat(5_000) }),
+    JSON.stringify({ v: 1, id: C, at: C, decision: C }),
+    JSON.stringify({ v: 7, id: ids(4), at: C, decision: C, by: C }),
+    `{"v":1,"id":"${ids(5)}","at":"2026-01-05T10:00:00.000Z","decision":"allow","rules":[{"rule":"enforceTdd","kind":"pass","ms":1e400,"calls":[{"judge":"kiro","ms":-1},{"judge":"kiro","ms":1e300}]}]}`,
+  ]
+  writeFileSync(join(dir, 'CANARYname.jsonl'), `${lines.join('\n')}\n`)
+  for (const args of [[dir], [dir, '--json'], [join(dir, 'CANARYname.jsonl')]]) {
+    const res = run(args)
+    assert.equal(res.status, 0, res.stderr)
+    assert.equal(res.stderr, '')
+    assert.doesNotMatch(res.stdout, /CANARY/i, args.join(' '))
+    assert.match(res.stdout, /\(other\)/)
+  }
+  const summary = json(run([dir, '--json']))
+  assert.deepEqual([summary.decisionLines, summary.otherVersionLines, summary.skippedLines, summary.judgeMs], [3, 1, 3, 1])
+})
+
+test('a path that cannot be read, or is not a file or folder, fails with one line and exit 1, without waiting on a FIFO', (t) => {
+  const dir = temp(t, 'judge-report-unreadable-')
+  const fifo = join(dir, 'pipe.jsonl')
+  assert.equal(spawnSync('mkfifo', [fifo]).status, 0, 'mkfifo')
+  const cases = [[fifo, /^cannot read .*pipe\.jsonl: not a regular file$/m]]
+  if (process.getuid?.() !== 0) {
+    const locked = join(dir, 'locked.jsonl')
+    writeFileSync(locked, `${allowLine('2026-01-05T10:00:00.000Z', ids(1))}\n`)
+    chmodSync(locked, 0o000)
+    cases.push([locked, /^cannot read .*locked\.jsonl: EACCES/m])
+  }
+  for (const [path, message] of cases) {
+    const res = run([path])
+    assert.equal(res.status, 1, `${path}: ${res.stderr}`)
+    assert.match(res.stderr, message)
+    assert.match(res.stderr, /usage: probity-judge-report/)
+    assert.equal(res.stdout, '')
+  }
+})
+
+// ---- Fix round (pr4-review.md) ----
+
+const CONTROL = /[\x00-\x1f\x7f]/
+const stderrLines = (res) => res.stderr.split('\n').filter(Boolean)
+
+test('a folder member that cannot be opened is skipped and counted, and its name never reaches the output (findings 2, 3)', (t) => {
+  if (process.getuid?.() === 0) return t.skip('mode 000 does not refuse root')
+  const dir = temp(t, 'judge-report-locked-')
+  const name = 'zz-ZQX\x1b]0;pwned\x07x.jsonl'
+  writeFileSync(join(dir, '2026-01.jsonl'), `${allowLine('2026-01-05T10:00:00.000Z', ids(1))}\n`)
+  writeFileSync(join(dir, name), `${allowLine('2026-01-06T10:00:00.000Z', ids(2))}\n`)
+  chmodSync(join(dir, name), 0o000)
+  const res = run([dir])
+  assert.equal(res.status, 0, res.stderr)
+  assert.match(res.stdout, /^Read: 0 debug entries, 1 decision line from 1 file; skipped unread: 1 file that could not be opened$/m)
+  assert.equal(res.stderr, '')
+  assert.ok(!CONTROL.test(res.stdout.replaceAll('\n', '')) && !res.stdout.includes('ZQX'), 'no member name')
+  assert.equal(json(run([dir, '--json'])).unreadableFiles, 1)
+  // The same with no path, in the default folder.
+  const home = temp(t, 'judge-report-locked-home-')
+  const project = join(home, 'p')
+  mkdirSync(project)
+  const folder = join(home, '.local', 'state', 'probity', 'decisions', repositoryKey(project))
+  mkdirSync(folder, { recursive: true })
+  writeFileSync(join(folder, name), 'x\n')
+  chmodSync(join(folder, name), 0o000)
+  const quiet = run([], { env: { HOME: home, XDG_STATE_HOME: undefined, PROBITY_DECISION_LOG: undefined }, cwd: project })
+  assert.equal(quiet.status, 0, quiet.stderr)
+  assert.equal(quiet.stderr, '')
+  assert.ok(!quiet.stdout.includes(home) && !quiet.stdout.includes('ZQX'))
+})
+
+test('a folder that cannot be listed, a socket given directly, and a typed path with escapes each fail with one line, a code and the path made printable (finding 2, 15)', (t) => {
+  const dir = temp(t, 'judge-report-direct-')
+  const socket = join(dir, 's.jsonl')
+  assert.equal(spawnSync('python3', ['-c', 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])', socket]).status, 0, 'a socket')
+  const cases = [
+    [socket, /^cannot read .*s\.jsonl: not a regular file$/],
+    [join(dir, 'x\x1b]0;pwned\x07.jsonl'), /^cannot read .*x\?\]0;pwned\?\.jsonl: ENOENT$/],
+  ]
+  let shut
+  if (process.getuid?.() !== 0) {
+    shut = join(dir, 'shut')
+    mkdirSync(shut)
+    chmodSync(shut, 0o000)
+    cases.push([shut, /^cannot read .*shut: EACCES$/])
+  }
+  try {
+    for (const [path, message] of cases) {
+      const res = run([path])
+      assert.equal(res.status, 1, res.stderr)
+      const [first, ...usage] = stderrLines(res)
+      assert.match(first, message)
+      assert.match(usage[0], /^usage: probity-judge-report/)
+      assert.ok(!CONTROL.test(res.stderr.replaceAll('\n', '')), 'no control character')
+      assert.doesNotMatch(res.stderr, /Unknown system error|open '/)
+    }
+  } finally {
+    // Restored before the folder is removed.
+    if (shut) chmodSync(shut, 0o700)
+  }
+})
+
+test('an errors file named directly, or of any letter case in a folder, is skipped and counted (findings 16, 22)', (t) => {
+  const dir = temp(t, 'judge-report-errors-')
+  // Names that differ in more than case, since a case-insensitive volume would make two of them one file.
+  for (const name of ['Errors.jsonl', 'a.ERRORS.jsonl', '2026-01.Errors.jsonl']) writeFileSync(join(dir, name), `${allowLine('2026-01-05T10:00:00.000Z', ids(1))}\n`)
+  writeFileSync(join(dir, '2026-01.jsonl'), `${allowLine('2026-01-05T10:00:00.000Z', ids(2))}\n`)
+  const folder = json(run([dir, '--json']))
+  assert.deepEqual([folder.files, folder.errorsFiles, folder.hookCalls], [1, 3, 1])
+  const direct = json(run([join(dir, 'Errors.jsonl'), '--json']))
+  assert.deepEqual([direct.files, direct.errorsFiles, direct.hookCalls], [0, 1, 0])
+})
+
+test('a wrapper line and its shim line across a period boundary in two files count as one call over the two periods (finding 5)', (t) => {
+  const dir = temp(t, 'judge-report-straddle-')
+  const wrapper = join(dir, '2026-01.jsonl')
+  const shim = join(dir, '2026-02.jsonl')
+  writeFileSync(wrapper, `${denyLine('2026-01-31T23:59:30.000Z', ids(1))}\n`)
+  writeFileSync(shim, `${shimLine('2026-02-01T00:00:25.000Z', ids(1), 'probity-kiro:timeout', 'timeout', 'timeout')}\n`)
+  for (const order of [[wrapper, shim], [shim, wrapper]]) {
+    const first = json(run([...order, '--until', '2026-02-01', '--json']))
+    const second = json(run([...order, '--since', '2026-02-01', '--json']))
+    assert.deepEqual([first.hookCalls, first.decisions, second.hookCalls, second.outsidePeriod], [1, { timeout: 1 }, 0, 1])
+  }
+})
+
+test('the reading of files is checked again on each descriptor: a member gone after the listing or swapped for a link after the look counts as unreadable (finding 3)', async (t) => {
+  const { openSources } = await import('./judge-sources.ts')
+  const dir = temp(t, 'judge-report-swap-')
+  writeFileSync(join(dir, '2026-01.jsonl'), 'x\n')
+  writeFileSync(join(dir, 'real.jsonl'), 'x\n')
+  symlinkSync(join(dir, 'real.jsonl'), join(dir, 'swapped.jsonl'))
+  const fs = await import('node:fs')
+  const skips = []
+  // The look says every member is a regular file, as it was before the swap; the listing names one that is gone.
+  const lying = {
+    readdir: () => ['2026-01.jsonl', 'gone.jsonl', 'swapped.jsonl'],
+    lstat: (path) => (path.endsWith('gone.jsonl') ? fs.lstatSync(path) : { isFile: () => true }),
+    open: fs.openSync,
+    fstat: fs.fstatSync,
+    close: fs.closeSync,
+  }
+  const read = []
+  for (const { fd } of openSources([{ path: dir, folder: true, shown: dir }], { isErrorsFile: () => false, fs: lying, skip: (why) => skips.push(why) })) {
+    read.push(fd)
+    fs.closeSync(fd)
+  }
+  assert.equal(read.length, 1)
+  assert.deepEqual(skips.sort(), ['unreadable', 'unreadable'], 'gone (ENOENT) and swapped for a link (ELOOP) are both unreadable')
+})
+
+test('the script fails with one line when the appender module is missing from the package (finding 23)', (t) => {
+  const root = temp(t, 'judge-report-broken-')
+  const pkg = join(root, 'pkg')
+  mkdirSync(pkg)
+  for (const part of ['rules', 'scripts']) spawnSync('cp', ['-R', join(HERE, '..', part), join(pkg, part)])
+  spawnSync('cp', [join(HERE, '..', 'package.json'), join(pkg, 'package.json')])
+  symlinkSync(join(HERE, '..', 'node_modules'), join(pkg, 'node_modules'))
+  rmSync(join(pkg, 'scripts', 'decision-log.mjs'))
+  const res = spawnSync(TSX, [join(pkg, 'scripts', 'judge-report.ts'), join(pkg, 'package.json')], { encoding: 'utf8', timeout: 30_000 })
+  assert.equal(res.status, 1)
+  assert.deepEqual(stderrLines(res), ['probity-judge-report: cannot load scripts/decision-log.mjs from this package: ERR_MODULE_NOT_FOUND'])
+})
+
+test('with no path, a line over the cap that does not begin like a decision line is counted as skipped (finding 26)', (t) => {
+  const home = temp(t, 'judge-report-long-')
+  const project = join(home, 'p')
+  mkdirSync(project)
+  const folder = join(home, '.local', 'state', 'probity', 'decisions', repositoryKey(project))
+  mkdirSync(folder, { recursive: true })
+  writeFileSync(join(folder, '2026-01.jsonl'), `${allowLine('2026-01-05T10:00:00.000Z', ids(1))}\n [${'1,'.repeat(5_000)}1]\n`)
+  const summary = json(run(['--json'], { env: { HOME: home, XDG_STATE_HOME: undefined, PROBITY_DECISION_LOG: undefined }, cwd: project }))
+  assert.deepEqual([summary.hookCalls, summary.skippedLines, summary.decisionLines], [1, 1, 1])
 })
