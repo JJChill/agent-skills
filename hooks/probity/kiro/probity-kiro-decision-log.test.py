@@ -217,9 +217,13 @@ with tempfile.TemporaryDirectory() as tmp:
     orphan.mkdir()
     (orphan / ".git").write_text(f"gitdir: {shared / 'nowhere' / '.git' / 'worktrees' / 'orphan'}\n")
     case = shared / "plain" / "SRC"
+    case_root = shared / "PLAIN"
+    case_nogit = shared / "NO GIT HERE"
     nfd = shared / unicodedata.normalize("NFD", "a b:c\u00e9 \u65e5")
     paths = [plain, plain / "src", plain / "nested", plain / "nested" / "src", shared / "sibling", bare,
              shared / "bare-one", holder, unsafe, unsafe / "src", nogit, linked, orphan, shared / "does-not-exist"]
+    if case_root.exists():
+        paths += [case_root, case_nogit]
     if case.exists():
         paths.append(case)
     if nfd.exists():
@@ -237,6 +241,9 @@ with tempfile.TemporaryDirectory() as tmp:
     check("...a worktree shares its repository's key, and a bare repository's worktree is named without .git",
           python_keys[0] == python_keys[2] == python_keys[4] and python_keys[6].startswith("shop-")
           and python_keys[7].startswith("holder-"), python_keys)
+    if case_root.exists():
+        check("...a repository or a plain folder spelled in another case gets the key of the folder on disk",
+              python_keys[14] == python_keys[0] and python_keys[15] == python_keys[10], python_keys)
     if case.exists():
         check("...a path spelled in another case gets the key of the folder on disk", python_keys[-1 - nfd.exists()] == python_keys[0])
     else:
@@ -258,14 +265,25 @@ with tempfile.TemporaryDirectory() as tmp:
             tree.mkdir()
             gitdir.mkdir()
             swapped = (tree if where == ".git" else gitdir) / where
+            decoy = case_dir / "decoy"
+            decoy.write_text(f"gitdir: {gitdir}\n")
             if where == "commondir":
                 (tree / ".git").write_text(f"gitdir: {gitdir}\n")
             if kind == "fifo":
                 os.mkfifo(swapped)
             else:
                 swapped.symlink_to("/dev/zero")
-            result = in_child("started = time.time()\nk = dl.repository_key(sys.argv[1])\n"
-                              "print(json.dumps({'key': k, 'ms': (time.time() - started) * 1000}))\n", tree, limit=3)
+            # os.stat and os.lstat report the swapped path as a small regular
+            # file, as a look by name does when a swapper puts the real file
+            # back for an instant, so a read that trusted a look would meet
+            # the FIFO or the device every time.
+            result = in_child("import os\nswapped, decoy = sys.argv[2], sys.argv[3]\n"
+                              "def lie(real):\n"
+                              "    return lambda path, *a, **k: real(decoy if str(path) == swapped else path, *a, **k)\n"
+                              "os.stat, os.lstat = lie(os.stat), lie(os.lstat)\n"
+                              "started = time.time()\nk = dl.repository_key(sys.argv[1])\n"
+                              "print(json.dumps({'key': k, 'ms': (time.time() - started) * 1000}))\n",
+                              tree, swapped, decoy, limit=3)
             expected = "tree-" if where == ".git" else "gitdir-"
             check(f"a {'FIFO' if kind == 'fifo' else 'symlink to /dev/zero'} at {where} is never read, and the key "
                   "comes at once", result.get("key", "").startswith(expected) and result.get("ms", 9999) < 1000, result)
@@ -524,6 +542,39 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a level swapped for a symlink after its open: the line lands in the level that was checked, "
           "not through the symlink", swaps and problem is None and list(away.iterdir()) == []
           and (moved / "2026-12.jsonl").read_text() == "x\n", (problem, list(away.iterdir())))
+
+    # A level swapped between its look and its open: a symlink is not
+    # followed, and another real directory is caught by the check on what
+    # was opened.
+    def swap_before_open(make):
+        state, target = state_target()
+        last = make_levels(target)
+        moved = state / "moved"
+        swaps = []
+
+        def swapping(path, flags, *args, **kwargs):
+            if str(path) == target["levels"][-1] and flags & os.O_DIRECTORY and not swaps:
+                swaps.append(True)
+                os.rename(last, moved)
+                make(last, state)
+            return real_open(path, flags, *args, **kwargs)
+        os.open = swapping
+        try:
+            return swaps, dl.append_line(target, "x\n"), state
+        finally:
+            os.open = real_open
+
+    def to_symlink(last, state):
+        (state / "away").mkdir(mode=0o700)
+        os.symlink(state / "away", last)
+
+    swaps, problem, state = swap_before_open(to_symlink)
+    check("a level swapped for a symlink between its look and its open is not followed",
+          swaps and problem in ("open failed: ELOOP", "open failed: ENOTDIR") and list((state / "away").iterdir()) == [], problem)
+    swaps, problem, state = swap_before_open(lambda last, state: os.mkdir(last, 0o700))
+    check("...and one swapped for another real directory is refused as moved, and nothing is written in it",
+          swaps and problem == "log directory moved"
+          and list(pathlib.Path(state, "probity", "decisions", "project-0123abcd").iterdir()) == [], problem)
 
     elsewhere_base = scratch()
     checked, other_dir = elsewhere_base / "checked", elsewhere_base / "elsewhere"
