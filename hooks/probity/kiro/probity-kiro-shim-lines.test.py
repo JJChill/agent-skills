@@ -79,8 +79,9 @@ def writers_running(base):
     `node .../decision-log-writer.mjs <base>/<project>`. Each is started
     before the call's own process exits (a fork or spawn is synchronous),
     so once the call has returned and no such process is left, every line
-    the call will ever write is on disk."""
-    res = subprocess.run(["ps", "-A", "-o", "command="], capture_output=True, text=True, timeout=30)
+    the call will ever write is on disk. The test needs `ps`; `-ww` keeps
+    a long command line from being cut."""
+    res = subprocess.run(["ps", "-A", "-ww", "-o", "command="], capture_output=True, text=True, timeout=30)
     return [line for line in res.stdout.splitlines() if str(base) in line]
 
 
@@ -94,9 +95,9 @@ def writers_gone(base=None, deadline_s=WRITERS_DEADLINE_S):
     return not writers_running(base)
 
 
-def settle(path, count=None):
+def settle(path):
     """The log's lines once every writer the calls so far started has
-    ended (`writers_gone`); `count` is unused, kept for readability."""
+    ended (`writers_gone`)."""
     if not writers_gone():
         raise SystemExit(f"writers still running after {WRITERS_DEADLINE_S} s: {writers_running(BASE)}")
     return lines(path)
@@ -193,7 +194,7 @@ with Scratch() as tmp:
           bool(found) and list(found[0])[-1] == "kiro" and {"worktree", "input", "transcript", "translate", "deadline"} <= set(stages)
           and all(isinstance(ms, int) and ms >= 0 for ms in stages.values()), found)
     res2, _ = shim(project, log)
-    found = settle(log, 2)
+    found = settle(log)
     check("a second call gets a new id", len(found) == 2 and found[0]["id"] != found[1]["id"], found)
     log.unlink()
     shim(project, log, PROBITY_HARNESS="other")
@@ -442,6 +443,28 @@ with Scratch() as tmp:
         os.environ["PROBITY_DECISION_LOG"] = str(base / "unit.jsonl")
     check("with the log off, write_decision_line forks nothing and loads nothing", not loads and not forks and took < 0.1,
           (loads, forks, took))
+
+    # The translator's copy of the off rule agrees with the appender's:
+    # off exactly when decision_log_target gives None.
+    dl_spec = importlib.util.spec_from_file_location("dl_for_off", _HERE / "probity-kiro-decision-log.py")
+    dl = importlib.util.module_from_spec(dl_spec)
+    dl_spec.loader.exec_module(dl)
+    settings = [None, "", "/abs/path", "rel", "\x85off", "\x1coff"]
+    for word in ("off", "0", "false", "no", "none"):
+        for spelled in (word, word.upper(), word[:1].upper() + word[1:]):
+            settings += [spelled, f"\u00a0{spelled}\u00a0", f"\ufeff{spelled}\ufeff", f"\u2028{spelled}\u2028", f" {spelled}\t"]
+    disagree = []
+    for setting in settings:
+        if setting is None:
+            os.environ.pop("PROBITY_DECISION_LOG", None)
+        else:
+            os.environ["PROBITY_DECISION_LOG"] = setting
+        target = dl.decision_log_target(env=dict(os.environ), home="/h", project_dir="/p")
+        if translate.decision_log_off() != (target is None):
+            disagree.append(setting)
+    os.environ["PROBITY_DECISION_LOG"] = str(base / "unit.jsonl")
+    check(f"the translator's off rule agrees with the appender's for {len(settings)} settings", not disagree,
+          [repr(s) for s in disagree])
 
     # The module is loaded in the grandchild, not before the verdict: a
     # module that takes 3 s to load does not hold the hook.
