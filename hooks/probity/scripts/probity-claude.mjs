@@ -629,21 +629,29 @@ export function debugArgs(args, projectDir) {
  * the first `--debug` path, else `env.PROBITY_DEBUG`, anchored to
  * `projectDir` when relative; null when neither is given. Probity reads
  * only the first `--debug`, so one left behind would replace the
- * wrapper's private file. A `--debug` with no path after it stays, so
- * Probity still rejects the command line as before.
+ * wrapper's private file. An empty first path, like an empty
+ * `PROBITY_DEBUG`, is no log, as Probity treats it, and PROBITY_DEBUG
+ * then applies. A `--debug` with no path after it stays when it comes
+ * first, so Probity still rejects the command line as before; after a
+ * pair it is dropped, since Probity, reading only the first, never
+ * reached it.
  */
 export function splitDebugArgs(args, projectDir, env = {}) {
-  const anchored = debugArgs(args, projectDir)
   const forwarded = []
+  let paired = false
   let userLog = null
-  for (let i = 0; i < anchored.length; i++) {
-    const value = anchored[i + 1]
-    if (anchored[i] === '--debug' && typeof value === 'string' && !value.startsWith('--')) {
-      userLog ??= value
-      i++
-      continue
+  for (let i = 0; i < args.length; i++) {
+    const value = args[i + 1]
+    if (args[i] === '--debug') {
+      if (typeof value === 'string' && !value.startsWith('--')) {
+        if (!paired && value !== '') userLog = isAbsolute(value) ? value : join(projectDir, value)
+        paired = true
+        i++
+        continue
+      }
+      if (paired) continue
     }
-    forwarded.push(anchored[i])
+    forwarded.push(args[i])
   }
   const fromEnv = typeof env.PROBITY_DEBUG === 'string' ? env.PROBITY_DEBUG.trim() : ''
   if (userLog === null && fromEnv) userLog = isAbsolute(fromEnv) ? fromEnv : join(projectDir, fromEnv)
@@ -699,13 +707,15 @@ const WRITER_ENV = ['HOME', 'XDG_STATE_HOME', 'PROBITY_DECISION_LOG', 'PROBITY_D
  * shows in `ps`), the child shares no stdout or stderr with the hook,
  * and nothing waits for it, so a stalled file system holds up only the
  * child. A line fits in a pipe's buffer, so the write completes before
- * this returns, even when the process exits right after. Never throws.
+ * this returns, even when the process exits right after. `start` is the
+ * spawn, for tests. Never throws.
  */
-export function handOff(text, projectDir, env, writer = WRITER) {
+export function handOff(text, projectDir, env, writer = WRITER, start = spawn) {
   try {
     const childEnv = {}
     for (const name of WRITER_ENV) if (typeof env[name] === 'string') childEnv[name] = env[name]
-    const child = spawn(process.execPath, [writer, projectDir], { cwd: resolve('/'), detached: true, stdio: ['pipe', 'ignore', 'ignore'], env: childEnv })
+    // windowsHide: a detached child on Windows gets a console of its own, which would show as a window.
+    const child = start(process.execPath, [writer, projectDir], { cwd: resolve('/'), detached: true, windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'], env: childEnv })
     child.on('error', () => {})
     child.stdin.on('error', () => {})
     child.stdin.end(text)
@@ -740,10 +750,10 @@ const TOOL_NAME = /^[A-Za-z][\w.:-]{0,63}$/
 /** What a path outside every tree is written as, so no absolute path reaches the line. */
 const OUTSIDE = '(outside)'
 
-/** `path` relative to `tree`, or {@link OUTSIDE} when it is not inside it. */
+/** `path` relative to `tree`, or {@link OUTSIDE} when it is not inside it. A name such as `..foo` is inside. */
 function inTree(tree, path) {
   const rel = relative(canonical(tree), canonical(path))
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel) ? rel : OUTSIDE
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) ? rel : OUTSIDE
 }
 
 /** `main` for the project, else the tree directory's name. */
@@ -767,6 +777,51 @@ const hook = {
   written: false,
   /** The private `--debug` directory while it exists. */
   privateDir: null,
+  /** Whether a verdict has gone to stdout, and the status it goes with, so no later ending writes a second. */
+  answered: false,
+  answeredStatus: 0,
+  /** Seams {@link runAsHook} sets: whether the host has user ids, how the line module loads, and the hand-off. */
+  userIds: true,
+  loadLines: () => loadRulesModule('decision-line'),
+  handOff,
+  /** Whether the wait for the line module gave up, so the hook ends without waiting for the load. */
+  lineGaveUp: false,
+}
+
+/**
+ * The longest the hook waits for `rules/decision-line` once it has its
+ * answer. A cold jiti compile of the module measured 74 ms in review
+ * and 72 to 76 ms here, and a warm one 6 ms, so this leaves room for a slow
+ * disk without the line holding up the hook.
+ */
+export const LINE_MODULE_WAIT_MS = 250
+
+/**
+ * Resolves once `lineModule` settles or {@link LINE_MODULE_WAIT_MS}
+ * passes, whichever is first; then the line is made with what is
+ * there. The timer is cleared once the race is decided, so it holds
+ * the process only while the wait lasts.
+ */
+function lineModuleWithin(lineModule) {
+  let timer
+  const bound = new Promise((done) => {
+    timer = setTimeout(() => {
+      hook.lineGaveUp = hook.lines === undefined
+      done()
+    }, LINE_MODULE_WAIT_MS)
+  })
+  return Promise.race([lineModule, bound]).finally(() => clearTimeout(timer))
+}
+
+/**
+ * Writes a verdict to stdout and notes that one is out, with the status
+ * it goes with, so the `exit` listener, the backstop and the error path
+ * write no second one.
+ */
+export function writeVerdict(text, status = 0) {
+  hook.answered = true
+  hook.answeredStatus = status
+  process.stdout.write(text)
 }
 
 /** The facts from the payload for a call judged in `tree`. */
@@ -811,7 +866,7 @@ function writeLine(make, extra = {}) {
     const facts = { id: hook.id, at: new Date().toISOString(), ms: Math.max(0, Math.round(Date.now() - hook.started)), harness: hook.harness, tool: '(other)', ...hook.facts, ...extra }
     const line = make(hook.lines ?? null, facts, { reasons: hook.reasons })
     const text = formatDecisionLine(line)
-    if (text) handOff(text, hook.projectDir ?? safeCwd(), process.env)
+    if (text) hook.handOff(text, hook.projectDir ?? safeCwd(), process.env)
   } catch {
     // No line, and nothing else changes.
   }
@@ -825,10 +880,16 @@ function safeCwd() {
   }
 }
 
-/** The line when `rules/decision-line` did not load: only what is known, marked as such. */
+/**
+ * The line when `rules/decision-line` did not load in time: only what
+ * is known, marked as such. The tree name and the paths are text the
+ * judged agent chose, which only that module checks and cuts
+ * (`cutPath`, the `NAME` form), so they are left out unless the tree
+ * is `main`.
+ */
 function bareLine(facts, decision, fixed = {}) {
-  const { ms, ...rest } = facts
-  return { v: 1, ...rest, decision, ...fixed, ms, missing: ['decision-line'] }
+  const { ms, tree, file, writes, ...rest } = facts
+  return { v: 1, ...rest, ...(tree === 'main' && { tree }), decision, ...fixed, ms, missing: ['decision-line'] }
 }
 
 /** Writes the line for an outcome the wrapper decided itself (`rules/decision-line`'s `outcomeLine`). */
@@ -1068,14 +1129,22 @@ function probityRoot() {
   throw new Error('package root not found')
 }
 
-/** The hook itself; `timing` is the runs' deadline from {@link runAsHook}. */
-async function main(timing) {
-  // Loaded while stdin is read; only the line needs it.
+/** The hook itself; `timing` is the runs' deadline from {@link runAsHook}. Exported so tests can run it with seams. */
+export async function main(timing) {
+  // Loaded while stdin is read; only the line needs it, and the hook waits for it only so long.
   const lineModule = hook.logOn
-    ? loadRulesModule('decision-line').then((lines) => {
-        hook.lines = lines
-      })
+    ? Promise.resolve()
+        .then(hook.loadLines)
+        .then(
+          (lines) => {
+            hook.lines = lines ?? null
+          },
+          () => {
+            hook.lines = null
+          },
+        )
     : Promise.resolve()
+  const lineReady = () => lineModuleWithin(lineModule)
   const chunks = []
   for await (const chunk of process.stdin) chunks.push(chunk)
   const raw = Buffer.concat(chunks).toString('utf8')
@@ -1108,9 +1177,10 @@ async function main(timing) {
 
   // The wrapper takes --debug over: each run writes a private file, from
   // which the decision line is made and the user's log gets its entry.
+  // A host with no user ids gets no decision log, so nothing is taken over.
   const { args, userLog } = splitDebugArgs(process.argv.slice(2), projectDir, process.env)
   if (!args.includes('--agent')) args.unshift('--agent', 'claude-code')
-  const takeOver = hook.logOn || userLog !== null
+  let takeOver = hook.userIds && (hook.logOn || userLog !== null)
 
   let probity
   try {
@@ -1118,7 +1188,7 @@ async function main(timing) {
   } catch (error) {
     console.error(`probity-claude: cannot find @nizos/probity from ${process.cwd()}: ${error.message}`)
     cleanup()
-    await lineModule
+    await lineReady()
     writeOutcome({ decision: 'error', by: 'probity-claude:no-probity', class: 'infra' })
     process.exit(2)
   }
@@ -1132,7 +1202,8 @@ async function main(timing) {
         // Broken already: let the fix through to the normal permission flow.
         console.error(`probity-claude: ${config} fails to load; not blocking this edit to it`)
         cleanup()
-        await lineModule
+        writeVerdict('')
+        await lineReady()
         writeOutcome({ decision: 'allow', by: 'probity-claude:config-broken', class: 'config' })
         process.exit(0)
       }
@@ -1140,9 +1211,9 @@ async function main(timing) {
       const error = after === null ? null : await configLoadError(probity.root, config, after)
       if (error) {
         const reason = brokenEditReason(config, error)
-        process.stdout.write(denyResponse(reason))
+        writeVerdict(denyResponse(reason))
         cleanup()
-        await lineModule
+        await lineReady()
         writeOutcome({ decision: 'deny', by: 'probity-claude:config-guard', class: 'config', reason })
         process.exit(0)
       }
@@ -1169,22 +1240,31 @@ async function main(timing) {
     // Spent before the runs could start (on the config check, say).
     cleanup()
     const reason = timeoutReason(dirs, (deadline - started) / 1000, fromHost, true)
-    process.stdout.write(denyResponse(reason))
-    await lineModule
+    writeVerdict(denyResponse(reason))
+    await lineReady()
     writeOutcome({ decision: 'timeout', by: 'probity-claude:deadline', class: 'timeout', reason }, shared)
     return
   }
   const childEnv = fromHost ? runEnv : { ...runEnv, PROBITY_HOOK_DEADLINE_MS: String(deadline) }
-  if (takeOver) hook.privateDir = mkdtempSync(join(tmpdir(), 'probity-claude-debug-'))
+  if (takeOver) {
+    try {
+      hook.privateDir = mkdtempSync(join(tmpdir(), 'probity-claude-debug-'))
+    } catch {
+      // No private directory (an unwritable or full temp folder): run as
+      // before the take-over, the user's log passed to Probity as it is.
+      takeOver = false
+    }
+  }
   const debugFiles = dirs.map((_, i) => (takeOver ? join(hook.privateDir, `run-${i}.jsonl`) : null))
+  const passed = !takeOver && userLog !== null ? ['--debug', userLog] : []
   const handles = dirs.map((dir, i) =>
-    startProbity(probity.bin, debugFiles[i] ? [...args, '--debug', debugFiles[i]] : args, dir, childEnv, judgedInput),
+    startProbity(probity.bin, debugFiles[i] ? [...args, '--debug', debugFiles[i]] : [...args, ...passed], dir, childEnv, judgedInput),
   )
   const runs = (await runUntil(handles, deadline)).map((run) => ({ ...run, ...hookVerdict(run.stdout) }))
   const entries = readEntries(debugFiles)
   removePrivateDir()
   cleanup()
-  if (userLog !== null) {
+  if (takeOver && userLog !== null) {
     const problem = appendDebugEntries(userLog, entries.filter((entry) => entry && entry.length > 0))
     if (problem) process.stderr.write(`probity-claude: the debug log ${userLog} was not written: ${problem}\n`)
   }
@@ -1194,15 +1274,15 @@ async function main(timing) {
   const { run, late, failed } = pickAnswer(runs)
   if (late) {
     const reason = timeoutReason(late.map((candidate) => candidate.dir), (deadline - started) / 1000, fromHost)
-    process.stdout.write(denyResponse(reason))
-    await lineModule
+    writeVerdict(denyResponse(reason))
+    await lineReady()
     writeOutcome({ decision: 'timeout', by: 'probity-claude:timeout', class: 'timeout', reason }, shared)
     return
   }
   if (failed) {
     const reason = noAnswerReason(failed, `node ${probity.bin} ${args.join(' ')}`)
-    process.stdout.write(denyResponse(reason))
-    await lineModule
+    writeVerdict(denyResponse(reason))
+    await lineReady()
     writeOutcome({ decision: 'error', by: 'probity-claude:no-answer', class: 'infra', reason }, { ...shared, tree: treeLabel(failed.dir, projectDir) })
     return
   }
@@ -1219,12 +1299,12 @@ async function main(timing) {
   } catch {
     // Forward Probity's deny as it is.
   }
-  process.stdout.write(stdout)
-  // What else the run wrote to stdout, kept where the host won't parse it.
-  process.stderr.write(run.noise + run.stderr)
   // A deny counts only with exit 0; exit 2 blocks on its own.
   process.exitCode = run.status === 2 ? 2 : 0
-  await lineModule
+  writeVerdict(stdout, process.exitCode)
+  // What else the run wrote to stdout, kept where the host won't parse it.
+  process.stderr.write(run.noise + run.stderr)
+  await lineReady()
   const extra = { ...shared, tree: treeLabel(run.dir, projectDir), ...(run.dir !== workDir && { file: undefined }) }
   if (run.status === 2) {
     writeOutcome({ decision: 'error', by: 'probity:usage', class: 'config' }, extra)
@@ -1265,11 +1345,19 @@ function writeNow(response) {
  * - `entry` still running {@link BACKSTOP_MS} after the deadline, an
  *   asynchronous hang outside the runs. A synchronous loop holds the
  *   event loop, so no timer can end it.
+ * Once a verdict is out ({@link writeVerdict}), none of these writes a
+ * second one: the process keeps the verdict's status. `options` are
+ * seams for tests: `userIds` (whether the host has them; without them
+ * the decision log is off and `--debug` is not taken over),
+ * `loadLines` (how `rules/decision-line` loads) and `handOff`.
  */
-export async function runAsHook(entry) {
+export async function runAsHook(entry, { userIds = typeof process.getuid === 'function', loadLines, handOff: hand } = {}) {
   const timing = runDeadline(process.env)
   hook.started = timing.started
-  hook.logOn = !decisionLogOff(process.env)
+  hook.userIds = userIds
+  hook.logOn = userIds && !decisionLogOff(process.env)
+  if (loadLines) hook.loadLines = loadLines
+  if (hand) hook.handOff = hand
   hook.id = hookId(process.env)
   hook.harness = harnessOf(process.env, null)
   const warning = timeoutWarning(process.env)
@@ -1279,6 +1367,10 @@ export async function runAsHook(entry) {
     removeCheckCopy()
     removePrivateDir()
     if (code === 0 || code === 2) return
+    if (hook.answered) {
+      process.exitCode = hook.answeredStatus
+      return
+    }
     const cause = code === 13 ? ' (a top-level await never settled: a config that never finishes loading, for example)' : ''
     const reason = wrapperFailureReason(`it ended with status ${code} before giving a verdict${cause}`)
     writeNow(denyResponse(reason))
@@ -1288,6 +1380,7 @@ export async function runAsHook(entry) {
   }
   process.on('exit', onExit)
   const backstop = setTimeout(() => {
+    if (hook.answered) process.exit(hook.answeredStatus)
     let dir = 'this project'
     try {
       dir = process.cwd()
@@ -1303,15 +1396,20 @@ export async function runAsHook(entry) {
   try {
     await entry(timing)
   } catch (error) {
-    const reason = wrapperFailureReason(error)
-    process.stdout.write(denyResponse(reason))
-    process.exitCode = 0
-    writeOutcome({ decision: 'error', by: 'probity-claude:error', class: 'infra', reason })
+    if (!hook.answered) {
+      const reason = wrapperFailureReason(error)
+      writeVerdict(denyResponse(reason))
+      writeOutcome({ decision: 'error', by: 'probity-claude:error', class: 'infra', reason })
+    }
+    process.exitCode = hook.answeredStatus
   } finally {
     clearTimeout(backstop)
     process.off('exit', onExit)
     removePrivateDir()
   }
+  // A line module still loading (a slow disk, say) must not hold the
+  // exit: its line has been made without it, and the verdict is out.
+  if (hook.lineGaveUp) process.exit()
 }
 
 // Run only as a program (npm links bins through node_modules/.bin, so
