@@ -109,8 +109,9 @@ classic Kotlin preset has only the write-time `Covers:` gate.
 - `npx probity-shadow-report` and `npx probity-shadow-replay` compare
   candidate judges against the primary on logged verdicts
   ([options](docs/options.md#choosing-the-ai-judge-ai)).
-- `npx probity-judge-report <debug.jsonl> [--since <date>] [--until <date>] [--json]`
-  — sums Probity's `--debug` log into judge calls and hours per judging
+- `npx probity-judge-report [<log or folder>...] [--since <date>] [--until <date>] [--json]`
+  — sums Probity's `--debug` log or the decision log (this repository's,
+  when no path is given) into judge calls and hours per judging
   task, skips per note kind, the wait of writes with several judges, per
   judge and per ISO week, and denies by rules that ask no judge, printing
   no source, paths or reasons
