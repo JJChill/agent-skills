@@ -85,7 +85,7 @@ function keyState(file, uid) {
     fd = openSync(file, KEY_READ_FLAGS)
     const stats = fstatSync(fd)
     const problem = fileProblem(stats, uid) ?? (stats.size === KEY_BYTES ? null : 'wrong size')
-    if (problem) return { problem }
+    if (problem) return { problem, stats }
     const key = Buffer.alloc(KEY_BYTES)
     if (readSync(fd, key, 0, KEY_BYTES, 0) !== KEY_BYTES) return { problem: 'wrong size' }
     const now = lstatSync(file)
@@ -104,6 +104,34 @@ function keyState(file, uid) {
 
 function readKey(file, uid) {
   return keyState(file, uid).key ?? null
+}
+
+/** How many times a writer pauses for another writer's key to lose its second link, {@link KEY_SETTLE_PAUSE_MS} each. */
+export const KEY_SETTLE_TRIES = 50
+const KEY_SETTLE_PAUSE_MS = 2
+/** A key whose links last changed longer ago than this was left with two by a stopped writer; `--check` names the fix. */
+const KEY_SETTLE_WINDOW_MS = 2_000
+
+function pauseForKey() {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, KEY_SETTLE_PAUSE_MS)
+}
+
+/**
+ * The key once it is in place. A writer links its key into place and
+ * removes its private name straight after ({@link createKey}); between
+ * the two the key has two links and the read refuses it. A second
+ * writer waits that moment out, 100 ms at most, and only for a key
+ * linked just now, so a key a stopped writer left with two links costs
+ * no wait.
+ */
+function settledKey(file, uid, { pause = pauseForKey, now = Date.now } = {}) {
+  for (let tries = 0; ; tries += 1) {
+    const state = keyState(file, uid)
+    if (state.key) return state.key
+    const justLinked = state.problem === 'links' && Math.abs(now() - state.stats.ctimeMs) < KEY_SETTLE_WINDOW_MS
+    if (!justLinked || tries === KEY_SETTLE_TRIES) return null
+    pause()
+  }
 }
 
 /**
@@ -139,15 +167,19 @@ function createKey(directory, file) {
   }
 }
 
-/** The path-hash key for `target`, made on first use, or null when it can't be made or read safely. Never throws. */
-export function pathKey(target) {
+/**
+ * The path-hash key for `target`, made on first use, or null when it
+ * can't be made or read safely. Never throws. `pause` and `now` are for
+ * tests: the wait in {@link settledKey} and the clock it reads.
+ */
+export function pathKey(target, clock = {}) {
   try {
     const uid = process.getuid?.()
     if (uid === undefined) return null
     const directory = checkedLogDirectory(keyTarget(target))
     if (directory.problem) return null
     const file = join(directory.path, KEY_NAME)
-    return readKey(file, uid) ?? (createKey(directory.path, file), readKey(file, uid))
+    return readKey(file, uid) ?? (createKey(directory.path, file), settledKey(file, uid, clock))
   } catch {
     return null
   }
