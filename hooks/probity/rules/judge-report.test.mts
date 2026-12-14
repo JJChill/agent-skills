@@ -21,6 +21,7 @@ import { claudeJudge, judgeChain, kiroJudge, type KiroRun } from './kiro-judge.t
 import { anchorEntries } from './scoping.ts'
 import { judgeReportLines } from '../scripts/judge-format.ts'
 import { formatDecisionLine } from '../scripts/decision-log.mjs'
+import { withHashedPaths } from '../scripts/decision-log-writer.mjs'
 
 const base = pathToFileURL(createRequire(import.meta.url).resolve('@nizos/probity'))
 type EvaluateHooks = unknown
@@ -1212,6 +1213,24 @@ test('"the same rule" is the same task, in repeats and next writes alike, howeve
   const again = reportOf(figure(1, deniedBy('_firstProjectRule')), figure(2, deniedBy('_firstProjectRule')))
   assert.deepEqual(again.repeatDenials, placed(repeatRow(2, 1, 1, other)))
   assert.deepEqual(again.nextWrites, only(nextRow({ denials: 2, sameRule: 1, none: 1 }, other)))
+})
+
+// PR 5, second review, finding 15 (case P): the writer hashed the marker
+// `(outside)` too, so every path outside every tree read as one file.
+test('with hashed paths, a denial and a later write that name only (outside) give the same next writes as plain paths (finding 15)', () => {
+  const key = Buffer.alloc(32, 7)
+  const calls = [
+    { tool: 'Bash', file: undefined, writes: ['(outside)'], ...deniedBy(S, { judge: false }) },
+    { tool: 'Bash', file: undefined, writes: ['(outside)'], ...allowedJudged(T) },
+    deniedBy(T),
+    allowedJudged(T),
+  ]
+  const plain = calls.map((over, n) => figure(n + 1, over))
+  const hashed = plain.map((line) => JSON.stringify(withHashedPaths(JSON.parse(line), key)))
+  assert.notEqual(JSON.parse(hashed[2]!).file, 'src/A.kt')
+  const expected = { tasks: [nextRow({ denials: 1, allowedWriteTool: 1 })], unplaced: 1 }
+  assert.deepEqual(reportOf(...plain).nextWrites, expected)
+  assert.deepEqual(reportOf(...hashed).nextWrites, expected)
 })
 
 test('NotebookEdit and MultiEdit are write tools, and a missing tree is a tree of its own, apart from main (finding 6)', () => {
