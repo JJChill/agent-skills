@@ -118,16 +118,17 @@ function failure(error) {
 
 /**
  * The checked log directory for `target`, made where missing: its path,
- * its stats, and how to look at it again; or `{ problem }` when the base
- * or a level fails a check. Throws on a file-system error, which the
- * caller catches.
+ * its stats, and how to look at it again; or `{ problem, at }` when the
+ * base or a level fails a check, `at` being the path of that level (for
+ * a level that is a symlink, the symlink itself). Throws on a
+ * file-system error, which the caller catches.
  */
 function logDirectory({ base, levels }, uid) {
   if (!Array.isArray(levels) || !levels.every(isLevelName)) return { problem: 'bad levels' }
   mkdirSync(base, { recursive: true, mode: 0o700 })
   let directory = { path: base, look: statSync, stats: statSync(base) }
   const problem = directoryProblem(directory.stats, uid)
-  if (problem) return { problem: `base directory: ${problem}` }
+  if (problem) return { problem: `base directory: ${problem}`, at: base }
   for (const level of levels) {
     const path = join(directory.path, level)
     try {
@@ -137,7 +138,7 @@ function logDirectory({ base, levels }, uid) {
     }
     directory = { path, look: lstatSync, stats: lstatSync(path) }
     const problem = directoryProblem(directory.stats, uid)
-    if (problem) return { problem: `log directory: ${problem}` }
+    if (problem) return { problem: `log directory: ${problem}`, at: path }
   }
   return directory
 }
@@ -149,7 +150,8 @@ function isLevelName(level) {
 /**
  * The checked directory for `target` (`base` and `levels`, as for
  * {@link appendLine}), made where missing: `{ path }`, or `{ problem }`
- * when a level fails a check or the file system refuses. Never throws.
+ * when a level fails a check or the file system refuses, with `at`, the
+ * path of the level that failed, when one did. Never throws.
  * For a file other than the log that must sit beside it under the same
  * checks, such as the writer's key.
  */
@@ -159,7 +161,8 @@ export function checkedLogDirectory(target) {
     if (uid === undefined) return { problem: 'unsupported host' }
     if (typeof target?.base !== 'string' || !target.base) return { problem: 'no target' }
     const directory = logDirectory(target, uid)
-    return directory.problem ? { problem: directory.problem } : { path: directory.path }
+    if (!directory.problem) return { path: directory.path }
+    return directory.at === undefined ? { problem: directory.problem } : { problem: directory.problem, at: directory.at }
   } catch (error) {
     return { problem: failure(error) }
   }
@@ -326,6 +329,9 @@ export function defaultLogDirectory(env, home, projectDir) {
 /** Values of `PROBITY_DECISION_LOG` that turn the log off, compared in lower case. */
 const OFF = new Set(['off', '0', 'false', 'no', 'none'])
 
+/** Why a `PROBITY_DECISION_LOG` with an errors file's name is refused ({@link decisionLogTarget}). */
+export const RESERVED_NAME = 'PROBITY_DECISION_LOG: the name errors.jsonl, and any name ending in .errors.jsonl, is kept for notes about lines that could not be written'
+
 /** Whether `env.PROBITY_DECISION_LOG` turns the log off. Reads nothing else, so the hook can ask it on its own path. */
 export function decisionLogOff(env) {
   const setting = typeof env?.PROBITY_DECISION_LOG === 'string' ? env.PROBITY_DECISION_LOG.trim() : ''
@@ -346,7 +352,11 @@ export function decisionLogOff(env) {
  * Any other value must then be an absolute path: a relative one would
  * put the log inside a worktree, where it goes when the worktree does.
  * A path ending in `.jsonl` names the file; any other path names a
- * directory of monthly files. Unset or blank, the log goes to
+ * directory of monthly files. A file named `errors.jsonl` or ending in
+ * `.errors.jsonl` is refused ({@link RESERVED_NAME}): those names are
+ * kept for notes about lines that could not be written, which a reader
+ * skips ({@link isErrorsFile}); the problem target carries `instead`, a
+ * name in the same folder to suggest. Unset or blank, the log goes to
  * {@link defaultLogDirectory}, which needs a home directory that is an
  * absolute path (or an absolute `XDG_STATE_HOME`) and a working
  * directory that still exists (`no home directory`, `no working
@@ -371,6 +381,7 @@ export function decisionLogTarget({ env = process.env, home = safeHome(), projec
     }
     if (!isAbsolute(path)) return { problem: 'PROBITY_DECISION_LOG: not an absolute path' }
     path = resolve(path)
+    if (isErrorsFile(basename(path))) return { problem: RESERVED_NAME, instead: join(dirname(path), 'decisions.jsonl') }
     if (path.endsWith('.jsonl')) return { base: dirname(path), levels: [], file: path }
     return { base: path, levels: [], file: join(path, logFileName(now)) }
   }
