@@ -827,3 +827,198 @@ test('a hostile decision line cannot throw, print its text, or move a total by m
   const out = JSON.stringify(summary) + '\n' + judgeReportLines(summary).join('\n')
   assert.doesNotMatch(out, /CANARY/i)
 })
+
+// ---- Fix round (pr4-review.md) ----
+
+const hexId = (n: number) => n.toString(16).padStart(16, '0')
+const AT = '2026-01-05T10:00:00.000Z'
+const bareLine = (id: string, over: Record<string, unknown> = {}) => JSON.stringify({ v: 1, id, at: AT, harness: 'kiro', tool: 'Write', decision: 'allow', ms: 1, ...over })
+
+test('names that are Object.prototype keys count like any other, in every field that becomes a key or a row (finding 1)', () => {
+  const PROTO = ['constructor', 'toString', 'valueOf', 'hasOwnProperty', 'isPrototypeOf', '__proto__']
+  const lines = PROTO.flatMap((name, i) => [
+    JSON.stringify({ v: 1, id: hexId(0x100 + i), at: AT, harness: name, tool: name, decision: 'deny', by: name, class: 'policy', ms: 1, rules: [{ rule: name, kind: 'violation', ms: 1, calls: [{ judge: name, model: name, effort: name, task: name, kind: 'violation', ms: 1 }] }] }),
+    JSON.stringify({ v: 1, id: hexId(0x200 + i), at: AT, harness: name, tool: name, decision: 'allow', ms: 1, rules: [{ rule: name, kind: 'pass', ms: 1, notes: [name, `kotlin-fast-path-declined:${name}`] }] }),
+    JSON.stringify({ v: 1, id: hexId(0x300 + i), at: AT, harness: 'kiro', decision: name, by: `probity-kiro:${name}`, class: name, ms: 1 }),
+  ])
+  const summary = reportOf(...lines)
+  const json = JSON.parse(JSON.stringify(summary))
+  for (const record of [json.harnesses, json.decisions]) for (const [key, n] of Object.entries(record)) assert.equal(typeof n, 'number', key)
+  assert.deepEqual(json.harnesses, { '(other)': 10, constructor: 2, kiro: 6 })
+  assert.deepEqual(json.decisions, { '(other)': 6, allow: 6, deny: 6 })
+  assert.deepEqual([taskRow(summary, 'constructor')!.policyDenies, taskRow(summary, 'toString')!.policyDenies, taskRow(summary, 'valueOf')!.judgeCalls], [1, 1, 1])
+  assert.equal(summary.judges.find((judge) => judge.label === 'constructor:constructor(constructor)')!.calls, 1)
+  assert.deepEqual(summary.shimCalls, [{ by: '(other)', decision: '(other)', class: '(other)', calls: 6, alone: 6 }])
+  const text = judgeReportLines(summary).join('\n')
+  assert.doesNotMatch(text + JSON.stringify(summary), /native code|function/)
+  assert.match(text, /by harness: \(other\) 10, kiro 6, constructor 2;/)
+})
+
+test("a decision line's harness is kept only in the writer's form (finding 11)", () => {
+  const harnesses = ['claude-code', 'my-host2', 'Kiro', 'kiro.x', 'kiro:x', 'k(x)', 'a'.repeat(33), '9kiro']
+  const summary = reportOf(...harnesses.map((harness, i) => bareLine(hexId(i + 1), { harness })))
+  assert.deepEqual(summary.harnesses, { '(other)': 6, 'claude-code': 1, 'my-host2': 1 })
+})
+
+test('a shim line of the three late steps overrules only with a timeout or an error, in either order (finding 4)', () => {
+  for (const [by, decision] of [['probity-kiro:timeout', 'allow'], ['probity-kiro:error', 'deny'], ['probity-kiro:run', 'allow']] as const) {
+    const wrapper = lineOf(DENIED_ENTRY, kiroFacts())
+    const shim = shimLine(by, decision, 'infra')
+    for (const lines of [[wrapper, shim], [shim, wrapper]]) {
+      const summary = reportOf(...lines)
+      const what = `${by} ${decision}`
+      assert.deepEqual([summary.hookCalls, summary.deniedHookCalls, summary.shimDecisions, summary.ignoredShimLines], [1, 1, 0, 1], what)
+      assert.deepEqual([summary.decisions, summary.shimCalls], [{ deny: 1 }, []], what)
+      assert.ok(judgeReportLines(summary).some((line) => line.includes('1 Kiro shim line could not overrule its wrapper line')), what)
+    }
+  }
+  assert.ok(!judgeReportLines(reportOf(lineOf(DENIED_ENTRY, kiroFacts()))).some((line) => line.includes('could not overrule')))
+})
+
+test('a hook call belongs to a period by its wrapper line, so a pair across a boundary counts once over two periods (finding 5)', () => {
+  const wrapper = lineOf(DENIED_ENTRY, kiroFacts(ID, '2026-01-05T10:00:00.000Z'))
+  const shim = shimLine('probity-kiro:timeout', 'timeout', 'timeout', { at: '2026-01-05T10:01:00.000Z' })
+  const boundary = Date.parse('2026-01-05T10:00:30.000Z')
+  for (const lines of [[wrapper, shim], [shim, wrapper]]) {
+    const read = (period: { since?: number; until?: number }) => {
+      const report = judgeReport(period)
+      for (const line of lines) report.add(line)
+      return report.summary()
+    }
+    const first = read({ until: boundary })
+    const second = read({ since: boundary })
+    assert.deepEqual([first.hookCalls, first.outsidePeriod, first.decisions, first.shimDecisions], [1, 0, { timeout: 1 }, 1])
+    assert.deepEqual([second.hookCalls, second.outsidePeriod, second.decisions, second.tasks], [0, 1, {}, []])
+    assert.equal(first.hookCalls + second.hookCalls, 1)
+  }
+  // A shim line alone belongs to the period of its own time, and a duplicate outside the period is still one call.
+  const alone = judgeReport({ since: boundary })
+  alone.add(shimLine('probity-kiro:timeout', 'timeout', 'timeout', { at: '2026-01-05T10:00:00.000Z' }))
+  alone.add(wrapper.replace(ID, hexId(7)))
+  alone.add(wrapper.replace(ID, hexId(7)))
+  assert.deepEqual([alone.summary().hookCalls, alone.summary().outsidePeriod, alone.summary().duplicateLines], [0, 2, 1])
+})
+
+test('two unknown note kinds on one rule count one (other) skip, from either log (finding 6)', () => {
+  const { debug, line } = fromBoth(entryOf([step(T, { kind: 'pass', notes: [{ kind: 'unknown-a' }, { kind: 'unknown-b' }, { kind: 'kotlin-fast-path-declined:x' }, { kind: 'kotlin-fast-path-declined:y' }] }, 0)]))
+  for (const [mode, summary] of [['debug', debug], ['line', line]] as const) {
+    const other = summary.notes.find((note) => note.kind === '(other)' && note.task === T)!
+    assert.deepEqual([other.skipped, other.share], [1, 1], mode)
+  }
+  assert.deepEqual(debug.declines.map((d) => [d.reason, d.writes]), [['(other)', 1]])
+  // A difference: the line has merged the unknown names already, so fewer of them are counted as printed (other).
+  assert.deepEqual([debug.otherNames, line.otherNames], [4, 1])
+})
+
+test('the same lines in another order give the same bytes, as text and as JSON (finding 7)', () => {
+  const lines = [
+    bareLine(hexId(1), { harness: 'zz-host' }),
+    bareLine(hexId(2), { harness: 'claude-code', decision: 'deny', by: 'probity:config', class: 'config' }),
+    bareLine(hexId(3), { harness: 'kiro', decision: 'error', by: 'probity-claude:error', class: 'infra' }),
+    shimLine('probity-kiro:translate', 'deny', 'payload', { id: hexId(4) }),
+    shimLine('probity-kiro:translate', 'error', 'infra', { id: hexId(5) }),
+    shimLine('probity-kiro:no-probity', 'allow', 'infra', { id: hexId(6) }),
+    shimLine('probity-kiro:no-probity', 'error', 'infra', { id: hexId(7) }),
+    shimLine('probity-kiro:bare-probity', 'deny', undefined, { id: hexId(8), missing: ['trace'] }),
+    shimLine('probity-kiro:bare-probity', 'allow', undefined, { id: hexId(9), missing: ['trace'] }),
+  ]
+  const one = reportOf(...lines)
+  const other = reportOf(...[...lines].reverse())
+  assert.equal(JSON.stringify(other), JSON.stringify(one))
+  assert.equal(judgeReportLines(other).join('\n'), judgeReportLines(one).join('\n'))
+  assert.deepEqual(Object.keys(one.harnesses), ['claude-code', 'kiro', 'zz-host'])
+  assert.deepEqual(one.shimCalls.map((row) => [row.by, row.decision]).slice(0, 2), [['probity-kiro:bare-probity', 'allow'], ['probity-kiro:bare-probity', 'deny']])
+})
+
+test("a decision line's time is read only in the writer's form (finding 8)", () => {
+  const ats = ['2026', '1', 'Jan 6 2026', '2026-01-05 10:00', '2026-01-05T10:00:00Z', '2026-01-05T10:00:00.000+00:00', '0001-01-01T00:00:00.000Z', '1999-12-31T23:59:59.999Z', '3000-01-01T00:00:00.000Z', '-271821-04-20T00:00:00.000Z', '2026-02-30T00:00:00.000Z', '2026-01-05T25:00:00.000Z']
+  const summary = reportOf(...ats.map((at, i) => bareLine(hexId(i + 1), { at })), bareLine(hexId(99), { at: '2999-12-31T23:59:59.999Z' }), bareLine(hexId(98), { at: '2000-01-01T00:00:00.000Z' }))
+  assert.deepEqual([summary.decisionLines, summary.hookCalls, summary.skippedLines], [2, 2, ats.length])
+  assert.deepEqual([summary.from, summary.to], ['2000-01-01T00:00:00.000Z', '2999-12-31T23:59:59.999Z'])
+})
+
+test("a line of 4,095 bytes is read and one of 4,096 is not, and a long line that starts like a decision line is never parsed (findings 9, 12)", () => {
+  const padded = (bytes: number, id: string) => {
+    const base = JSON.stringify({ v: 1, id, at: AT, decision: 'allow', pad: '' })
+    return JSON.stringify({ v: 1, id, at: AT, decision: 'allow', pad: 'x'.repeat(bytes - Buffer.byteLength(base)) })
+  }
+  assert.equal(Buffer.byteLength(padded(4095, hexId(1))), 4095)
+  assert.deepEqual([reportOf(padded(4095, hexId(1))).hookCalls, reportOf(padded(4096, hexId(2))).hookCalls, reportOf(padded(4096, hexId(2))).skippedLines], [1, 0, 1])
+  const parse = JSON.parse
+  let longParsed = 0
+  JSON.parse = ((text: string, ...rest: never[]) => {
+    if (text.length > 4095) longParsed++
+    return parse(text, ...rest)
+  }) as typeof JSON.parse
+  try {
+    const summary = reportOf(`{"v":1,"id":"${hexId(3)}","pad":"${'['.repeat(1_000_000)}"}`)
+    assert.deepEqual([summary.skippedLines, longParsed], [1, 0])
+  } finally {
+    JSON.parse = parse
+  }
+})
+
+test('another version needs a numeric v other than 1 and a hook id; a debug entry with a v is still a debug entry (findings 13, 22)', () => {
+  const summary = reportOf(
+    JSON.stringify({ v: 2, x: 1 }),
+    JSON.stringify({ v: 2, id: 'not-an-id' }),
+    JSON.stringify({ v: 2, id: hexId(1) }),
+    JSON.stringify({ v: 3, datetime: '2026-01-05T10:00:00Z', request: {}, response: {}, trace: [step(T, { kind: 'pass' }, 1, [judged(T, 1)])] }),
+  )
+  assert.deepEqual([summary.otherVersionLines, summary.skippedLines, summary.debugEntries, summary.hookCalls], [1, 3, 1, 1])
+})
+
+test("the split goes only to the rule the line's by names, so a cut-off denying rule leaves the remaining deny unsplit (finding 22)", () => {
+  const line = JSON.stringify({ v: 1, id: hexId(1), at: AT, decision: 'deny', by: F, class: 'policy', ms: 1, truncated: true, rules: [{ rule: T, kind: 'violation', ms: 1, calls: [{ judge: 'kiro', task: T, kind: 'violation', ms: 1 }] }] })
+  const tdd = taskRow(reportOf(line), T)!
+  assert.deepEqual([tdd.policyDenies, tdd.infraDenies, tdd.unsplitDenies], [0, 0, 1])
+  // A deny Probity's payload step decided, beside a judged violation: the violation stays unsplit.
+  const entry = entryOf([step(T, { kind: 'violation', reason: 'Adds two tests.' }, 5, [judged(T, 5, 'violation', 'Adds two tests.')]), { kind: 'parse-failed' }], DAY, DENY_RESPONSE)
+  assert.match(lineOf(entry), /"by":"probity:payload"/)
+  assert.equal(taskRow(summaryIn('decision', [entry]), T)!.unsplitDenies, 1)
+})
+
+test('hook calls blocked by a timeout or an error are counted beside the denies (finding 21)', () => {
+  const summary = reportOf(
+    lineOf(DENIED_ENTRY, kiroFacts(hexId(1))),
+    lineOf(DENIED_ENTRY, kiroFacts(hexId(2))),
+    shimLine('probity-kiro:timeout', 'timeout', 'timeout', { id: hexId(2) }),
+    shimLine('probity-kiro:error', 'error', 'infra', { id: hexId(3) }),
+    bareLine(hexId(4)),
+  )
+  assert.deepEqual([summary.deniedHookCalls, summary.blockedHookCalls], [1, 2])
+  assert.ok(judgeReportLines(summary).some((line) => line.endsWith('hook calls denied: 1 (2 more were blocked by a timeout or an error)')))
+  assert.ok(judgeReportLines(reportOf(lineOf(DENIED_ENTRY, kiroFacts()))).some((line) => line.endsWith('hook calls denied: 1')))
+})
+
+test('calls() yields each call in time order with what the next figures need, the wrapper facts dropped when the shim decides (findings 18 to 20)', () => {
+  const at = (iso: string) => new Date(iso).toISOString()
+  const byRule = lineOf(DENIED_ENTRY, { ...kiroFacts(hexId(0xa1), '2026-01-05T09:00:00.000Z'), tree: 'wt-one', agent: 'agent-7' })
+  const payloadEntry = entryOf([{ kind: 'parse-failed' }], DAY, DENY_RESPONSE)
+  const byStep = lineOf(payloadEntry, kiroFacts(hexId(0xa2), '2026-01-05T09:30:00.000Z'))
+  const allowed = lineOf(entryOf([step('shellWriteScreen', { kind: 'pass' }, 1)]), kiroFacts(hexId(0xa3), '2026-01-05T10:05:00.000Z'))
+  const overruled = lineOf(DENIED_ENTRY, kiroFacts(hexId(0xc1), '2026-01-05T10:00:00.000Z'))
+  const late = shimLine('probity-kiro:timeout', 'timeout', 'timeout', { id: hexId(0xc1), at: at('2026-01-05T10:00:59.000Z') })
+  const alone = shimLine('probity-kiro:translate', 'deny', 'payload', { id: hexId(0xb1), at: at('2026-01-05T10:00:00.000Z'), reasonHash: 'abcdefabcdef' })
+  for (const lines of [[allowed, late, byRule, alone, overruled, byStep], [byStep, overruled, alone, byRule, late, allowed]]) {
+    const report = judgeReport()
+    for (const line of lines) report.add(line)
+    const calls = [...report.calls()]
+    assert.deepEqual(calls.map((call) => call.at), ['09:00', '09:30', '10:00', '10:00', '10:05'].map((time) => Date.parse(`2026-01-05T${time}:00.000Z`)))
+    const [rule, stepped, shim, over, allow] = calls
+    assert.deepEqual([rule!.decision, rule!.rule, rule!.class, rule!.tree, rule!.agent, rule!.judged, rule!.judgedTasks, rule!.fromShim], ['deny', T, 'policy', 'wt-one', 'agent-7', true, [T], false])
+    assert.match(rule!.reasonHash!, /^[0-9a-f]{12}$/)
+    assert.deepEqual([stepped!.decision, stepped!.rule, stepped!.class, stepped!.judged], ['deny', undefined, 'payload', false])
+    // Two calls at 10:00: the shim line alone (id …b1) before the overruled one (id …c1).
+    assert.deepEqual([shim!.decision, shim!.rule, shim!.class, shim!.judged, shim!.judgedTasks, shim!.fromShim, shim!.reasonHash], ['deny', undefined, 'payload', false, [], true, 'abcdefabcdef'])
+    assert.deepEqual([over!.decision, over!.rule, over!.reasonHash, over!.class, over!.judged, over!.fromShim, over!.session], ['timeout', undefined, undefined, 'timeout', true, true, SESSION])
+    assert.deepEqual([allow!.decision, allow!.rule, allow!.judged, allow!.tree, allow!.agent], ['allow', undefined, false, undefined, undefined])
+  }
+})
+
+test("calls() keeps tree and agent only in the forms the wrapper writes", () => {
+  const report = judgeReport()
+  report.add(bareLine(hexId(1), { tree: 'ok-tree', agent: 'sub.agent:1' }))
+  report.add(bareLine(hexId(2), { tree: 'bad tree', agent: 'bad agent' }))
+  assert.deepEqual([...report.calls()].map((call) => [call.tree, call.agent]), [['ok-tree', 'sub.agent:1'], [undefined, undefined]])
+})

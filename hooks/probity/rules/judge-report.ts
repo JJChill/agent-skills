@@ -97,6 +97,10 @@ export type JudgeReport = {
   errorsFiles: number
   /** Members of a folder that are not regular files (a link, a FIFO, a folder), skipped unopened. */
   notRegularFiles: number
+  /** Members of a folder that could not be looked at or opened (gone, refused, or swapped for a link after the look). */
+  unreadableFiles: number
+  /** Files reached a second time (given twice, or also inside a folder given, or through a link), read once. */
+  repeatedFiles: number
   debugEntries: number
   decisionLines: number
   /** Lines with a schema version other than 1, also counted in `skippedLines`. */
@@ -105,6 +109,8 @@ export type JudgeReport = {
   duplicateLines: number
   /** Hook calls whose decision came from a Kiro shim line: shim lines alone, and shim lines that overrule the wrapper's. */
   shimDecisions: number
+  /** Shim lines of a step that writes after the wrapper (`timeout`, `error`, `run`) whose decision was neither `timeout` nor `error`, so they did not overrule the wrapper line beside them. */
+  ignoredShimLines: number
   /** Decision lines with no rules because the wrapper had no trace or no line module (`missing`). */
   bareLines: number
   /** Decision lines cut to the cap (`truncated`), which may have lost rules. */
@@ -120,6 +126,8 @@ export type JudgeReport = {
   judgeCalls: number
   judgeMs: number
   deniedHookCalls: number
+  /** Hook calls from decision lines that ended in `timeout` or `error`: blocked with no rule's verdict, and not in `deniedHookCalls`. */
+  blockedHookCalls: number
   /** Hook calls that ran together with at least one call naming its task. */
   taggedTogether: number
   /** Hook calls that ran together with at least one call naming no task: those calls' time sits under the rule that waited. */
@@ -149,14 +157,24 @@ export type DecisionCall = {
   at: number
   harness: string
   decision: string
-  /** The rule that denied, when the decision came from a rule. */
+  /** The rule that denied: set only for a `deny` a rule decided, never for a step's or a shim line's decision. */
   rule?: string
+  /** The class of the line that decided: the shim line's when its decision won. */
   class?: string
+  /** The wrapper's deny reason hash, dropped when a shim line's decision won; a shim line alone keeps its own. */
   reasonHash?: string
   session?: string
+  /** The sub-agent id, beside the root `session`. */
+  agent?: string
+  /** `main` or the worktree's folder name, which `file` and `writes` are relative to. */
+  tree?: string
   tool?: string
   file?: string
   writes?: string[]
+  /** Whether any rule of the call asked a judge; false for a shim line alone. */
+  judged: boolean
+  /** The tasks of the rules that asked a judge, each once, as printed names. */
+  judgedTasks: string[]
   /** Whether the decision came from a line the Kiro shim wrote. */
   fromShim: boolean
 }
@@ -165,11 +183,28 @@ const UNLABELLED = '(unlabelled)'
 const AFTER_FALLBACK = '(after fallback)'
 const DECLINE_REASONS: readonly string[] = KOTLIN_FAST_PATH_DECLINE_REASONS
 
-/** The decision log's longest line (`LINE_CAP` in `scripts/decision-log.mjs`): a longer one was not written by Probity. */
-const LINE_BYTES = 4096
+/**
+ * The longest line Probity writes, without its newline: `LINE_CAP` in
+ * `scripts/decision-log.mjs` (4,096) counts the newline. A longer line
+ * was not written by Probity.
+ */
+const LINE_BYTES = 4095
+/**
+ * How every line Probity writes begins: `decision-line.ts` builds the
+ * line with `v` as its first key, the Node writer writes it with
+ * `JSON.stringify`, and the Kiro shim's Python writer puts `v` first and
+ * writes with no spaces. A longer line that begins so is skipped
+ * unparsed.
+ */
+const LINE_START = '{"v":'
+/** `toISOString()` as the writers write `at`, years 2000 to 2999. */
+const LINE_AT = /^2\d{3}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
+/** `PROBITY_HARNESS`'s form in `harnessOf`, `scripts/probity-claude.mjs` (not importable from here), copied. */
+const HARNESS = /^[a-z][a-z0-9-]{0,31}$/
 /** The longest duration a decision line may give; a longer one counts as 0, so a planted figure cannot swamp a total. */
 export const MAX_LINE_MS = 3_600_000
 const HOOK_ID = /^[0-9a-f]{16}$/
+/** `SESSION_ID` in `scripts/probity-claude.mjs`, for `session` and `agent`. */
 const SESSION = /^[\w.:-]{1,128}$/
 const REASON_HASH = /^[0-9a-f]{12}$/
 /** A path as a line holds it: at most 256 code points, so at most 512 UTF-16 units. */
@@ -192,6 +227,8 @@ const ms = (value: unknown) => (typeof value === 'number' && Number.isFinite(val
 const lineMs = (value: unknown) => (ms(value) <= MAX_LINE_MS ? ms(value) : 0)
 const sum = (values: number[]) => values.reduce((total, value) => total + value, 0)
 const isPath = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= MAX_PATH_UNITS
+/** Code-unit order, the same on every machine. */
+const compare = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
 
 /** The `p` quantile by nearest rank. */
 function quantile(values: number[], p: number): number | null {
@@ -284,15 +321,38 @@ function readCalls({ steps, calls }: HookIn): HookFacts {
 }
 
 /** What is kept of one decision line for its call's record; see {@link DecisionCall}. */
-type LineRecord = Omit<DecisionCall, 'fromShim'> & { by?: string }
-/** The lines read for one `id`: the wrapper's and the shim's, the first of each. */
-type CallLines = { wrapper?: LineRecord; shim?: LineRecord }
+type LineRecord = Omit<DecisionCall, 'fromShim'> & { by?: string; bare?: true; cut?: true }
+/**
+ * The lines read for one `id`: the wrapper's and the shim's, the first
+ * of each. A wrapper line outside the period leaves only the mark
+ * `wrapperOutside`, so its shim line cannot pass for a call alone.
+ */
+type CallLines = { wrapper?: LineRecord; wrapperOutside?: true; shim?: LineRecord }
+type Settled = { outside: true } | { outside: false; call: DecisionCall; alone: boolean; ignored: boolean; by?: string }
 
-/** The call one `id`'s lines make: the wrapper's facts, with the shim's decision when the shim wrote after the wrapper may have. */
-function settle({ wrapper, shim }: CallLines): { line: LineRecord; decision: string; fromShim: boolean; alone: boolean } {
-  if (!wrapper) return { line: shim!, decision: shim!.decision, fromShim: true, alone: true }
-  const overruled = shim !== undefined && shim.by !== undefined && SHIM_WINS.includes(shim.by)
-  return { line: wrapper, decision: overruled ? shim.decision : wrapper.decision, fromShim: overruled, alone: false }
+/**
+ * The call one `id`'s lines make. It belongs to the period by its
+ * wrapper line's time when there is one, else by its shim line's. With
+ * a wrapper line, it has the wrapper's facts and decision, unless the
+ * shim line is one of the steps that write after the wrapper may have
+ * (`SHIM_WINS`) and says `timeout` or `error`, the only decisions those
+ * steps write: then the host blocked the call, and the shim line's
+ * decision and class win, and the wrapper's rule and reason hash go.
+ * Such a step with any other decision is `ignored`.
+ */
+function settle({ wrapper, wrapperOutside, shim }: CallLines, outside: (at: number) => boolean): Settled {
+  if (wrapperOutside) return { outside: true }
+  const done = (line: LineRecord, fromShim: boolean, alone: boolean, ignored: boolean): Settled => {
+    const { by, bare: _bare, cut: _cut, ...call } = line
+    if (call.decision !== 'deny') delete call.rule
+    return { outside: false, call: { ...call, fromShim }, alone, ignored, by: fromShim ? by : undefined }
+  }
+  if (!wrapper) return outside(shim!.at) ? { outside: true } : done(shim!, true, true, false)
+  const late = shim !== undefined && shim.by !== undefined && SHIM_WINS.includes(shim.by)
+  if (!late) return done(wrapper, false, false, false)
+  if (shim.decision !== 'timeout' && shim.decision !== 'error') return done(wrapper, false, false, true)
+  const { rule: _rule, reasonHash: _hash, class: _class, ...kept } = wrapper
+  return done({ ...kept, decision: shim.decision, ...(shim.class !== undefined && { class: shim.class }), by: shim.by }, true, false, false)
 }
 
 export function judgeReport({ since, until }: { since?: number; until?: number } = {}) {
@@ -300,7 +360,7 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
   let to = -Infinity
   const totals = {
     hookCalls: 0, skippedLines: 0, kiroShimLines: 0, outsidePeriod: 0, otherNames: 0,
-    files: 0, errorsFiles: 0, notRegularFiles: 0, debugEntries: 0, decisionLines: 0, otherVersionLines: 0, duplicateLines: 0, bareLines: 0, truncatedLines: 0, unsplitDenies: 0,
+    files: 0, errorsFiles: 0, notRegularFiles: 0, unreadableFiles: 0, repeatedFiles: 0, debugEntries: 0, decisionLines: 0, otherVersionLines: 0, duplicateLines: 0, bareLines: 0, truncatedLines: 0, unsplitDenies: 0,
     judgedHookCalls: 0, judgeCalls: 0, judgeMs: 0, deniedHookCalls: 0, taggedTogether: 0, untaggedTogether: 0, unreachedCalls: 0,
   }
   const tasks = new Map<string, TaskRow & { times: number[] }>()
@@ -445,22 +505,33 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
     const by = typeof line.by === 'string' && CHAIN.test(line.by) ? line.by : undefined
     const record: LineRecord = {
       at,
-      harness: typeof line.harness === 'string' && NAME.test(line.harness) ? line.harness : OTHER,
+      harness: typeof line.harness === 'string' && HARNESS.test(line.harness) ? line.harness : OTHER,
       decision: DECISIONS.includes(line.decision as string) ? (line.decision as string) : OTHER,
+      judged: false,
+      judgedTasks: [],
     }
     if (by !== undefined) record.by = by
     if (line.class !== undefined) record.class = CLASSES.includes(line.class as string) ? (line.class as string) : OTHER
     if (by !== undefined && !STEP_PREFIX.test(by)) record.rule = by
     if (typeof line.reasonHash === 'string' && REASON_HASH.test(line.reasonHash)) record.reasonHash = line.reasonHash
     if (typeof line.session === 'string' && SESSION.test(line.session)) record.session = line.session
+    if (typeof line.agent === 'string' && SESSION.test(line.agent)) record.agent = line.agent
+    // `decision-line.ts` writes a tree in the `NAME` form, else `(other)`.
+    if (typeof line.tree === 'string' && NAME.test(line.tree)) record.tree = line.tree
     if (typeof line.tool === 'string' && NAME.test(line.tool)) record.tool = line.tool
     if (isPath(line.file)) record.file = line.file
     if (Array.isArray(line.writes) && line.writes.length <= MAX_WRITES && line.writes.every(isPath)) record.writes = [...line.writes]
+    if (Array.isArray(line.missing) && line.missing.some((what) => what === 'trace' || what === 'decision-line')) record.bare = true
+    if (line.truncated === true) record.cut = true
     return record
   }
 
-  /** Fills the tables from one hook call; `denied` is null when the decision is settled later, from its decision line. */
-  function addHookCall(at: number, hook: HookIn, denied: boolean | null) {
+  /**
+   * Fills the tables from one hook call; `denied` is null when the
+   * decision is settled later, from its decision line. Returns the tasks
+   * of the rules that asked a judge.
+   */
+  function addHookCall(at: number, hook: HookIn, denied: boolean | null): string[] {
     totals.hookCalls++
     from = Math.min(from, at)
     to = Math.max(to, at)
@@ -492,15 +563,23 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
         if (rule.judged) taskStats.judgedPasses++
         else if (skipped) taskStats.skipped++
         else taskStats.notDecided++
+        // Each kind is mapped to what it prints as first, so two unknown kinds on one rule count one `(other)`.
+        const printed = new Set<string>()
         for (const kind of new Set(kinds)) {
-          if (kind.startsWith(KOTLIN_FAST_PATH_DECLINED_NOTE)) {
-            const reason = printable(kind.slice(KOTLIN_FAST_PATH_DECLINED_NOTE.length), DECLINE_REASONS)
-            const decline = row(declines, reason, () => ({ reason, writes: 0, judgeMs: 0 }))
+          printed.add(
+            kind.startsWith(KOTLIN_FAST_PATH_DECLINED_NOTE)
+              ? `decline\n${printable(kind.slice(KOTLIN_FAST_PATH_DECLINED_NOTE.length), DECLINE_REASONS)}`
+              : `note\n${printable(kind, NOTE_KINDS)}`,
+          )
+        }
+        for (const each of printed) {
+          const [what, name] = each.split('\n') as [string, string]
+          if (what === 'decline') {
+            const decline = row(declines, name, () => ({ reason: name, writes: 0, judgeMs: 0 }))
             decline.writes++
             decline.judgeMs += rule.ms
             continue
           }
-          const name = printable(kind, NOTE_KINDS)
           const note = row(notes, `${name}\n${rule.task}`, () => ({ kind: name, task: rule.task, skipped: 0, judged: 0, share: 0 }))
           if (rule.judged) note.judged++
           else note.skipped++
@@ -519,56 +598,71 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
       }
     }
 
+    const judgedTasks = [...new Set(facts.rules.filter((rule) => rule.judged).map((rule) => rule.task))]
     const times = facts.judgedTimes
-    if (times.length < 2) return
+    if (times.length < 2) return judgedTasks
     const group = facts.together ? (together ??= multi(true)) : (serial ??= multi(false))
     group.hookCalls++
     group.judgeMs += sum(times)
     group.longestMs += Math.max(...times)
     group.byJudges[times.length] = (group.byJudges[times.length] ?? 0) + 1
     if (facts.together) group.waitedMs! += sum(hook.steps.map((step) => step.ms))
+    return judgedTasks
   }
 
   const outside = (at: number) => (since !== undefined && at < since) || (until !== undefined && at >= until)
 
-  /** A decision line: its call's rules go in the tables now, its decision once every line is read. */
+  /**
+   * A decision line. A wrapper line's rules go in the tables now, or,
+   * outside the period, leave only a mark on its id. A shim line is kept
+   * whatever its time, since its call belongs to the period by its
+   * wrapper line's time. Decisions are settled once every line is read.
+   */
   function addLine(line: Json, at: number) {
     totals.decisionLines++
-    if (outside(at)) {
-      totals.outsidePeriod++
-      return
-    }
     const shim = typeof line.by === 'string' && line.by.startsWith(SHIM_PREFIX)
     const id = line.id as string
     const lines = lineCalls.get(id) ?? lineCalls.set(id, {}).get(id)!
-    if (shim ? lines.shim : lines.wrapper) {
+    if (shim ? lines.shim : lines.wrapper || lines.wrapperOutside) {
       totals.duplicateLines++
       return
     }
-    const bare = Array.isArray(line.missing) && line.missing.some((what) => what === 'trace' || what === 'decision-line')
-    if (bare) totals.bareLines++
-    if (line.truncated === true) totals.truncatedLines++
     if (shim) {
       lines.shim = lineRecord(line, at)
       return
     }
-    lines.wrapper = lineRecord(line, at)
-    addHookCall(at, bare ? { steps: [], calls: [] } : fromRules(line), null)
+    if (outside(at)) {
+      lines.wrapperOutside = true
+      return
+    }
+    const record = lineRecord(line, at)
+    if (record.bare) totals.bareLines++
+    if (record.cut) totals.truncatedLines++
+    lines.wrapper = record
+    const judgedTasks = addHookCall(at, record.bare ? { steps: [], calls: [] } : fromRules(line), null)
+    if (judgedTasks.length) Object.assign(record, { judged: true, judgedTasks })
   }
 
-  /** Each decision-log hook call, its lines merged. */
+  /** Each decision-log hook call in the period, its lines merged, in time order and, at one time, by id. */
   function* calls(): Generator<DecisionCall> {
-    for (const lines of lineCalls.values()) {
-      const { line, decision, fromShim } = settle(lines)
-      const { by: _by, ...kept } = line
-      yield { ...kept, decision, fromShim, ...(fromShim && { class: lines.shim!.class }) }
+    const settled: { id: string; call: DecisionCall }[] = []
+    for (const [id, lines] of lineCalls) {
+      const each = settle(lines, outside)
+      if (!each.outside) settled.push({ id, call: each.call })
     }
+    settled.sort((a, b) => a.call.at - b.call.at || compare(a.id, b.id))
+    for (const { call } of settled) yield call
   }
 
   return {
     /** Adds one line of a log; a line that isn't a hook call is counted and skipped. */
     add(line: string): void {
       if (!line.trim()) return
+      // Probity writes no longer line, so a long one that begins like a decision line was planted: it is not even parsed.
+      if (line.startsWith(LINE_START) && (line.length > LINE_BYTES || Buffer.byteLength(line) > LINE_BYTES)) {
+        totals.skippedLines++
+        return
+      }
       let entry: unknown
       try {
         entry = JSON.parse(line)
@@ -576,15 +670,16 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
         totals.skippedLines++
         return
       }
-      if (isObject(entry) && entry.v === 1 && typeof entry.id === 'string' && HOOK_ID.test(entry.id) && typeof entry.at === 'string' && typeof entry.decision === 'string') {
+      const hookId = isObject(entry) && typeof entry.id === 'string' && HOOK_ID.test(entry.id)
+      if (hookId && isObject(entry) && entry.v === 1 && typeof entry.at === 'string' && LINE_AT.test(entry.at) && typeof entry.decision === 'string') {
         const at = Date.parse(entry.at)
-        // A line Probity writes is at most LINE_BYTES; a longer one was planted, and is not read.
-        if (Number.isFinite(at) && line.length <= LINE_BYTES && Buffer.byteLength(line) <= LINE_BYTES) {
+        // A line Probity writes is at most LINE_BYTES; the time must read back as written, so 2026-02-30 is refused.
+        if (Number.isFinite(at) && new Date(at).toISOString() === entry.at && line.length <= LINE_BYTES && Buffer.byteLength(line) <= LINE_BYTES) {
           addLine(entry, at)
           return
         }
       }
-      if (isObject(entry) && typeof entry.v === 'number' && entry.v !== 1 && !('trace' in entry)) {
+      if (hookId && isObject(entry) && typeof entry.v === 'number' && entry.v !== 1) {
         totals.skippedLines++
         totals.otherVersionLines++
         return
@@ -611,10 +706,12 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
       addHookCall(at, fromTrace(entry.trace), denied)
     },
 
-    /** Counts a file read; `skipped` counts one passed over unopened, and why. */
-    file(skipped?: 'errors' | 'not-regular'): void {
+    /** Counts a file read; `skipped` counts one passed over, and why. */
+    file(skipped?: 'errors' | 'not-regular' | 'unreadable' | 'repeated'): void {
       if (skipped === 'errors') totals.errorsFiles++
       else if (skipped === 'not-regular') totals.notRegularFiles++
+      else if (skipped === 'unreadable') totals.unreadableFiles++
+      else if (skipped === 'repeated') totals.repeatedFiles++
       else totals.files++
     },
 
@@ -630,35 +727,49 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
       }
       let hookCalls = totals.hookCalls
       let deniedHookCalls = totals.deniedHookCalls
+      let blockedHookCalls = 0
+      let outsidePeriod = totals.outsidePeriod
+      let { bareLines, truncatedLines } = totals
       let shimDecisions = 0
+      let ignoredShimLines = 0
       let first = from
       let last = to
       const allWeeks = new Map(weeks)
-      const harnesses: Record<string, number> = {}
-      const decisions: Record<string, number> = {}
+      // Maps, not plain objects: a name such as `constructor` is a key like any other.
+      const harnesses = new Map<string, number>()
+      const decisions = new Map<string, number>()
       const shimRows = new Map<string, ShimRow>()
       for (const lines of lineCalls.values()) {
-        const { line, decision, fromShim, alone } = settle(lines)
+        const settled = settle(lines, outside)
+        if (settled.outside) {
+          outsidePeriod++
+          continue
+        }
+        const { call, alone, ignored, by: shimBy } = settled
+        if (ignored) ignoredShimLines++
+        if (lines.shim?.bare) bareLines++
+        if (lines.shim?.cut) truncatedLines++
         if (alone) {
           hookCalls++
-          first = Math.min(first, line.at)
-          last = Math.max(last, line.at)
-          if (!allWeeks.has(isoWeek(line.at))) allWeeks.set(isoWeek(line.at), { week: isoWeek(line.at), judgeMs: 0, judgedEvaluations: 0, skips: 0, noJudgeDenies: 0 })
+          first = Math.min(first, call.at)
+          last = Math.max(last, call.at)
+          if (!allWeeks.has(isoWeek(call.at))) allWeeks.set(isoWeek(call.at), { week: isoWeek(call.at), judgeMs: 0, judgedEvaluations: 0, skips: 0, noJudgeDenies: 0 })
         }
-        if (decision === 'deny') deniedHookCalls++
-        const harness = show(line.harness)
-        harnesses[harness] = (harnesses[harness] ?? 0) + 1
-        const shown = show(decision, DECISIONS)
-        decisions[shown] = (decisions[shown] ?? 0) + 1
-        if (!fromShim) continue
+        if (call.decision === 'deny') deniedHookCalls++
+        if (call.decision === 'timeout' || call.decision === 'error') blockedHookCalls++
+        const harness = show(call.harness, undefined)
+        harnesses.set(harness, (harnesses.get(harness) ?? 0) + 1)
+        const shown = show(call.decision, DECISIONS)
+        decisions.set(shown, (decisions.get(shown) ?? 0) + 1)
+        if (!call.fromShim) continue
         shimDecisions++
-        const shim = lines.shim!
-        const by = show(shim.by ?? '', SHIM_STEPS)
-        const kind = shim.class === undefined ? null : show(shim.class, CLASSES)
+        const by = show(shimBy ?? '', SHIM_STEPS)
+        const kind = call.class === undefined ? null : show(call.class, CLASSES)
         const each = row(shimRows, `${by}\n${shown}\n${kind}`, () => ({ by, decision: shown, class: kind, calls: 0, alone: 0 }))
         each.calls++
         if (alone) each.alone++
       }
+      const sorted = (counts: Map<string, number>) => Object.fromEntries([...counts].sort(([a], [b]) => compare(a, b)))
 
       const taskRows = [...tasks.values()].sort((a, b) => b.judgeMs - a.judgeMs)
       const judgedOf = (task: TaskRow) => task.judgedPasses + task.policyDenies + task.infraDenies + task.unsplitDenies
@@ -682,11 +793,16 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
         ...totals,
         hookCalls,
         deniedHookCalls,
+        blockedHookCalls,
+        outsidePeriod,
+        bareLines,
+        truncatedLines,
         otherNames,
         shimDecisions,
-        harnesses,
-        decisions,
-        shimCalls: [...shimRows.values()].sort((a, b) => b.calls - a.calls || a.by.localeCompare(b.by)),
+        ignoredShimLines,
+        harnesses: sorted(harnesses),
+        decisions: sorted(decisions),
+        shimCalls: [...shimRows.values()].sort((a, b) => b.calls - a.calls || compare(a.by, b.by) || compare(a.decision, b.decision) || compare(a.class ?? '', b.class ?? '')),
         tasks: shown.map(({ times, ...task }) => {
           const judged = judgedOf(task)
           return { ...task, p50Ms: quantile(times, 0.5), p90Ms: quantile(times, 0.9), passRate: judged ? task.judgedPasses / judged : null }
