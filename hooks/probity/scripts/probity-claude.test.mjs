@@ -13,7 +13,7 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { PROBITY_MAX_TRANSCRIPT_BYTES, activeConfig, afterState, isInstallCommand, landedInput, preparePayload, probityDirectory, subagentTranscript, targetsConfig, transcriptTail, withoutRequestBlobs } from './probity-claude.mjs'
+import { PROBITY_MAX_TRANSCRIPT_BYTES, activeConfig, afterState, isInstallCommand, kiroFacts, landedInput, preparePayload, probityDirectory, subagentTranscript, targetsConfig, transcriptTail, withoutRequestBlobs } from './probity-claude.mjs'
 import { logFileName, repositoryKey } from './decision-log.mjs'
 import { landedWithin } from '../rules/landing.ts'
 
@@ -1718,6 +1718,15 @@ test('a call from the Kiro shim carries its stage timings under kiro, last, filt
   assert.ok(!JSON.stringify(line).includes('CANARY'))
   assert.equal('kiro' in (await run({ PROBITY_KIRO_STAGES: stages })), false, 'no kiro object without the shim marker')
   assert.equal('kiro' in (await run({ PROBITY_KIRO_HOOK_STARTED: '1797219455' })), false, 'no kiro object without stages')
+})
+
+test('kiroFacts keeps whole milliseconds from the hook start up to an hour, and at most 16 stages (#267)', () => {
+  const env = (stages) => ({ PROBITY_KIRO_HOOK_STARTED: '1797219455', PROBITY_KIRO_STAGES: stages })
+  assert.deepEqual(kiroFacts(env('a=1797219455.0004 b=1797223055 late=1797223055.001 early=1797219454.999 x=1e3 y=0x10')), { stages: { a: 0, b: 3_600_000 } })
+  assert.equal(kiroFacts(env('late=1797299999 early=1797219000')), undefined)
+  const many = Array.from({ length: 40 }, (_, i) => `s${i}=1797219456`).join(' ')
+  assert.equal(Object.keys(kiroFacts(env(many)).stages).length, 16)
+  assert.equal(kiroFacts({ PROBITY_KIRO_STAGES: 'a=1797219456' }), undefined)
 })
 
 // kiro-cli 3.x: KIRO_SESSION_ID is the root conversation, and the event's
