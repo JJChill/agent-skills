@@ -192,6 +192,8 @@ export type DecisionCall = {
   decision: string
   /** The rule that denied: set only for a `deny` a rule decided, never for a step's or a shim line's decision. */
   rule?: string
+  /** `taskOf(rule)` before the name check, set with `rule`: what "the same rule" compares, so two rules that both print as `(other)` stay apart. Never printed. */
+  ruleTask?: string
   /** `taskOf(rule)` as printed (`(other)` when not of the allowed form), set with `rule`. */
   task?: string
   /** How the denial is split by class ({@link DenialKind}), set with `rule`. */
@@ -400,6 +402,7 @@ function settle({ wrapper, wrapperOutside, shim }: CallLines, outside: (at: numb
     const { by, bare: _bare, cut: _cut, ...call } = line
     if (call.decision !== 'deny') {
       delete call.rule
+      delete call.ruleTask
       delete call.task
       delete call.denial
     }
@@ -409,7 +412,7 @@ function settle({ wrapper, wrapperOutside, shim }: CallLines, outside: (at: numb
   const late = shim !== undefined && shim.by !== undefined && SHIM_WINS.includes(shim.by)
   if (!late) return done(wrapper, false, false, false)
   if (shim.decision !== 'timeout' && shim.decision !== 'error') return done(wrapper, false, false, true)
-  const { rule: _rule, task: _task, denial: _denial, reasonHash: _hash, class: _class, ...kept } = wrapper
+  const { rule: _rule, ruleTask: _ruleTask, task: _task, denial: _denial, reasonHash: _hash, class: _class, ...kept } = wrapper
   return done({ ...kept, decision: shim.decision, ...(shim.class !== undefined && { class: shim.class }), by: shim.by }, true, false, false)
 }
 
@@ -432,11 +435,11 @@ const writtenFiles = (call: DecisionCall, kind: WriteKind) => (kind === 'shell' 
 /** The files a denial names: its `file` and each of its `writes`. */
 const deniedFiles = (call: DecisionCall) => [...(call.file === undefined ? [] : [call.file]), ...(call.writes ?? [])].filter((path) => path !== OUTSIDE)
 
-/** What the first later write to a denied file did. */
+/** What the first later write to a denied file did; "the same rule" is the same task, however wrapped, as the rows are by task. */
 function outcomeOf(after: DecisionCall, denial: DecisionCall): Outcome {
   if (after.decision === 'allow') return writeKind(after) === 'shell' ? 'allowedShell' : 'allowedWriteTool'
-  // `rule` is kept only for a rule's deny.
-  if (after.rule !== undefined) return after.rule === denial.rule ? 'sameRule' : 'otherRule'
+  // `rule` and `ruleTask` are kept only for a rule's deny.
+  if (after.rule !== undefined) return after.ruleTask === denial.ruleTask ? 'sameRule' : 'otherRule'
   return 'otherDecision'
 }
 
@@ -467,9 +470,9 @@ function decisionFigures(all: DecisionCall[], denialRows: Map<string, DenialWeek
       countDenial(weeks, isoWeek(call.at), task, call.denial ?? 'unsplit')
       if (call.session === undefined || call.reasonHash === undefined) unplacedRepeats++
       else {
-        // One actor: a missing agent is the root conversation.
+        // One actor: a missing agent is the root conversation. The rule is its task, however wrapped.
         const actor = `${call.harness}\n${call.session}\n${call.agent ?? ''}`
-        const key = `${actor}\n${call.rule}\n${call.reasonHash}`
+        const key = `${actor}\n${call.ruleTask}\n${call.reasonHash}`
         const each = rowOf(repeats, task, () => ({ task, denials: 0, repeats: 0, sessions: 0, actors: new Set<string>() }))
         each.denials++
         if (seen.has(key)) {
@@ -705,7 +708,10 @@ export function judgeReport({ since, until, decisionLogOnly = false }: { since?:
     }
     if (by !== undefined) record.by = by
     if (line.class !== undefined) record.class = CLASSES.includes(line.class as string) ? (line.class as string) : OTHER
-    if (by !== undefined && !STEP_PREFIX.test(by)) record.rule = by
+    if (by !== undefined && !STEP_PREFIX.test(by)) {
+      record.rule = by
+      record.ruleTask = taskOf(by)
+    }
     if (typeof line.reasonHash === 'string' && REASON_HASH.test(line.reasonHash)) record.reasonHash = line.reasonHash
     if (typeof line.session === 'string' && SESSION.test(line.session)) record.session = line.session
     if (typeof line.agent === 'string' && SESSION.test(line.agent)) record.agent = line.agent

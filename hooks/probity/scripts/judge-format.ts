@@ -139,7 +139,7 @@ function figureLines(report: JudgeReport): string[] {
     out.push('', 'Denials by rule and ISO week (hook calls each rule denied, by the class the call ended with):')
     out.push(...table(['week', 'task', 'denies', 'no judge', 'policy', 'infra', 'rule error'], report.denialWeeks.map((w) => [w.week, w.task, w.denies, w.noJudge, w.policy, w.infra, w.ruleError]), 2))
     const unsplit = sumOf(report.denialWeeks.map((w) => w.unsplit))
-    if (unsplit) out.push(`  ${plural(unsplit, 'denial')} ${are(unsplit)} in no class column: its line names a denying rule it holds no result for`)
+    if (unsplit) out.push(`  ${plural(unsplit, 'denial')} ${are(unsplit)} in no class column: ${unsplit === 1 ? 'its line gives' : 'their lines give'} no class for the denying rule`)
   }
   const { writeTool, shellCommand, total, tasks } = report.judgedWrites
   if (total.judged) {
@@ -159,13 +159,15 @@ function figureLines(report: JudgeReport): string[] {
   if (next.tasks.length || next.unplaced) {
     out.push('', 'The next write to a denied file (same harness, session and tree, any agent; by time, then id):')
     if (next.tasks.length) {
+      // Short headings, so a row fits 100 columns with a 32-character task name; the legend says what each means.
       out.push(
         ...table(
-          ['task', 'denials', 'allowed tool', 'allowed shell', 'same rule', 'other rule', 'other', 'none'],
+          ['task', 'denials', 'tool', 'shell', 'same rule', 'other rule', 'other', 'none'],
           next.tasks.map((n) => [n.task, n.denials, n.allowedWriteTool, n.allowedShell, n.sameRule, n.otherRule, n.otherDecision, n.none]),
         ),
       )
-      out.push('  allowed: by a write tool or a shell command; other: any other decision; none: none in the period')
+      out.push('  tool, shell: allowed by a write tool, by a shell command; none: no later write in the period')
+      out.push('  same rule: denied by the same rule; other rule: denied by another rule; other: another decision')
     }
     if (next.unplaced) out.push(`  ${plural(next.unplaced, 'denial')} named no file or had no session and ${are(next.unplaced)} not counted here`)
   }
