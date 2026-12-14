@@ -149,6 +149,54 @@ test('a refused log the user named: the errors file is named after it, and the d
   )
 })
 
+// Second review R2: the remedy named the log's own folder whatever level
+// had failed, so the pasted command fixed nothing.
+test('--check names the level that failed, and its remedy fixes that level', { skip: process.platform === 'win32' }, (t) => {
+  const home = temp(t)
+  const project = join(home, 'project')
+  mkdirSync(project)
+  const state = join(home, 'state')
+  const probity = join(state, 'probity')
+  const env = { HOME: home, XDG_STATE_HOME: state }
+  const fixOf = (res) => res.stdout.split('\n').find((line) => line.startsWith('To fix it: '))
+  for (const [level, words] of [[state, 'base directory'], [probity, 'log directory']]) {
+    mkdirSync(level, { recursive: true })
+    chmodSync(level, 0o777)
+    const res = check(project, env)
+    assert.equal(res.status, 1, res.stdout)
+    assert.ok(res.stdout.includes(`A line cannot be written there: ${level}: ${words}: writable by others.`), res.stdout)
+    assert.equal(fixOf(res), `To fix it: chmod go-w '${level}'`, res.stdout)
+    execFileSync('sh', ['-c', fixOf(res).slice('To fix it: '.length)])
+    const after = check(project, env)
+    assert.equal(after.status, 0, after.stdout)
+  }
+  const elsewhere = join(home, 'elsewhere')
+  mkdirSync(elsewhere, { mode: 0o700 })
+  rmSync(probity, { recursive: true })
+  symlinkSync(elsewhere, probity)
+  const linked = check(project, env)
+  assert.equal(linked.status, 1, linked.stdout)
+  assert.ok(linked.stdout.includes(`A line cannot be written there: ${probity}: log directory: not a directory.`), linked.stdout)
+  assert.equal(fixOf(linked), `To fix it: move '${probity}' away`, linked.stdout)
+})
+
+// Second review O4: a reader skips the errors files, so a log by one of
+// their names would be skipped whole.
+test('a log named errors.jsonl or ending in .errors.jsonl is refused: nothing is written, and --check says why', (t) => {
+  const home = temp(t)
+  for (const name of ['errors.jsonl', 'x.errors.jsonl']) {
+    const folder = join(home, `picked-${name}`)
+    const env = { HOME: home, PROBITY_DECISION_LOG: join(folder, name) }
+    write(home, LINE, env)
+    assert.equal(existsSync(folder), false, `${name}: nothing is made`)
+    const res = check(home, env)
+    assert.equal(res.status, 1, res.stdout)
+    assert.match(res.stdout, /kept for notes about lines that could not be written/, res.stdout)
+    assert.ok(res.stdout.includes(`another name, such as '${join(folder, 'decisions.jsonl')}'`), res.stdout)
+    assert.equal(existsSync(folder), false, `${name}: --check makes nothing`)
+  }
+})
+
 // Review O1: a refused key turned hashing off for good with no reason given.
 const keySetups = [
   ['a symlink', (key) => { writeFileSync(`${key}.real`, Buffer.alloc(32, 1), { mode: 0o600 }); symlinkSync(`${key}.real`, key) }, 'open failed: ELOOP'],

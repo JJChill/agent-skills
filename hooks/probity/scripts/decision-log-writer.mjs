@@ -329,7 +329,14 @@ export function checkLog({ projectDir, env = process.env, home, now = new Date()
   if (uid === undefined) return { code: 1, lines: ['The decision log is not supported on this platform: it needs user ids to check who owns its files.'] }
   const target = decisionLogTarget({ env, projectDir, now, ...(home !== undefined && { home }) })
   if (target === null) return { code: 0, lines: [`The decision log is off (PROBITY_DECISION_LOG=${env.PROBITY_DECISION_LOG}).`] }
-  if (target.problem) return { code: 1, lines: [`The decision log has nowhere to go: ${target.problem}.`] }
+  if (target.problem) {
+    const said = [`The decision log has nowhere to go: ${target.problem}.`]
+    if (typeof target.instead === 'string') {
+      const quoted = shellQuoted(target.instead)
+      said.push(`To fix it: set PROBITY_DECISION_LOG to another name, such as ${quoted ?? 'decisions.jsonl in the same folder'}.`)
+    }
+    return { code: 1, lines: said }
+  }
   const lines = [`Decision log: ${target.file}`]
   const fail = (problem, path) => {
     lines.push(`A line cannot be written there: ${path}: ${problem}.`)
@@ -337,8 +344,9 @@ export function checkLog({ projectDir, env = process.env, home, now = new Date()
     if (fix) lines.push(fix)
     return { code: 1, lines }
   }
+  // The level that failed, so the remedy acts on it and not on a path below it.
   const directory = checkedLogDirectory(target)
-  if (directory.problem) return fail(directory.problem, dirname(target.file))
+  if (directory.problem) return fail(directory.problem, directory.at ?? dirname(target.file))
   let fd
   try {
     fd = openSync(target.file, CHECK_FLAGS)
