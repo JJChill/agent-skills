@@ -53,6 +53,7 @@
   - `repeatDenials`: per task, denials that repeat an earlier one with the same reason hash for the same harness, session and agent, and how many sessions had one.
   - `nextWrites`: per task, what the next write to a denied file did in the same session and tree, by any agent: allowed by a write tool or a shell command, denied by the same rule or another, another decision, or no later write in the period.
   - The last three need sessions and files, so they come from decision lines only, and the report says so when debug entries were read. They print counts and checked names only. [docs/options.md](docs/options.md#denials-repeats-and-next-writes) defines each column and says how the weekly table differs from the task and week tables.
+  - With `PROBITY_DECISION_LOG_PATHS=hash`, the marker `(outside)` is now written as it is, not hashed, so the report can tell a path outside every tree from a file.
 - **Migration:** none. The existing figures and their order are unchanged, and the JSON gains four keys. A report of a debug log alone gains one header line, saying the last three sections come from decision lines only, and the weekly denials section.
 
 **The judge report reads the decision log** ([#267](https://github.com/JJChill/agent-skills/issues/267)). `probity-judge-report` read only Probity's debug log, which holds the code being written, so most projects keep it off and the report had nothing to read. The decision log is on by default, holds no code, and covers Claude Code and Kiro, but nothing read it.
