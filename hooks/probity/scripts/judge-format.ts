@@ -1,9 +1,10 @@
 import type { JudgeReport, MultiJudgeRow } from '../rules/judge-report.js'
 
 /**
- * The text `probity-judge-report` prints for a summarised debug log.
- * Every string here is a literal or came through the summary's name
- * check, so the output holds no source, path or judge reason.
+ * The text `probity-judge-report` prints for a summarised debug or
+ * decision log. Every string here is a literal or came through the
+ * summary's name check, so the output holds no source, path, judge
+ * reason, session or hook id.
  */
 
 const hours = (ms: number) => (ms / 3_600_000).toFixed(2)
@@ -26,12 +27,43 @@ function multiRow(name: string, group: MultiJudgeRow): (string | number)[] {
 export function judgeReportLines(report: JudgeReport): string[] {
   const out: string[] = ['Probity judge report']
   out.push(report.from ? `Period: ${report.from} to ${report.to}` : 'Period: no hook calls')
+  const files = report.files ? ` from ${plural(report.files, 'file')}` : ''
+  const skippedFiles = [
+    ...(report.errorsFiles ? [plural(report.errorsFiles, 'errors file')] : []),
+    ...(report.notRegularFiles ? [`${plural(report.notRegularFiles, 'entry', 'entries')} that ${report.notRegularFiles === 1 ? 'is' : 'are'} not a regular file`] : []),
+    ...(report.unreadableFiles ? [`${plural(report.unreadableFiles, 'file')} that could not be opened`] : []),
+    ...(report.repeatedFiles ? [`${plural(report.repeatedFiles, 'file')} already read`] : []),
+  ]
+  out.push(`Read: ${plural(report.debugEntries, 'debug entry', 'debug entries')}, ${plural(report.decisionLines, 'decision line')}${files}${skippedFiles.length ? `; skipped unread: ${skippedFiles.join(', ')}` : ''}`)
   const shim = report.kiroShimLines ? ` (${report.kiroShimLines} from the Kiro shim's own log, which has no rule trace)` : ''
+  const version = report.otherVersionLines ? `; ${plural(report.otherVersionLines, 'decision line')} of another version` : ''
   const outside = report.outsidePeriod ? `; outside the period: ${report.outsidePeriod}` : ''
-  out.push(`Hook calls read: ${report.hookCalls}; lines skipped: ${report.skippedLines}${shim}${outside}`)
+  out.push(`Hook calls read: ${report.hookCalls}; lines skipped: ${report.skippedLines}${shim}${version}${outside}`)
+  // Ties are broken in code-unit order, so the same files always print the same bytes.
+  const counts = (record: Record<string, number>) =>
+    Object.entries(record)
+      .sort(([a, m], [b, n]) => n - m || (a < b ? -1 : a > b ? 1 : 0))
+      .map(([name, n]) => `${name} ${n}`)
+      .join(', ')
+  if (report.decisionLines) {
+    out.push(`Hook calls from decision lines by harness: ${counts(report.harnesses) || 'none'}; by decision: ${counts(report.decisions) || 'none'}`)
+    const ignored = report.ignoredShimLines
+      ? `; ${plural(report.ignoredShimLines, 'Kiro shim line')} could not overrule ${report.ignoredShimLines === 1 ? 'its wrapper line' : 'their wrapper lines'} (a late step that says neither timeout nor error)`
+      : ''
+    out.push(`Duplicate decision lines dropped: ${report.duplicateLines}; hook calls decided by a Kiro shim line: ${report.shimDecisions}${ignored}`)
+  }
+  const floor = [
+    ...(report.bareLines ? [`${plural(report.bareLines, 'line')} had no rules (no trace or no line module)`] : []),
+    ...(report.truncatedLines ? [`${plural(report.truncatedLines, 'line')} ${report.truncatedLines === 1 ? 'was' : 'were'} cut`] : []),
+  ]
+  if (floor.length) out.push(`${floor.join(' and ')}: the rule figures are a floor`)
+  if (report.debugEntries && report.decisionLines) {
+    out.push('Debug entries and decision lines were both read: nothing in a debug entry ties it to its decision line, so a hook call in both is counted twice')
+  }
+  const blocked = report.blockedHookCalls ? ` (${report.blockedHookCalls} more ${report.blockedHookCalls === 1 ? 'was' : 'were'} blocked by a timeout or an error)` : ''
   out.push(
     `Hook calls that asked a judge: ${report.judgedHookCalls}; judge calls: ${report.judgeCalls}; ` +
-      `judge hours: ${hours(report.judgeMs)}; hook calls denied: ${report.deniedHookCalls}`,
+      `judge hours: ${hours(report.judgeMs)}; hook calls denied: ${report.deniedHookCalls}${blocked}`,
   )
   if (report.otherNames) out.push(`${plural(report.otherNames, 'name')} not of the allowed form printed as (other)`)
 
@@ -48,6 +80,9 @@ export function judgeReportLines(report: JudgeReport): string[] {
   if (report.otherEvaluations) {
     out.push(`  ${plural(report.otherEvaluations, 'evaluation')} of rules that asked no judge and noted no skip ${report.otherEvaluations === 1 ? 'is' : 'are'} left out`)
   }
+  if (report.unsplitDenies) {
+    out.push(`  ${plural(report.unsplitDenies, 'judged deny', 'judged denies')} ${report.unsplitDenies === 1 ? 'is' : 'are'} in neither deny column: a decision line keeps the class of its denying rule only`)
+  }
   if (report.taggedTogether) out.push('  Some hook calls ran their judges together: calls are counted by the task they name, wherever the log filed them')
   if (report.unreachedCalls) {
     out.push(`  ${plural(report.unreachedCalls, 'judge call')} named a task no rule of its hook call ran under (a rule started early that the engine never reached, or a second question of a project's own rule); counted in that task's calls and hours only`)
@@ -58,6 +93,10 @@ export function judgeReportLines(report: JudgeReport): string[] {
   if (report.noJudgeDenies.length) {
     out.push('', 'Denies with no judge call, by rule (rules with no judge call or skip in the period read; a task that has one keeps its denies in the task table):')
     out.push(...table(['rule', 'evals', 'denies', 'per 1,000 hook calls'], report.noJudgeDenies.map((d) => [d.rule, d.evaluations, d.denies, d.perThousandHookCalls.toFixed(1)])))
+  }
+  if (report.shimCalls.length) {
+    out.push('', 'Hook calls decided by a line the Kiro shim wrote (alone: no wrapper line for the call):')
+    out.push(...table(['step', 'decision', 'class', 'calls', 'alone'], report.shimCalls.map((s) => [s.by, s.decision, s.class ?? '-', s.calls, s.alone]), 3))
   }
   if (report.notes.length) {
     out.push('', 'Passes by note kind (skipped: no judge call; share: of the writes the rule decided; judged: the judge was asked too):')

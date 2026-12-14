@@ -14,11 +14,13 @@ import type { Action, Agent, Rule, RuleContext, RuleEntry, RuleResult } from '@n
 
 import { CONCURRENT_JUDGE_TASKS, STARTED_EARLY_NOTE, concurrentJudges } from './concurrent-judges.ts'
 import { EXTRACTION_UNDER_GREEN_TASK } from './gates.ts'
-import { NOTE_KINDS, judgeReport } from './judge-report.ts'
+import { decisionLine, type LineFacts } from './decision-line.ts'
+import { NOTE_KINDS, judgeReport, type JudgeReport } from './judge-report.ts'
 import { withJudgeTask, withJudgeTasks } from './judge-task.ts'
 import { claudeJudge, judgeChain, kiroJudge, type KiroRun } from './kiro-judge.ts'
 import { anchorEntries } from './scoping.ts'
 import { judgeReportLines } from '../scripts/judge-format.ts'
+import { formatDecisionLine } from '../scripts/decision-log.mjs'
 
 const base = pathToFileURL(createRequire(import.meta.url).resolve('@nizos/probity'))
 type EvaluateHooks = unknown
@@ -104,8 +106,13 @@ function asRule(spec: Spec): Rule {
 type Call = { durationMs: number; verdict: { kind: string; meta?: Record<string, unknown> } }
 type Step = { rule: string; result: RuleResult & { notes?: { kind: string }[] }; durationMs: number; agentCalls?: Call[] }
 
-/** The trace Probity's `--debug` log holds for one write, from the real engine. */
-async function traceOf(specs: Spec[], together: boolean, { tasks = CONCURRENT_JUDGE_TASKS, limit }: { tasks?: readonly string[]; limit?: number } = {}): Promise<Step[]> {
+/** The trace Probity's `--debug` log holds for one write, from the real engine; made once per case, so both modes read the same trace. */
+const traces = new Map<string, Promise<Step[]>>()
+function traceOf(specs: Spec[], together: boolean, options: { tasks?: readonly string[]; limit?: number } = {}): Promise<Step[]> {
+  const key = JSON.stringify([specs, together, options])
+  return traces.get(key) ?? traces.set(key, engineTrace(specs, together, options)).get(key)!
+}
+async function engineTrace(specs: Spec[], together: boolean, { tasks = CONCURRENT_JUDGE_TASKS, limit }: { tasks?: readonly string[]; limit?: number } = {}): Promise<Step[]> {
   const collector = createAgentCallCollector(judges)
   const labelled = withJudgeTasks(specs.map((spec) => ({ files: ['src/**'], rules: [asRule(spec)] })))
   const entries = together ? concurrentJudges(labelled, { tasks, root: ROOT, ...(limit && { limit }) }) : labelled
@@ -113,13 +120,85 @@ async function traceOf(specs: Spec[], together: boolean, { tasks = CONCURRENT_JU
   return collector.enrichTrace(out.trace) as Step[]
 }
 
-function summaryOf(...traces: unknown[][]) {
+/**
+ * Every case that sums traces runs twice (#267): from the debug entries,
+ * and from the decision lines `decision-line.ts` makes of the same
+ * entries. A line keeps whole milliseconds, so in the second run the
+ * summary must equal the one from the same entries with each duration
+ * rounded as the line rounds it, except for the source counts
+ * ({@link SOURCE_KEYS}). The cases where a line carries less than its
+ * entry are tested on their own below.
+ */
+type Mode = 'debug' | 'decision'
+const MODES: Mode[] = ['debug', 'decision']
+type Entry = { datetime: string; request: object; response: unknown; trace: unknown[] }
+const DAY = '2026-01-05T10:00:00Z'
+let nextId = 0
+const lineFacts = (at: string): LineFacts => ({ id: (nextId++).toString(16).padStart(16, '0'), at: new Date(at).toISOString(), ms: 1, harness: 'claude-code', tool: 'Write' })
+const entryOf = (trace: unknown[], datetime = DAY, response: unknown = {}): Entry => ({ datetime, request: {}, response, trace })
+/** What Probity answers for `trace`: a deny with the reason of its first violation, or an allow. */
+function responseFor(trace: unknown[]): unknown {
+  const violation = trace.find((step) => (step as { result?: { kind?: string } }).result?.kind === 'violation') as { result: { reason?: string } } | undefined
+  if (!violation) return {}
+  return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `Probity: ${violation.result.reason ?? ''}` } }
+}
+/** The decision line the wrapper writes for `entry`, as it would reach the log. */
+const lineOf = (entry: Entry, facts = lineFacts(entry.datetime)) =>
+  formatDecisionLine(decisionLine(entry, typeof entry.response === 'string' ? entry.response : JSON.stringify(entry.response), facts))!.trimEnd()
+const wholeMs = (value: unknown) => (typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : 0)
+/** `entry` with every duration rounded as a decision line rounds it. */
+function rounded(entry: Entry): Entry {
+  const round = (each: unknown) => {
+    if (typeof each !== 'object' || each === null || Array.isArray(each)) return each
+    const step = { ...(each as Record<string, unknown>) }
+    if ('durationMs' in step) step.durationMs = wholeMs(step.durationMs)
+    if (Array.isArray(step.agentCalls)) step.agentCalls = step.agentCalls.map(round)
+    return step
+  }
+  return { ...entry, trace: entry.trace.map(round) }
+}
+/** The counts that say what was read, which differ between the two runs by design. */
+const SOURCE_KEYS = ['debugEntries', 'decisionLines', 'harnesses', 'decisions'] as const
+const comparable = (summary: JudgeReport) => {
+  const copy: Record<string, unknown> = { ...summary }
+  for (const key of SOURCE_KEYS) delete copy[key]
+  return copy
+}
+function summaryIn(mode: Mode, entries: Entry[]) {
   const report = judgeReport()
-  for (const trace of traces) report.add(JSON.stringify({ datetime: '2026-01-05T10:00:00Z', request: {}, response: {}, trace }))
+  for (const entry of entries) report.add(mode === 'debug' ? JSON.stringify(entry) : lineOf(entry))
   return report.summary()
 }
+type SummaryOf = ((...traces: unknown[][]) => JudgeReport) & {
+  /** The summary in this mode with no check against the other: for the cases where a line carries less. */
+  entries: (entries: Entry[]) => JudgeReport
+}
+function summaries(mode: Mode): SummaryOf {
+  const entries = (list: Entry[]) => summaryIn(mode, list)
+  const of = (...traces: unknown[][]) => {
+    const list = traces.map((trace) => entryOf(trace, DAY, responseFor(trace)))
+    const summary = entries(list)
+    if (mode === 'decision') assert.deepEqual(comparable(summary), comparable(summaryIn('debug', list.map(rounded))), 'the decision lines sum as their rounded debug entries do')
+    return summary
+  }
+  return Object.assign(of, { entries })
+}
+let summaryOf = summaries('debug')
+/** Registers `fn` once per mode, with `summaryOf` reading that mode. */
+function both(name: string, fn: (mode: Mode) => unknown) {
+  for (const mode of MODES) {
+    test(`${name} (from ${mode === 'debug' ? 'debug entries' : 'decision lines'})`, async () => {
+      summaryOf = summaries(mode)
+      try {
+        await fn(mode)
+      } finally {
+        summaryOf = summaries('debug')
+      }
+    })
+  }
+}
 const near = (actual: number, expected: number, what: string) => assert.ok(Math.abs(actual - expected) < 45, `${what}: ${actual} is not near ${expected}`)
-const taskRow = (summary: ReturnType<typeof summaryOf>, task: string) => summary.tasks.find((row) => row.task === task)
+const taskRow = (summary: JudgeReport, task: string) => summary.tasks.find((row) => row.task === task)
 
 test('every verdict in the debug trace names its judge and the task that asked, with the option off and on', async () => {
   const saved = { PATH: process.env.PATH, CLAUDE_CODE_EXECPATH: process.env.CLAUDE_CODE_EXECPATH }
@@ -152,7 +231,7 @@ test('every verdict in the debug trace names its judge and the task that asked, 
   }
 })
 
-test('option on, the first rule denies: its own time only, and the others are calls of rules never reached (case B)', async () => {
+both('option on, the first rule denies: its own time only, and the others are calls of rules never reached (case B)', async () => {
   const trace = await traceOf([{ task: T, ms: 300, deny: true }, { task: A, ms: 100 }, { task: F, ms: 200 }], true)
   assert.equal(trace.length, 1)
   assert.equal(trace[0]!.agentCalls!.length, 3, 'Probity files all three calls under the rule it waited for')
@@ -174,7 +253,7 @@ test('option on, the first rule denies: its own time only, and the others are ca
   near(together.waitedMs!, 300, 'waited')
 })
 
-test('option on, a rule started early denies after the first rule: read as together, each with its own time (case C2)', async () => {
+both('option on, a rule started early denies after the first rule: read as together, each with its own time (case C2)', async () => {
   const trace = await traceOf([{ task: T, ms: 100 }, { task: A, ms: 300, deny: true }, { task: F, ms: 400 }], true)
   const summary = summaryOf(trace)
   assert.equal(summary.multiJudge.serial, null)
@@ -189,7 +268,7 @@ test('option on, a rule started early denies after the first rule: read as toget
   near(acceptance.judgeMs, 300, 'acceptance time')
 })
 
-test('option on, rules started early that asked no judge are not judged (case G)', async () => {
+both('option on, rules started early that asked no judge are not judged (case G)', async () => {
   const specs: Spec[] = [{ task: T, ms: 300 }, { task: A }, { task: F }, { task: P }]
   for (const together of [true, false]) {
     const summary = summaryOf(await traceOf(specs, together))
@@ -200,7 +279,7 @@ test('option on, rules started early that asked no judge are not judged (case G)
   }
 })
 
-test('option off, a retried judge before a deterministic deny reads as serial (case I)', async () => {
+both('option off, a retried judge before a deterministic deny reads as serial (case I)', async () => {
   const summary = summaryOf(await traceOf([{ task: T, ms: 100, retries: 1 }, { task: A, ms: 50 }, { task: F, deterministicDeny: true }], false))
   assert.equal(summary.multiJudge.together, null)
   const serial = summary.multiJudge.serial!
@@ -222,7 +301,7 @@ test('option off, a retried judge before a deterministic deny reads as serial (c
 const untagged = (ms: number, verdict = { kind: 'pass', reason: '' }) => ({ durationMs: ms, verdict })
 const step = (rule: string, result: object, durationMs: number, agentCalls?: object[]) => ({ kind: 'rule-evaluated', rule, result, durationMs, ...(agentCalls && { agentCalls }) })
 
-test('a hook call logged before verdicts named their task is read where its calls are filed, and one that ran together is counted', () => {
+both('a hook call logged before verdicts named their task is read where its calls are filed, and one that ran together is counted', () => {
   const summary = summaryOf([
     step(T, { kind: 'pass' }, 300, [untagged(300), untagged(100)]),
     step(A, { kind: 'pass', notes: [{ kind: 'started-early', callMs: 100 }] }, 0),
@@ -233,7 +312,7 @@ test('a hook call logged before verdicts named their task is read where its call
   assert.equal(summary.untaggedTogether, 1)
 })
 
-test("a task's columns add up to its evaluations less the rules that failed", () => {
+both("a task's columns add up to its evaluations less the rules that failed", () => {
   const tagged = (task: string, ms: number, kind = 'pass', reason = 'ok') => ({ durationMs: ms, verdict: { kind, reason, meta: { judge: 'kiro', task } } })
   const summary = summaryOf(
     [step(T, { kind: 'pass', notes: [{ kind: 'fast-path' }] }, 0)],
@@ -253,7 +332,7 @@ test("a task's columns add up to its evaluations less the rules that failed", ()
   assert.equal(row.skipped + row.notDecided + row.judgedPasses + row.unjudgedDenies + row.policyDenies + row.infraDenies, row.evaluations - failed)
 })
 
-test("a note's share is of the writes the rule decided, not of every write in its block", () => {
+both("a note's share is of the writes the rule decided, not of every write in its block", () => {
   const tagged = (ms: number) => ({ durationMs: ms, verdict: { kind: 'pass', reason: '', meta: { judge: 'kiro', task: T } } })
   const traces = [
     ...Array.from({ length: 90 }, () => [step(T, { kind: 'pass' }, 0)]),
@@ -265,7 +344,7 @@ test("a note's share is of the writes the rule decided, not of every write in it
   assert.equal(note.share, 0.2)
 })
 
-test('a judge is labelled from its meta, and a verdict logged before Claude named itself still reads as Claude', () => {
+both('a judge is labelled from its meta, and a verdict logged before Claude named itself still reads as Claude', () => {
   const call = (meta?: object) => ({ durationMs: 1, verdict: { kind: 'pass', reason: '', ...(meta && { meta }) } })
   const summary = summaryOf([step(T, { kind: 'pass' }, 9, [
     call({ judge: 'kiro', model: 'm1', effort: 'high' }),
@@ -288,13 +367,19 @@ test('a judge is labelled from its meta, and a verdict logged before Claude name
   })
 })
 
-test('note kinds and decline reasons print only when this package defines them', () => {
-  const summary = summaryOf([
+both('note kinds and decline reasons print only when this package defines them', (mode) => {
+  const summary = summaryOf.entries([entryOf([
     step(T, { kind: 'pass', notes: [{ kind: 'fast-path' }, { kind: 'com.example.billing.Ledger' }] }, 0),
     step(A, { kind: 'pass', notes: [{ kind: 'kotlin-fast-path-declined:test-class-disabled' }, { kind: 'kotlin-fast-path-declined:CustomerLedger' }] }, 0),
-  ])
-  assert.deepEqual(summary.notes.map((note) => note.kind).sort(), ['(other)', 'fast-path'])
-  assert.deepEqual(summary.declines.map((decline) => decline.reason).sort(), ['(other)', 'test-class-disabled'])
+  ])])
+  if (mode === 'debug') {
+    assert.deepEqual(summary.notes.map((note) => note.kind).sort(), ['(other)', 'fast-path'])
+    assert.deepEqual(summary.declines.map((decline) => decline.reason).sort(), ['(other)', 'test-class-disabled'])
+  } else {
+    // A difference: the line writes a decline note with an unknown reason as a plain `(other)` note kind.
+    assert.deepEqual(summary.notes.map((note) => [note.kind, note.task]).sort(), [['(other)', A], ['(other)', T], ['fast-path', T]])
+    assert.deepEqual(summary.declines.map((decline) => decline.reason), ['test-class-disabled'])
+  }
   assert.equal(summary.otherNames, 2)
 })
 
@@ -313,12 +398,8 @@ test('every note kind a shipped rule can emit is on the list the report prints',
   assert.ok(NOTE_KINDS.includes(STARTED_EARLY_NOTE))
 })
 
-test('a write near midnight UTC on a Sunday falls in its ISO week in UTC, whatever the local zone', () => {
-  const at = (datetime: string) => {
-    const report = judgeReport()
-    report.add(JSON.stringify({ datetime, request: {}, response: {}, trace: [step(T, { kind: 'pass' }, 1, [untagged(1)])] }))
-    return report.summary().weeks.map((week) => week.week)
-  }
+both('a write near midnight UTC on a Sunday falls in its ISO week in UTC, whatever the local zone', () => {
+  const at = (datetime: string) => summaryOf.entries([entryOf([step(T, { kind: 'pass' }, 1, [untagged(1)])], datetime)]).weeks.map((week) => week.week)
   // Sunday evening UTC, already Monday east of UTC.
   assert.deepEqual(at('2026-01-11T20:00:00Z'), ['2026-W02'])
   assert.deepEqual(at('2026-01-12T00:30:00+02:00'), ['2026-W02'])
@@ -326,18 +407,18 @@ test('a write near midnight UTC on a Sunday falls in its ISO week in UTC, whatev
   assert.deepEqual(at('2026-01-12T03:00:00Z'), ['2026-W03'])
 })
 
-test('a rule that failed counts as an evaluation', () => {
+both('a rule that failed counts as an evaluation', () => {
   const summary = summaryOf([step(T, { kind: 'pass', notes: [{ kind: 'fast-path' }] }, 0), { kind: 'rule-failed', rule: T, durationMs: 1 }])
   assert.equal(taskRow(summary, T)!.evaluations, 2)
 })
 
-test('negative and non-finite durations count as 0', () => {
+both('negative and non-finite durations count as 0', () => {
   const summary = summaryOf([step(T, { kind: 'pass' }, -5000, [untagged(-5000), untagged(Number.NaN), { durationMs: 1e400, verdict: { kind: 'pass' } }])])
   assert.equal(summary.judgeMs, 0)
   assert.equal(taskRow(summary, T)!.judgeMs, 0)
 })
 
-test('a second question a rule asks under its own task makes the rule judged, and two entries of one rule count their calls once', () => {
+both('a second question a rule asks under its own task makes the rule judged, and two entries of one rule count their calls once', () => {
   const named = (task: string, durationMs: number) => ({ durationMs, verdict: { kind: 'pass', reason: '', meta: { judge: 'kiro', task } } })
   const summary = summaryOf(
     [step(T, { kind: 'pass', notes: [{ kind: 'extraction-under-green' }] }, 20, [named(EXTRACTION, 20)])],
@@ -353,7 +434,7 @@ test('a second question a rule asks under its own task makes the rule judged, an
   assert.equal(summary.judgeCalls, 2)
 })
 
-test('the extraction check passing a TDD write is a judged pass of the TDD task, with the option off and on (cases 4a, 4b)', async () => {
+both('the extraction check passing a TDD write is a judged pass of the TDD task, with the option off and on (cases 4a, 4b)', async () => {
   for (const together of [false, true]) {
     const on = `option ${together ? 'on' : 'off'}`
     const summary = summaryOf(await traceOf([{ task: T, ms: 100, second: EXTRACTION }, { task: A, ms: 50 }], together))
@@ -371,7 +452,7 @@ test('the extraction check passing a TDD write is a judged pass of the TDD task,
   }
 })
 
-test('the extraction check finding new behaviour is a policy deny of the TDD task, not a deny with no judge', async () => {
+both('the extraction check finding new behaviour is a policy deny of the TDD task, not a deny with no judge', async () => {
   const summary = summaryOf(await traceOf([{ task: T, ms: 100, second: EXTRACTION, deny: true }], false))
   const tdd = taskRow(summary, T)!
   assert.ok(tdd)
@@ -381,7 +462,7 @@ test('the extraction check finding new behaviour is a policy deny of the TDD tas
 
 const NO_TASK_LINE = 'ran together with calls from a judge that names no task (a log from before this release, or a judge other than kiroJudge and claudeJudge)'
 
-test("option on, a judge that names no task: each call read on its own, the unnamed one under the rule it is filed under (case 3a)", async () => {
+both("option on, a judge that names no task: each call read on its own, the unnamed one under the rule it is filed under (case 3a)", async () => {
   const trace = await traceOf([{ task: T, ms: 300 }, { task: A, ms: 100, judge: 'custom' }, { task: F, ms: 200 }], true)
   assert.equal(trace[0]!.agentCalls!.length, 3, 'Probity files all three calls under the rule it waited for')
   const summary = summaryOf(trace)
@@ -402,7 +483,7 @@ test("option on, a judge that names no task: each call read on its own, the unna
   assert.ok(judgeReportLines(summary).includes(`  1 hook call ${NO_TASK_LINE}: those calls' time is counted under the rule that waited`))
 })
 
-test('option on, a judge that names no task and the first rule denies: read as together and counted in the line (case 3b)', async () => {
+both('option on, a judge that names no task and the first rule denies: read as together and counted in the line (case 3b)', async () => {
   const summary = summaryOf(await traceOf([{ task: T, ms: 300, deny: true }, { task: A, ms: 100, judge: 'custom' }, { task: F, ms: 200 }], true))
   const tdd = taskRow(summary, T)!
   assert.deepEqual([tdd.policyDenies, tdd.judgeCalls], [1, 2])
@@ -415,7 +496,7 @@ test('option on, a judge that names no task and the first rule denies: read as t
   assert.deepEqual([summary.untaggedTogether, summary.unreachedCalls], [1, 1])
 })
 
-test('option on, Kiro down and a fallback to a judge that names no task: the unnamed call counts where it is filed (case 3d)', async () => {
+both('option on, Kiro down and a fallback to a judge that names no task: the unnamed call counts where it is filed (case 3d)', async () => {
   // The fallback ends before the first rule, so Probity files it there and the log cannot tell it apart.
   const early = await traceOf([{ task: T, ms: 300 }, { task: A, ms: 100, judge: 'fallbackCustom' }], true)
   const unnamed = early[0]!.agentCalls!.filter((call) => call.verdict.meta?.task === undefined)
@@ -433,7 +514,7 @@ test('option on, Kiro down and a fallback to a judge that names no task: the unn
   assert.equal(summary.untaggedTogether, 1)
 })
 
-test("option on with a project's own tasks list, the first rule denies: read as together (case 2a)", async () => {
+both("option on with a project's own tasks list, the first rule denies: read as together (case 2a)", async () => {
   const [X, Y] = ['enforceProjectRule', 'enforceOtherProjectRule']
   const summary = summaryOf(await traceOf([{ task: X, ms: 300, deny: true }, { task: Y, ms: 100 }], true, { tasks: [X, Y] }))
   assert.equal(summary.multiJudge.serial, null)
@@ -461,7 +542,7 @@ test('a verdict says it ran inside concurrentJudges: the first rule, a rule star
   }
 })
 
-test("option off, a project rule's second question under its own task reads as serial (case 5a)", async () => {
+both("option off, a project rule's second question under its own task reads as serial (case 5a)", async () => {
   const summary = summaryOf(await traceOf([{ task: 'enforceProjectRule', ms: 80, second: 'projectSecondQuestion' }, { task: A, ms: 50 }], false))
   assert.equal(summary.multiJudge.together, null)
   assert.equal(summary.taggedTogether, 0)
@@ -473,7 +554,7 @@ test("option off, a project rule's second question under its own task reads as s
   assert.ok(judgeReportLines(summary).some((line) => line.includes('no rule of its hook call ran under') && line.includes("a second question of a project's own rule")))
 })
 
-test('option off, a rule asking its judge two questions at once reads as serial (case 1d)', async () => {
+both('option off, a rule asking its judge two questions at once reads as serial (case 1d)', async () => {
   const summary = summaryOf(await traceOf([{ task: T, ms: 100, parallel: 2 }, { task: A, ms: 50 }], false))
   assert.equal(summary.multiJudge.together, null)
   assert.equal(summary.taggedTogether, 0)
@@ -482,7 +563,7 @@ test('option off, a rule asking its judge two questions at once reads as serial 
   near(serial.longestMs, 200, 'longest')
 })
 
-test('option on with a limit of 1, the middle rule denies: read as together (case 1e)', async () => {
+both('option on with a limit of 1, the middle rule denies: read as together (case 1e)', async () => {
   const summary = summaryOf(await traceOf([{ task: T, ms: 100 }, { task: A, ms: 300, deny: true }, { task: F, ms: 200 }], true, { limit: 1 }))
   assert.equal(summary.multiJudge.serial, null)
   const together = summary.multiJudge.together!
@@ -493,7 +574,7 @@ test('option on with a limit of 1, the middle rule denies: read as together (cas
   assert.deepEqual([summary.taggedTogether, summary.unreachedCalls], [1, 0])
 })
 
-test('option on, only judges that set no meta and the first rule denies: neither signal is there, so it reads as serial (the stated limit)', async () => {
+both('option on, only judges that set no meta and the first rule denies: neither signal is there, so it reads as serial (the stated limit)', async () => {
   const summary = summaryOf(await traceOf([{ task: T, ms: 300, deny: true, judge: 'custom' }, { task: A, ms: 100, judge: 'custom' }], true))
   assert.deepEqual([summary.taggedTogether, summary.untaggedTogether], [0, 0])
   assert.equal(summary.multiJudge.together, null)
@@ -501,7 +582,7 @@ test('option on, only judges that set no meta and the first rule denies: neither
   assert.deepEqual([tdd.policyDenies, tdd.judgeCalls], [1, 2], 'both calls are filed under the rule that waited')
 })
 
-test('a TDD rule asking the extraction judge and then the TDD judge is one judged task in the multi-judge figures (cases 4e, 4f)', async () => {
+both('a TDD rule asking the extraction judge and then the TDD judge is one judged task in the multi-judge figures (cases 4e, 4f)', async () => {
   const tdd: Spec = { task: T, ms: 100, second: EXTRACTION, secondMs: 60 }
   let summary = summaryOf(await traceOf([tdd], false))
   assert.deepEqual([summary.multiJudge.serial, summary.multiJudge.together], [null, null], 'case 4e is not a multi-judge hook call')
@@ -514,4 +595,462 @@ test('a TDD rule asking the extraction judge and then the TDD judge is one judge
   near(serial.judgeMs, 210, 'summed')
   near(serial.longestMs, 160, 'longest')
   assert.ok(taskRow(summary, EXTRACTION), 'the task table keeps the extraction row')
+})
+
+// ---- The decision log (#267) ----
+
+const KIRO_META = { judge: 'kiro', model: 'm1', effort: 'high' }
+const judged = (task: string, ms: number, kind = 'pass', reason = 'ok') => ({ durationMs: ms, verdict: { kind, reason, meta: { ...KIRO_META, task } } })
+const DENY_RESPONSE = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Probity: Adds two tests.' } }
+const DENIED_ENTRY = entryOf([step(T, { kind: 'violation', reason: 'Adds two tests.' }, 40, [judged(T, 40, 'violation', 'Adds two tests.')])], DAY, DENY_RESPONSE)
+const ID = 'a1b2c3d4e5f60718'
+const SESSION = 'sess-zq9'
+const kiroFacts = (id = ID, at = DAY): LineFacts => ({ ...lineFacts(at), id, harness: 'kiro', session: SESSION, tool: 'Write', file: 'src/A.kt' })
+/** A line the Kiro shim writes itself: no rules, a `probity-kiro:` step. */
+const shimLine = (by: string, decision: string, kind?: string, over: Record<string, unknown> = {}) =>
+  JSON.stringify({ v: 1, id: ID, at: new Date(DAY).toISOString(), harness: 'kiro', session: SESSION, tool: 'Write', decision, by, ...(kind && { class: kind }), ms: 55_000, ...over })
+const reportOf = (...lines: string[]) => {
+  const report = judgeReport()
+  for (const line of lines) report.add(line)
+  return report.summary()
+}
+
+test('the same decision line read twice is one hook call, and the second is counted as a duplicate', () => {
+  const line = lineOf(DENIED_ENTRY, kiroFacts())
+  const summary = reportOf(line, line)
+  assert.deepEqual([summary.hookCalls, summary.decisionLines, summary.duplicateLines, summary.judgeCalls, summary.deniedHookCalls], [1, 2, 1, 1, 1])
+  assert.deepEqual([taskRow(summary, T)!.evaluations, taskRow(summary, T)!.policyDenies], [1, 1])
+  assert.deepEqual(summary.harnesses, { kiro: 1 })
+})
+
+for (const [by, decision, kind] of [['probity-kiro:timeout', 'timeout', 'timeout'], ['probity-kiro:error', 'error', 'infra'], ['probity-kiro:run', 'error', 'infra']] as const) {
+  test(`a wrapper line and a ${by} line with one id: the shim's decision, the wrapper's rules, in either order`, () => {
+    const wrapper = lineOf(DENIED_ENTRY, kiroFacts())
+    const shim = shimLine(by, decision, kind)
+    for (const lines of [[wrapper, shim], [shim, wrapper]]) {
+      const summary = reportOf(...lines)
+      assert.deepEqual([summary.hookCalls, summary.duplicateLines, summary.shimDecisions, summary.deniedHookCalls], [1, 0, 1, 0])
+      assert.deepEqual(summary.decisions, { [decision]: 1 })
+      assert.deepEqual(summary.shimCalls, [{ by, decision, class: kind, calls: 1, alone: 0 }])
+      const tdd = taskRow(summary, T)!
+      assert.deepEqual([tdd.evaluations, tdd.policyDenies, tdd.judgeCalls, tdd.judgeMs], [1, 1, 1, 40])
+      assert.equal(summary.judges[0]!.label, 'kiro:m1(high)')
+    }
+  })
+}
+
+for (const [by, decision, kind] of [['probity-kiro:bare-probity', 'allow', undefined], ['probity-kiro:translate', 'deny', 'payload']] as const) {
+  test(`a wrapper line and a ${by} line with one id: the wrapper's line decides`, () => {
+    const wrapper = lineOf(DENIED_ENTRY, kiroFacts())
+    const shim = shimLine(by, decision, kind)
+    for (const lines of [[wrapper, shim], [shim, wrapper]]) {
+      const summary = reportOf(...lines)
+      assert.deepEqual([summary.hookCalls, summary.duplicateLines, summary.shimDecisions, summary.deniedHookCalls], [1, 0, 0, 1])
+      assert.deepEqual(summary.decisions, { deny: 1 })
+      assert.deepEqual(summary.shimCalls, [])
+      assert.equal(taskRow(summary, T)!.policyDenies, 1)
+    }
+  })
+}
+
+test("a shim line alone is a hook call with a decision and no rules, for each step in the docs' table", () => {
+  const table = [
+    ['probity-kiro:translate', 'deny', 'payload'],
+    ['probity-kiro:translate', 'error', 'infra'],
+    ['probity-kiro:edit-missing', 'deny', 'payload'],
+    ['probity-kiro:no-probity', 'allow', 'infra'],
+    ['probity-kiro:no-probity', 'error', 'infra'],
+    ['probity-kiro:timeout', 'timeout', 'timeout'],
+    ['probity-kiro:error', 'error', 'infra'],
+    ['probity-kiro:run', 'error', 'infra'],
+    ['probity-kiro:bare-probity', 'allow', undefined],
+    ['probity-kiro:bare-probity', 'deny', undefined],
+  ] as const
+  for (const [by, decision, kind] of table) {
+    const bare = by === 'probity-kiro:bare-probity' ? { missing: ['trace'] } : {}
+    const summary = reportOf(shimLine(by, decision, kind, bare))
+    const what = `${by} ${decision}`
+    assert.deepEqual([summary.hookCalls, summary.shimDecisions, summary.deniedHookCalls, summary.judgeCalls], [1, 1, decision === 'deny' ? 1 : 0, 0], what)
+    assert.deepEqual([summary.tasks, summary.noJudgeDenies, summary.otherEvaluations], [[], [], 0], what)
+    assert.deepEqual(summary.shimCalls, [{ by, decision, class: kind ?? null, calls: 1, alone: 1 }], what)
+    assert.deepEqual(summary.decisions, { [decision]: 1 }, what)
+    assert.equal(summary.bareLines, by === 'probity-kiro:bare-probity' ? 1 : 0, what)
+    assert.deepEqual([summary.from, summary.weeks.map((week) => week.week)], ['2026-01-05T10:00:00.000Z', ['2026-W02']], what)
+  }
+})
+
+test('a line with no trace or no line module is a hook call with no rule facts, and a cut line is counted', () => {
+  const noTrace = JSON.stringify(decisionLine(null, JSON.stringify(DENY_RESPONSE), lineFacts(DAY)))
+  assert.match(noTrace, /"missing":\["trace"\]/)
+  const noModule = JSON.stringify({ v: 1, id: 'b'.repeat(16), at: '2026-01-05T10:00:00.000Z', harness: 'claude-code', tool: 'Write', decision: 'allow', ms: 3, missing: ['decision-line'], rules: [{ rule: T, kind: 'pass', ms: 1 }] })
+  const many = entryOf(Array.from({ length: 200 }, (_, i) => step(`rule${i}`, { kind: 'pass' }, 1)))
+  const cut = lineOf(many)
+  assert.match(cut, /"truncated":true/)
+  const summary = reportOf(noTrace, noModule, cut)
+  assert.deepEqual([summary.hookCalls, summary.bareLines, summary.truncatedLines, summary.deniedHookCalls], [3, 2, 1, 1])
+  assert.ok(summary.otherEvaluations > 0 && summary.otherEvaluations < 200, `${summary.otherEvaluations} rules kept of 200`)
+  const text = judgeReportLines(summary).join('\n')
+  assert.match(text, /2 lines had no rules \(no trace or no line module\) and 1 line was cut: the rule figures are a floor/)
+})
+
+test('a decision line of another version is skipped under its own count', () => {
+  const summary = reportOf(JSON.stringify({ v: 2, id: ID, at: '2026-01-05T10:00:00.000Z', decision: 'allow' }))
+  assert.deepEqual([summary.hookCalls, summary.skippedLines, summary.otherVersionLines, summary.decisionLines], [0, 1, 1, 0])
+  assert.match(judgeReportLines(summary).join('\n'), /1 decision line of another version/)
+})
+
+test('debug entries and decision lines read together are both counted, with a line saying a call in both is counted twice', () => {
+  const summary = reportOf(JSON.stringify(DENIED_ENTRY), lineOf(DENIED_ENTRY))
+  assert.deepEqual([summary.hookCalls, summary.debugEntries, summary.decisionLines, summary.deniedHookCalls], [2, 1, 1, 2])
+  assert.equal(taskRow(summary, T)!.policyDenies, 2)
+  assert.deepEqual(summary.harnesses, { 'claude-code': 1 })
+  const text = judgeReportLines(summary)
+  assert.ok(text.includes('Read: 1 debug entry, 1 decision line'), text.join('\n'))
+  assert.ok(text.some((line) => line.includes('nothing in a debug entry ties it to its decision line, so a hook call in both is counted twice')))
+  assert.ok(!judgeReportLines(reportOf(lineOf(DENIED_ENTRY))).some((line) => line.includes('counted twice')))
+})
+
+test("--since and --until apply to a decision line's time, on the boundaries", () => {
+  const at = (iso: string, id: string) => lineOf(entryOf([step(T, { kind: 'pass' }, 1, [judged(T, 1)])], iso), { ...lineFacts(iso), id })
+  const lines = [at('2026-01-05T00:00:00.000Z', '1'.repeat(16)), at('2026-01-06T00:00:00.000Z', '2'.repeat(16)), at('2026-01-06T23:59:59.999Z', '3'.repeat(16))]
+  const report = judgeReport({ since: Date.parse('2026-01-05T00:00:00Z'), until: Date.parse('2026-01-06T00:00:00Z') })
+  for (const line of lines) report.add(line)
+  const summary = report.summary()
+  assert.deepEqual([summary.hookCalls, summary.outsidePeriod, summary.from, summary.to], [1, 2, '2026-01-05T00:00:00.000Z', '2026-01-05T00:00:00.000Z'])
+})
+
+test("each call's record keeps what the next figures need, and none of it is printed", () => {
+  const report = judgeReport()
+  report.add(lineOf(DENIED_ENTRY, { ...kiroFacts(), writes: undefined }))
+  report.add(lineOf(entryOf([step('shellWriteScreen', { kind: 'pass' }, 1)]), { ...kiroFacts('c'.repeat(16)), tool: 'Bash', file: undefined, writes: ['src/B.kt', 'src/C.kt'] }))
+  const calls = [...report.calls()]
+  assert.equal(calls.length, 2)
+  const [denied, shell] = calls
+  assert.deepEqual(
+    { session: denied!.session, tool: denied!.tool, file: denied!.file, rule: denied!.rule, at: denied!.at, decision: denied!.decision },
+    { session: SESSION, tool: 'Write', file: 'src/A.kt', rule: T, at: Date.parse(DAY), decision: 'deny' },
+  )
+  assert.match(denied!.reasonHash!, /^[0-9a-f]{12}$/)
+  assert.deepEqual([shell!.tool, shell!.writes, shell!.decision, shell!.rule], ['Bash', ['src/B.kt', 'src/C.kt'], 'allow', undefined])
+  const out = JSON.stringify(report.summary()) + judgeReportLines(report.summary()).join('\n')
+  for (const value of [SESSION, 'src/A.kt', 'src/B.kt', denied!.reasonHash!, ID]) assert.ok(!out.includes(value), value)
+})
+
+// What a decision line cannot carry that its debug entry does: each difference, from the two readers side by side.
+const fromBoth = (entry: Entry) => ({ debug: summaryIn('debug', [entry]), line: summaryIn('decision', [entry]) })
+
+test('a line keeps whole milliseconds, so its judge time can differ from the debug entry by up to half a millisecond a figure', () => {
+  const { debug, line } = fromBoth(entryOf([step(T, { kind: 'pass' }, 10.4, [judged(T, 10.4), judged(T, 10.4)])]))
+  assert.deepEqual([debug.judgeMs, line.judgeMs], [20.8, 20])
+})
+
+test('a line drops a decline reason it does not know, so the note counts as an (other) note kind and not as a decline', () => {
+  const { debug, line } = fromBoth(entryOf([step(T, { kind: 'pass', notes: [{ kind: 'kotlin-fast-path-declined:Ledger' }] }, 0)]))
+  assert.deepEqual([debug.declines.map((d) => d.reason), debug.notes.map((n) => n.kind)], [['(other)'], []])
+  assert.deepEqual([line.declines.map((d) => d.reason), line.notes.map((n) => n.kind)], [[], ['(other)']])
+})
+
+test('a line writes a note kind that is not a string as (other), which the debug reader drops', () => {
+  const { debug, line } = fromBoth(entryOf([step(T, { kind: 'pass', notes: [{ kind: 7 }] }, 0)]))
+  assert.deepEqual([debug.otherEvaluations, debug.notes, debug.otherNames], [1, [], 0])
+  assert.deepEqual([taskRow(line, T)!.skipped, line.notes.map((n) => n.kind), line.otherNames], [1, ['(other)'], 1])
+})
+
+test("a line writes a judge task that is not a string as (other), so the call is named and reaches no rule", () => {
+  const call = { durationMs: 5, verdict: { kind: 'pass', reason: '', meta: { ...KIRO_META, task: 7 } } }
+  const { debug, line } = fromBoth(entryOf([step(T, { kind: 'pass' }, 5, [call])]))
+  assert.deepEqual([taskRow(debug, T)!.judgedPasses, debug.unreachedCalls], [1, 0])
+  assert.deepEqual([taskRow(line, T), line.otherEvaluations, line.unreachedCalls, taskRow(line, '(other)')!.judgeCalls], [undefined, 1, 1, 1])
+})
+
+test("a line labels a Claude verdict from before Claude named itself with its model, which the debug reader leaves out", () => {
+  const call = { durationMs: 5, verdict: { kind: 'pass', reason: '', meta: { models: [{}], model: 'm2' } } }
+  const { debug, line } = fromBoth(entryOf([step(T, { kind: 'pass' }, 5, [call])]))
+  assert.deepEqual([debug.judges.map((j) => j.label), line.judges.map((j) => j.label)], [['claude'], ['claude:m2']])
+})
+
+test('a line keeps the class of the denying rule only, so an earlier judged deny in the same hook call is in neither deny column', () => {
+  const entry = entryOf([
+    step(T, { kind: 'violation', reason: 'Adds two tests.' }, 5, [judged(T, 5, 'violation', 'Adds two tests.')]),
+    step(A, { kind: 'violation', reason: 'Kiro judge unavailable: down' }, 5, [judged(A, 5, 'violation', 'Kiro judge unavailable: down')]),
+  ], DAY, DENY_RESPONSE)
+  const { debug, line } = fromBoth(entry)
+  assert.deepEqual([taskRow(debug, T)!.policyDenies, taskRow(debug, A)!.infraDenies, debug.unsplitDenies], [1, 1, 0])
+  assert.deepEqual([taskRow(line, T)!.policyDenies, taskRow(line, T)!.unsplitDenies, taskRow(line, A)!.infraDenies, line.unsplitDenies], [0, 1, 1, 1])
+  assert.equal(taskRow(line, T)!.passRate, 0, 'an unsplit deny still counts as judged')
+  assert.ok(judgeReportLines(line).some((text) => text.includes('1 judged deny is in neither deny column')))
+})
+
+test("a line writes a rule result of no known kind as a pass, which the debug reader counts only as an evaluation", () => {
+  const { debug, line } = fromBoth(entryOf([step(T, { kind: 'odd' }, 0)]))
+  assert.equal(debug.otherEvaluations, 1)
+  assert.equal(line.otherEvaluations, 1)
+  // Neither reader prints the rule, but the line's reads as a pass with no note, the entry's as no outcome at all.
+  assert.deepEqual([debug.tasks, line.tasks], [[], []])
+})
+
+test('a duration over an hour in a decision line counts as 0; the debug reader keeps any finite one', () => {
+  const { debug, line } = fromBoth(entryOf([step(T, { kind: 'pass' }, 5_000_000, [judged(T, 5_000_000)])]))
+  assert.deepEqual([debug.judgeMs, line.judgeMs], [5_000_000, 0])
+})
+
+// Anyone running as the user can append to the log, the judged agent included. A planted value is outside every name form.
+const CANARY = 'CANARY "x"'
+test('a hostile decision line cannot throw, print its text, or move a total by more than its own figures', () => {
+  const good = lineOf(DENIED_ENTRY, kiroFacts())
+  const hostile = [
+    // Names outside every form.
+    JSON.stringify({ v: 1, id: 'd'.repeat(16), at: '2026-01-05T11:00:00.000Z', harness: `${CANARY} harness`, session: `${CANARY}session`, tool: `${CANARY} tool`, file: `/${CANARY}/a`, decision: `${CANARY}decision`, by: `${CANARY} by`, class: `${CANARY}class`, reasonHash: CANARY, reason: CANARY, ms: 1, rules: [{ rule: `${CANARY} rule {`, kind: 'violation', ms: 1, notes: [`${CANARY}note`, 7], calls: [{ judge: `${CANARY}judge`, model: CANARY, effort: CANARY, task: `${CANARY} task`, kind: CANARY, ms: 1 }, { judge: 'kiro', model: CANARY, ms: 1 }] }] }),
+    // A shim line with names outside the forms.
+    JSON.stringify({ v: 1, id: 'e'.repeat(16), at: '2026-01-05T11:00:00.000Z', harness: `kiro${CANARY}`, decision: 'deny', by: `probity-kiro:${CANARY} step`, class: CANARY, ms: 1 }),
+    // Wrong types at every depth.
+    JSON.stringify({ v: 1, id: 'f'.repeat(16), at: '2026-01-05T11:00:00.000Z', decision: 'allow', harness: 5, session: {}, tool: [], file: 5, writes: 'x', missing: 'trace', truncated: 'yes', rules: { rule: CANARY } }),
+    JSON.stringify({ v: 1, id: '0'.repeat(16), at: '2026-01-05T11:00:00.000Z', decision: 'allow', rules: [null, 5, 'x', [], { rule: 5, kind: {}, ms: 'x', notes: 'fast-path', calls: { judge: 'kiro' } }, { rule: T, kind: 'pass', ms: 1, calls: [null, 5, { judge: 5, model: {}, task: [], ms: {}, kind: 5 }] }] }),
+    // Numbers that are negative, not finite or enormous.
+    JSON.stringify({ v: 1, id: '9'.repeat(16), at: '2026-01-05T11:00:00.000Z', decision: 'allow', ms: -1, rules: [{ rule: T, kind: 'pass', ms: -5, calls: [{ judge: 'kiro', task: T, kind: 'pass', ms: -5 }, { judge: 'kiro', task: T, kind: 'pass', ms: 1e308 }, { judge: 'kiro', task: T, kind: 'pass', ms: 'NaN' }] }] }).replace('"ms":"NaN"', '"ms":1e400'),
+    // An id, a time or a version of the wrong form, and a line past the cap.
+    JSON.stringify({ v: 1, id: `${CANARY}`, at: '2026-01-05T11:00:00.000Z', decision: 'allow' }),
+    JSON.stringify({ v: 1, id: '8'.repeat(16), at: `${CANARY}`, decision: 'allow' }),
+    JSON.stringify({ v: '1', id: '7'.repeat(16), at: '2026-01-05T11:00:00.000Z', decision: 'allow' }),
+    JSON.stringify({ v: 1, id: '6'.repeat(16), at: '2026-01-05T11:00:00.000Z', decision: 'allow', rules: Array.from({ length: 100_000 }, () => ({ rule: T, kind: 'pass', ms: 1 })) }),
+    JSON.stringify({ v: 1, id: '5'.repeat(16), at: '2026-01-05T11:00:00.000Z', decision: 'allow', harness: CANARY.repeat(2_000_000) }),
+  ]
+  const started = Date.now()
+  const summary = reportOf(good, ...hostile)
+  assert.ok(Date.now() - started < 2_000, 'read in under 2 s')
+  const alone = reportOf(good)
+  // The good line's figures are all still there; the hostile ones add at most their own.
+  assert.equal(taskRow(summary, T)!.policyDenies, taskRow(alone, T)!.policyDenies)
+  assert.ok(Number.isFinite(summary.judgeMs) && summary.judgeMs >= alone.judgeMs && summary.judgeMs <= alone.judgeMs + 2, `judge ms ${summary.judgeMs}`)
+  assert.deepEqual([summary.decisionLines, summary.skippedLines], [6, 5])
+  assert.ok(summary.otherNames >= 10, `${summary.otherNames} names printed as (other)`)
+  const out = JSON.stringify(summary) + '\n' + judgeReportLines(summary).join('\n')
+  assert.doesNotMatch(out, /CANARY/i)
+})
+
+// ---- Fix round (pr4-review.md) ----
+
+const hexId = (n: number) => n.toString(16).padStart(16, '0')
+const AT = '2026-01-05T10:00:00.000Z'
+const bareLine = (id: string, over: Record<string, unknown> = {}) => JSON.stringify({ v: 1, id, at: AT, harness: 'kiro', tool: 'Write', decision: 'allow', ms: 1, ...over })
+
+test('names that are Object.prototype keys count like any other, in every field that becomes a key or a row (finding 1)', () => {
+  const PROTO = ['constructor', 'toString', 'valueOf', 'hasOwnProperty', 'isPrototypeOf', '__proto__']
+  const lines = PROTO.flatMap((name, i) => [
+    JSON.stringify({ v: 1, id: hexId(0x100 + i), at: AT, harness: name, tool: name, decision: 'deny', by: name, class: 'policy', ms: 1, rules: [{ rule: name, kind: 'violation', ms: 1, calls: [{ judge: name, model: name, effort: name, task: name, kind: 'violation', ms: 1 }] }] }),
+    JSON.stringify({ v: 1, id: hexId(0x200 + i), at: AT, harness: name, tool: name, decision: 'allow', ms: 1, rules: [{ rule: name, kind: 'pass', ms: 1, notes: [name, `kotlin-fast-path-declined:${name}`] }] }),
+    JSON.stringify({ v: 1, id: hexId(0x300 + i), at: AT, harness: 'kiro', decision: name, by: `probity-kiro:${name}`, class: name, ms: 1 }),
+  ])
+  const summary = reportOf(...lines)
+  const json = JSON.parse(JSON.stringify(summary))
+  for (const record of [json.harnesses, json.decisions]) for (const [key, n] of Object.entries(record)) assert.equal(typeof n, 'number', key)
+  assert.deepEqual(json.harnesses, { '(other)': 10, constructor: 2, kiro: 6 })
+  assert.deepEqual(json.decisions, { '(other)': 6, allow: 6, deny: 6 })
+  assert.deepEqual([taskRow(summary, 'constructor')!.policyDenies, taskRow(summary, 'toString')!.policyDenies, taskRow(summary, 'valueOf')!.judgeCalls], [1, 1, 1])
+  assert.equal(summary.judges.find((judge) => judge.label === 'constructor:constructor(constructor)')!.calls, 1)
+  assert.deepEqual(summary.shimCalls, [{ by: '(other)', decision: '(other)', class: '(other)', calls: 6, alone: 6 }])
+  const text = judgeReportLines(summary).join('\n')
+  assert.doesNotMatch(text + JSON.stringify(summary), /native code|function/)
+  assert.match(text, /by harness: \(other\) 10, kiro 6, constructor 2;/)
+})
+
+test("a decision line's harness is kept only in the writer's form (finding 11)", () => {
+  const harnesses = ['claude-code', 'my-host2', 'Kiro', 'kiro.x', 'kiro:x', 'k(x)', 'a'.repeat(33), '9kiro']
+  const summary = reportOf(...harnesses.map((harness, i) => bareLine(hexId(i + 1), { harness })))
+  assert.deepEqual(summary.harnesses, { '(other)': 6, 'claude-code': 1, 'my-host2': 1 })
+})
+
+test('a shim step other than the three late ones never overrules, even when it says error, in either order (mutant: every probity-kiro: step wins)', () => {
+  for (const [by, decision, kind] of [['probity-kiro:translate', 'error', 'infra'], ['probity-kiro:no-probity', 'error', 'infra'], ['probity-kiro:edit-missing', 'error', 'payload']] as const) {
+    const wrapper = lineOf(DENIED_ENTRY, kiroFacts())
+    const shim = shimLine(by, decision, kind)
+    for (const lines of [[wrapper, shim], [shim, wrapper]]) {
+      const summary = reportOf(...lines)
+      assert.deepEqual([summary.decisions, summary.deniedHookCalls, summary.blockedHookCalls, summary.shimDecisions, summary.ignoredShimLines], [{ deny: 1 }, 1, 0, 0, 0], by)
+    }
+  }
+})
+
+test('a shim line of the three late steps overrules only with a timeout or an error, in either order (finding 4)', () => {
+  for (const [by, decision] of [['probity-kiro:timeout', 'allow'], ['probity-kiro:error', 'deny'], ['probity-kiro:run', 'allow']] as const) {
+    const wrapper = lineOf(DENIED_ENTRY, kiroFacts())
+    const shim = shimLine(by, decision, 'infra')
+    for (const lines of [[wrapper, shim], [shim, wrapper]]) {
+      const summary = reportOf(...lines)
+      const what = `${by} ${decision}`
+      assert.deepEqual([summary.hookCalls, summary.deniedHookCalls, summary.shimDecisions, summary.ignoredShimLines], [1, 1, 0, 1], what)
+      assert.deepEqual([summary.decisions, summary.shimCalls], [{ deny: 1 }, []], what)
+      assert.ok(judgeReportLines(summary).some((line) => line.includes('1 Kiro shim line could not overrule its wrapper line')), what)
+    }
+  }
+  assert.ok(!judgeReportLines(reportOf(lineOf(DENIED_ENTRY, kiroFacts()))).some((line) => line.includes('could not overrule')))
+})
+
+test('a hook call belongs to a period by its wrapper line, so a pair across a boundary counts once over two periods (finding 5)', () => {
+  const wrapper = lineOf(DENIED_ENTRY, kiroFacts(ID, '2026-01-05T10:00:00.000Z'))
+  const shim = shimLine('probity-kiro:timeout', 'timeout', 'timeout', { at: '2026-01-05T10:01:00.000Z' })
+  const boundary = Date.parse('2026-01-05T10:00:30.000Z')
+  for (const lines of [[wrapper, shim], [shim, wrapper]]) {
+    const read = (period: { since?: number; until?: number }) => {
+      const report = judgeReport(period)
+      for (const line of lines) report.add(line)
+      return report.summary()
+    }
+    const first = read({ until: boundary })
+    const second = read({ since: boundary })
+    assert.deepEqual([first.hookCalls, first.outsidePeriod, first.decisions, first.shimDecisions], [1, 0, { timeout: 1 }, 1])
+    assert.deepEqual([second.hookCalls, second.outsidePeriod, second.decisions, second.tasks], [0, 1, {}, []])
+    assert.equal(first.hookCalls + second.hookCalls, 1)
+  }
+  // A shim line alone belongs to the period of its own time, and a duplicate outside the period is still one call.
+  const alone = judgeReport({ since: boundary })
+  alone.add(shimLine('probity-kiro:timeout', 'timeout', 'timeout', { at: '2026-01-05T10:00:00.000Z' }))
+  alone.add(wrapper.replace(ID, hexId(7)))
+  alone.add(wrapper.replace(ID, hexId(7)))
+  assert.deepEqual([alone.summary().hookCalls, alone.summary().outsidePeriod, alone.summary().duplicateLines], [0, 2, 1])
+})
+
+test('two unknown note kinds on one rule count one (other) skip, from either log (finding 6)', () => {
+  const { debug, line } = fromBoth(entryOf([step(T, { kind: 'pass', notes: [{ kind: 'unknown-a' }, { kind: 'unknown-b' }, { kind: 'kotlin-fast-path-declined:x' }, { kind: 'kotlin-fast-path-declined:y' }] }, 0)]))
+  for (const [mode, summary] of [['debug', debug], ['line', line]] as const) {
+    const other = summary.notes.find((note) => note.kind === '(other)' && note.task === T)!
+    assert.deepEqual([other.skipped, other.share], [1, 1], mode)
+  }
+  assert.deepEqual(debug.declines.map((d) => [d.reason, d.writes]), [['(other)', 1]])
+  // A difference: the line has merged the unknown names already, so fewer of them are counted as printed (other).
+  assert.deepEqual([debug.otherNames, line.otherNames], [4, 1])
+})
+
+test('the same lines in another order give the same bytes, as text and as JSON (finding 7)', () => {
+  const lines = [
+    bareLine(hexId(1), { harness: 'zz-host' }),
+    bareLine(hexId(2), { harness: 'claude-code', decision: 'deny', by: 'probity:config', class: 'config' }),
+    bareLine(hexId(3), { harness: 'kiro', decision: 'error', by: 'probity-claude:error', class: 'infra' }),
+    shimLine('probity-kiro:translate', 'deny', 'payload', { id: hexId(4) }),
+    shimLine('probity-kiro:translate', 'error', 'infra', { id: hexId(5) }),
+    shimLine('probity-kiro:no-probity', 'allow', 'infra', { id: hexId(6) }),
+    shimLine('probity-kiro:no-probity', 'error', 'infra', { id: hexId(7) }),
+    shimLine('probity-kiro:bare-probity', 'deny', undefined, { id: hexId(8), missing: ['trace'] }),
+    shimLine('probity-kiro:bare-probity', 'allow', undefined, { id: hexId(9), missing: ['trace'] }),
+  ]
+  const one = reportOf(...lines)
+  const other = reportOf(...[...lines].reverse())
+  assert.equal(JSON.stringify(other), JSON.stringify(one))
+  assert.equal(judgeReportLines(other).join('\n'), judgeReportLines(one).join('\n'))
+  assert.deepEqual(Object.keys(one.harnesses), ['claude-code', 'kiro', 'zz-host'])
+  assert.deepEqual(one.shimCalls.map((row) => [row.by, row.decision]).slice(0, 2), [['probity-kiro:bare-probity', 'allow'], ['probity-kiro:bare-probity', 'deny']])
+})
+
+test("a decision line's time is read only in the writer's form (finding 8)", () => {
+  const ats = ['2026', '1', 'Jan 6 2026', '2026-01-05 10:00', '2026-01-05T10:00:00Z', '2026-01-05T10:00:00.000+00:00', '0001-01-01T00:00:00.000Z', '1999-12-31T23:59:59.999Z', '3000-01-01T00:00:00.000Z', '-271821-04-20T00:00:00.000Z', '2026-02-30T00:00:00.000Z', '2026-01-05T25:00:00.000Z']
+  const summary = reportOf(...ats.map((at, i) => bareLine(hexId(i + 1), { at })), bareLine(hexId(99), { at: '2999-12-31T23:59:59.999Z' }), bareLine(hexId(98), { at: '2000-01-01T00:00:00.000Z' }))
+  assert.deepEqual([summary.decisionLines, summary.hookCalls, summary.skippedLines], [2, 2, ats.length])
+  assert.deepEqual([summary.from, summary.to], ['2000-01-01T00:00:00.000Z', '2999-12-31T23:59:59.999Z'])
+})
+
+test("a line of 4,095 bytes is read and one of 4,096 is not, and a long line that starts like a decision line is never parsed (findings 9, 12)", () => {
+  const padded = (bytes: number, id: string) => {
+    const base = JSON.stringify({ v: 1, id, at: AT, decision: 'allow', pad: '' })
+    return JSON.stringify({ v: 1, id, at: AT, decision: 'allow', pad: 'x'.repeat(bytes - Buffer.byteLength(base)) })
+  }
+  assert.equal(Buffer.byteLength(padded(4095, hexId(1))), 4095)
+  assert.deepEqual([reportOf(padded(4095, hexId(1))).hookCalls, reportOf(padded(4096, hexId(2))).hookCalls, reportOf(padded(4096, hexId(2))).skippedLines], [1, 0, 1])
+  const parse = JSON.parse
+  let longParsed = 0
+  JSON.parse = ((text: string, ...rest: never[]) => {
+    if (text.length > 4095) longParsed++
+    return parse(text, ...rest)
+  }) as typeof JSON.parse
+  try {
+    const summary = reportOf(`{"v":1,"id":"${hexId(3)}","pad":"${'['.repeat(1_000_000)}"}`)
+    assert.deepEqual([summary.skippedLines, longParsed], [1, 0])
+  } finally {
+    JSON.parse = parse
+  }
+})
+
+test('with decisionLogOnly, every line over the cap is skipped unparsed, whatever it begins with; without it, only one that begins like a decision line (finding 26)', () => {
+  const line = ` [${'1,'.repeat(5_000)}1]`
+  assert.ok(line.length > 4095)
+  const parse = JSON.parse
+  let longParsed = 0
+  JSON.parse = ((text: string, ...rest: never[]) => {
+    if (text.length > 4095) longParsed++
+    return parse(text, ...rest)
+  }) as typeof JSON.parse
+  try {
+    const only = judgeReport({ decisionLogOnly: true })
+    only.add(line)
+    assert.deepEqual([only.summary().skippedLines, longParsed], [1, 0])
+    const any = judgeReport()
+    any.add(line)
+    assert.deepEqual([any.summary().skippedLines, longParsed], [1, 1])
+  } finally {
+    JSON.parse = parse
+  }
+})
+
+test('another version needs a numeric v other than 1 and a hook id; a debug entry with a v is still a debug entry (findings 13, 22)', () => {
+  const summary = reportOf(
+    JSON.stringify({ v: 2, x: 1 }),
+    JSON.stringify({ v: 2, id: 'not-an-id' }),
+    JSON.stringify({ v: 2, id: hexId(1) }),
+    JSON.stringify({ v: 3, datetime: '2026-01-05T10:00:00Z', request: {}, response: {}, trace: [step(T, { kind: 'pass' }, 1, [judged(T, 1)])] }),
+  )
+  assert.deepEqual([summary.otherVersionLines, summary.skippedLines, summary.debugEntries, summary.hookCalls], [1, 3, 1, 1])
+})
+
+test("the split goes only to the rule the line's by names, so a cut-off denying rule leaves the remaining deny unsplit (finding 22)", () => {
+  const line = JSON.stringify({ v: 1, id: hexId(1), at: AT, decision: 'deny', by: F, class: 'policy', ms: 1, truncated: true, rules: [{ rule: T, kind: 'violation', ms: 1, calls: [{ judge: 'kiro', task: T, kind: 'violation', ms: 1 }] }] })
+  const tdd = taskRow(reportOf(line), T)!
+  assert.deepEqual([tdd.policyDenies, tdd.infraDenies, tdd.unsplitDenies], [0, 0, 1])
+  // A deny Probity's payload step decided, beside a judged violation: the violation stays unsplit.
+  const entry = entryOf([step(T, { kind: 'violation', reason: 'Adds two tests.' }, 5, [judged(T, 5, 'violation', 'Adds two tests.')]), { kind: 'parse-failed' }], DAY, DENY_RESPONSE)
+  assert.match(lineOf(entry), /"by":"probity:payload"/)
+  assert.equal(taskRow(summaryIn('decision', [entry]), T)!.unsplitDenies, 1)
+})
+
+test('hook calls blocked by a timeout or an error are counted beside the denies (finding 21)', () => {
+  const summary = reportOf(
+    lineOf(DENIED_ENTRY, kiroFacts(hexId(1))),
+    lineOf(DENIED_ENTRY, kiroFacts(hexId(2))),
+    shimLine('probity-kiro:timeout', 'timeout', 'timeout', { id: hexId(2) }),
+    shimLine('probity-kiro:error', 'error', 'infra', { id: hexId(3) }),
+    bareLine(hexId(4)),
+  )
+  assert.deepEqual([summary.deniedHookCalls, summary.blockedHookCalls], [1, 2])
+  assert.ok(judgeReportLines(summary).some((line) => line.endsWith('hook calls denied: 1 (2 more were blocked by a timeout or an error)')))
+  assert.ok(judgeReportLines(reportOf(lineOf(DENIED_ENTRY, kiroFacts()))).some((line) => line.endsWith('hook calls denied: 1')))
+})
+
+test('calls() yields each call in time order with what the next figures need, the wrapper facts dropped when the shim decides (findings 18 to 20)', () => {
+  const at = (iso: string) => new Date(iso).toISOString()
+  const byRule = lineOf(DENIED_ENTRY, { ...kiroFacts(hexId(0xa1), '2026-01-05T09:00:00.000Z'), tree: 'wt-one', agent: 'agent-7' })
+  const payloadEntry = entryOf([{ kind: 'parse-failed' }], DAY, DENY_RESPONSE)
+  const byStep = lineOf(payloadEntry, kiroFacts(hexId(0xa2), '2026-01-05T09:30:00.000Z'))
+  const allowed = lineOf(entryOf([step('shellWriteScreen', { kind: 'pass' }, 1)]), kiroFacts(hexId(0xa3), '2026-01-05T10:05:00.000Z'))
+  const overruled = lineOf(DENIED_ENTRY, kiroFacts(hexId(0xc1), '2026-01-05T10:00:00.000Z'))
+  const late = shimLine('probity-kiro:timeout', 'timeout', 'timeout', { id: hexId(0xc1), at: at('2026-01-05T10:00:59.000Z') })
+  const alone = shimLine('probity-kiro:translate', 'deny', 'payload', { id: hexId(0xb1), at: at('2026-01-05T10:00:00.000Z'), reasonHash: 'abcdefabcdef' })
+  for (const lines of [[allowed, late, byRule, alone, overruled, byStep], [byStep, overruled, alone, byRule, late, allowed]]) {
+    const report = judgeReport()
+    for (const line of lines) report.add(line)
+    const calls = [...report.calls()]
+    assert.deepEqual(calls.map((call) => call.at), ['09:00', '09:30', '10:00', '10:00', '10:05'].map((time) => Date.parse(`2026-01-05T${time}:00.000Z`)))
+    const [rule, stepped, shim, over, allow] = calls
+    assert.deepEqual([rule!.decision, rule!.rule, rule!.class, rule!.tree, rule!.agent, rule!.judged, rule!.judgedTasks, rule!.fromShim], ['deny', T, 'policy', 'wt-one', 'agent-7', true, [T], false])
+    assert.match(rule!.reasonHash!, /^[0-9a-f]{12}$/)
+    assert.deepEqual([stepped!.decision, stepped!.rule, stepped!.class, stepped!.judged], ['deny', undefined, 'payload', false])
+    // Two calls at 10:00: the shim line alone (id …b1) before the overruled one (id …c1).
+    assert.deepEqual([shim!.decision, shim!.rule, shim!.class, shim!.judged, shim!.judgedTasks, shim!.fromShim, shim!.reasonHash], ['deny', undefined, 'payload', false, [], true, 'abcdefabcdef'])
+    assert.deepEqual([over!.decision, over!.rule, over!.reasonHash, over!.class, over!.judged, over!.fromShim, over!.session], ['timeout', undefined, undefined, 'timeout', true, true, SESSION])
+    assert.deepEqual([allow!.decision, allow!.rule, allow!.judged, allow!.tree, allow!.agent], ['allow', undefined, false, undefined, undefined])
+  }
+})
+
+test("calls() keeps tree and agent only in the forms the wrapper writes", () => {
+  const report = judgeReport()
+  report.add(bareLine(hexId(1), { tree: 'ok-tree', agent: 'sub.agent:1' }))
+  report.add(bareLine(hexId(2), { tree: 'bad tree', agent: 'bad agent' }))
+  assert.deepEqual([...report.calls()].map((call) => [call.tree, call.agent]), [['ok-tree', 'sub.agent:1'], [undefined, undefined]])
 })
