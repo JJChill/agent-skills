@@ -653,6 +653,9 @@ function hookEnv(extra = {}) {
   const env = { ...process.env }
   delete env.PROBITY_HOOK_DEADLINE_MS
   delete env.PROBITY_CLAUDE_TIMEOUT_S
+  // A run of the suite from inside a Kiro hook would otherwise label every line kiro.
+  delete env.PROBITY_KIRO_HOOK_STARTED
+  delete env.PROBITY_HARNESS
   return { ...env, ...extra }
 }
 
@@ -1670,6 +1673,28 @@ test('under PROBITY_HARNESS=kiro the reason text is kept to 500 characters, and 
   const claude = hookId()
   runHook(dir, { env: env({ PROBITY_HOOK_ID: claude }) })
   assert.equal('reason' in (await linesWith(log, claude))[0], false)
+})
+
+// Issue #267, second review O3: the Kiro shim exports its start time as
+// PROBITY_KIRO_HOOK_STARTED (`date +%s`), so a call from it is labelled
+// kiro without a PROBITY_HARNESS prefix. A value that is not a time is
+// not taken as the shim's, and PROBITY_HARNESS still wins.
+test('a call from the Kiro shim is labelled kiro by its start-time marker, and PROBITY_HARNESS still wins (#267)', async (t) => {
+  const dir = ruleProject(t, "return { kind: 'violation', reason: 'r'.repeat(600) }")
+  const { log, env } = logSetup(t)
+  const label = async (extra) => {
+    const id = hookId()
+    runHook(dir, { env: env({ PROBITY_HOOK_ID: id, ...extra }) })
+    return (await linesWith(log, id))[0]
+  }
+  const shim = await label({ PROBITY_KIRO_HOOK_STARTED: '1797219455' })
+  assert.deepEqual([shim.harness, shim.reason?.length], ['kiro', 500], JSON.stringify(shim))
+  assert.equal((await label({ PROBITY_KIRO_HOOK_STARTED: '1797219455.123456' })).harness, 'kiro')
+  for (const value of ['', 'yes', '1797219455; x', '-1']) {
+    assert.equal((await label({ PROBITY_KIRO_HOOK_STARTED: value })).harness, 'claude-code', `marker ${JSON.stringify(value)}`)
+  }
+  assert.equal((await label({ PROBITY_KIRO_HOOK_STARTED: '1797219455', PROBITY_HARNESS: 'other' })).harness, 'other')
+  assert.equal('reason' in (await label({ PROBITY_KIRO_HOOK_STARTED: '1797219455', PROBITY_DECISION_LOG_REASONS: '0' })), false)
 })
 
 test('a Bash call that writes into a second tree gives one line, with trees and the writes (#267)', { skip: !POSIX }, async (t) => {

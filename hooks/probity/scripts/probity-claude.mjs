@@ -727,10 +727,20 @@ export function hookId(env) {
   return typeof given === 'string' && /^[0-9a-f]{16}$/.test(given) ? given : randomBytes(8).toString('hex')
 }
 
-/** `PROBITY_HARNESS` when well formed; else `claude-code` when the payload has `hook_event_name`, which the Kiro translation never sets. */
+/** What the Kiro shim exports as `PROBITY_KIRO_HOOK_STARTED`: its start in epoch seconds (`date +%s`), whole or with a fraction. */
+const KIRO_STARTED = /^[1-9]\d{0,11}(?:\.\d{1,9})?$/
+
+/**
+ * `PROBITY_HARNESS` when well formed; else `kiro` when the Kiro shim's
+ * own marker, a well-formed `PROBITY_KIRO_HOOK_STARTED`, is in the
+ * environment (the shim exports it and its run step passes it on); else
+ * `claude-code` when the payload has `hook_event_name`, which the Kiro
+ * translation never sets; else `unknown`.
+ */
 export function harnessOf(env, payload) {
   const given = env.PROBITY_HARNESS
   if (typeof given === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(given)) return given
+  if (typeof env.PROBITY_KIRO_HOOK_STARTED === 'string' && KIRO_STARTED.test(env.PROBITY_KIRO_HOOK_STARTED)) return 'kiro'
   return payload && typeof payload === 'object' && 'hook_event_name' in payload ? 'claude-code' : 'unknown'
 }
 
