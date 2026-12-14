@@ -1726,6 +1726,9 @@ test('kiroFacts keeps whole milliseconds from the hook start up to an hour, and 
   assert.equal(kiroFacts(env('late=1797299999 early=1797219000')), undefined)
   const many = Array.from({ length: 40 }, (_, i) => `s${i}=1797219456`).join(' ')
   assert.equal(Object.keys(kiroFacts(env(many)).stages).length, 16)
+  // A name the line would drop is not counted: twenty of them leave room for the good ones (review N7).
+  const crowded = [...Array.from({ length: 20 }, (_, i) => `bad;${i}=1797219456`), '__proto__=1797219456', 'input=1797219456'].join(' ')
+  assert.deepEqual(kiroFacts(env(crowded)), { stages: { input: 1000 } })
   assert.equal(kiroFacts({ PROBITY_KIRO_STAGES: 'a=1797219456' }), undefined)
 })
 
