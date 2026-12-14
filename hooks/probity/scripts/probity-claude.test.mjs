@@ -1771,3 +1771,210 @@ handOff('{"id":"handed"}\\n', ${JSON.stringify(base)}, process.env, ${JSON.strin
   assert.equal(existsSync(out), false)
   assert.ok(await waitFor(() => existsSync(out) && readFileSync(out, 'utf8') === '{"id":"handed"}\n', 15_000), 'the writer never wrote')
 })
+
+// Issue #267, second review. A driver runs the wrapper's own main through
+// runAsHook with injected seams (how the line module loads, the hand-off,
+// whether the host has user ids), so no environment variable reaches
+// the production code to change them.
+const JITI = import.meta.resolve('jiti')
+const DECISION_LINE = join(HERE, '..', 'rules', 'decision-line.ts')
+
+/** Writes the driver into `dir` and returns its path. */
+function driverIn(dir) {
+  const driver = join(dir, 'driver.mjs')
+  writeFileSync(driver, `import { appendFileSync } from 'node:fs'
+import { handOff, main, runAsHook, writeVerdict } from ${JSON.stringify(pathToFileURL(WRAPPER).href)}
+const seams = JSON.parse(process.env.DRIVER_SEAMS ?? '{}')
+let written = ''
+const write = process.stdout.write.bind(process.stdout)
+process.stdout.write = (chunk, ...rest) => { written += chunk; return write(chunk, ...rest) }
+const real = async () => (await import(${JSON.stringify(JITI)})).createJiti(import.meta.url).import(${JSON.stringify(DECISION_LINE)})
+const loaders = {
+  real,
+  hang: () => new Promise(() => {}),
+  slow: () => new Promise((done) => setTimeout(() => done(real()), 5000)),
+  throw: async () => { throw new Error('the module broke') },
+}
+const spy = (text, ...rest) => {
+  appendFileSync(process.env.DRIVER_OUT, JSON.stringify({ stdoutBefore: written, text }) + '\\n')
+  if (!seams.noWriter) handOff(text, ...rest)
+}
+const entries = {
+  main,
+  hang: async () => { writeVerdict(seams.verdict); await new Promise(() => {}) },
+  throws: async () => { writeVerdict(seams.verdict); throw new Error('after the verdict') },
+  backstop: async () => { writeVerdict(seams.verdict); setInterval(() => {}, 1000); await new Promise(() => {}) },
+}
+await runAsHook(entries[seams.entry ?? 'main'], { loadLines: loaders[seams.load ?? 'real'], handOff: spy, ...('userIds' in seams && { userIds: seams.userIds }) })
+`)
+  return driver
+}
+
+/** Runs the driver in `dir` as the hook would run the wrapper; `handed` is what reached the hand-off. */
+function runDriven(dir, { env = hookEnv(), payload = {}, args = [], seams = {} } = {}) {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'probity-claude-driver-')))
+  try {
+    const out = join(base, 'handed.jsonl')
+    const started = Date.now()
+    const res = spawnSync(process.execPath, [driverIn(base), ...args], {
+      cwd: dir,
+      env: { ...env, DRIVER_SEAMS: JSON.stringify(seams), DRIVER_OUT: out },
+      encoding: 'utf8',
+      timeout: 15_000,
+      killSignal: 'SIGKILL',
+      input: JSON.stringify({ session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: dir, tool_name: 'Bash', tool_input: { command: 'ls' }, ...payload }),
+    })
+    return { ...res, ms: Date.now() - started, handed: fileLines(out) }
+  } finally {
+    rmSync(base, { recursive: true, force: true })
+  }
+}
+
+const LINE_WAIT_MS = 250
+
+test('a line module that never loads, loads late or throws: one verdict, the same status, a bare line, and no long wait (#267)', { skip: !POSIX, timeout: 120_000 }, async (t) => {
+  const allow = ruleProject(t, "return { kind: 'pass' }")
+  const deny = ruleProject(t, "return { kind: 'violation', reason: 'judged' }")
+  const bare = realpathSync(mkdtempSync(join(tmpdir(), 'probity-claude-bare-')))
+  t.after(() => rmSync(bare, { recursive: true, force: true }))
+  const guard = { tool_name: 'Write', tool_input: { file_path: join(allow, 'probity.config.mjs'), content: "throw new Error('no')\n" } }
+  const cases = [['allow', allow, {}], ['deny', deny, {}], ['the config guard', allow, guard], ['no Probity', bare, {}]]
+  for (const [what, dir, payload] of cases) {
+    const { log, env } = logSetup(t)
+    const id = hookId()
+    const normal = runDriven(dir, { env: env({ PROBITY_HOOK_ID: id }), payload })
+    const [line] = await linesWith(log, id)
+    assert.equal(line.missing?.includes('decision-line') ?? false, false, `${what}: ${JSON.stringify(line)}`)
+    assert.deepEqual(normal.handed.map((handed) => handed.stdoutBefore), [normal.stdout], `${what}: the verdict is on stdout before the line is handed off`)
+    for (const load of ['hang', 'slow', 'throw']) {
+      const loadId = hookId()
+      const res = runDriven(dir, { env: env({ PROBITY_HOOK_ID: loadId }), payload, seams: { load } })
+      assert.equal(res.stdout, normal.stdout, `${what}, ${load}: one verdict`)
+      assert.equal(res.status, normal.status, `${what}, ${load}: ${res.stderr}`)
+      assert.ok(res.ms < normal.ms + LINE_WAIT_MS + 1500, `${what}, ${load}: took ${res.ms} ms against ${normal.ms} ms`)
+      const [bareLine] = await linesWith(log, loadId)
+      assert.deepEqual([bareLine.decision, bareLine.missing], [line.decision, ['decision-line']], `${what}, ${load}: ${JSON.stringify(bareLine)}`)
+      assert.deepEqual(res.handed.map((handed) => handed.stdoutBefore), [res.stdout])
+    }
+  }
+})
+
+test('once a verdict is out, no later ending prints a second one or changes the status (#267)', { skip: !POSIX }, (t) => {
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const verdict = NOISY_DENY('the only verdict')
+  for (const [entry, env] of [['hang', hookEnv()], ['throws', hookEnv()], ['backstop', hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '1' })]]) {
+    const res = runDriven(dir, { env, seams: { entry, verdict } })
+    assert.equal(res.stdout, verdict, `${entry}: ${res.stdout}`)
+    assert.equal(res.status, 0, `${entry}: ${res.stderr}`)
+  }
+})
+
+test('with a temp directory that cannot be written, the verdict is as before and the user debug log is passed straight through (#267)', { skip: !POSIX || process.getuid?.() === 0 }, async (t) => {
+  // Skipped as root, who can write into a 0500 directory.
+  const allow = ruleProject(t, "return { kind: 'pass' }")
+  const deny = ruleProject(t, "return { kind: 'violation', reason: 'judged' }")
+  for (const [dir, reason] of [[allow, null], [deny, 'Probity: judged']]) {
+    const { base, log, env } = logSetup(t)
+    const locked = join(base, 'locked')
+    mkdirSync(locked, { mode: 0o500 })
+    t.after(() => existsSync(locked) && chmodSync(locked, 0o700))
+    const debug = join(base, `debug-${randomBytes(4).toString('hex')}.jsonl`)
+    const on = hookId()
+    const logged = runHook(dir, { env: env({ TMPDIR: locked, PROBITY_DEBUG: debug, PROBITY_HOOK_ID: on }) })
+    assert.equal(logged.status, 0, logged.stderr)
+    assert.equal(logged.reason, reason, logged.stdout)
+    const [line] = await linesWith(log, on)
+    assert.deepEqual([line.decision, line.missing], [reason ? 'deny' : 'allow', ['trace']])
+    const off = runHook(dir, { env: env({ TMPDIR: locked, PROBITY_DEBUG: debug, PROBITY_DECISION_LOG: 'off' }) })
+    assert.equal(off.status, 0, off.stderr)
+    assert.equal(off.reason, reason, off.stdout)
+    assert.equal(fileLines(debug).length, 2, 'Probity wrote both entries itself')
+  }
+})
+
+test('a 4,000-character file path under a deny keeps decision, by and class, and the line says it was cut (#267)', async (t) => {
+  const dir = ruleProject(t, "return { kind: 'violation', reason: 'judged' }")
+  const { log, env } = logSetup(t)
+  const id = hookId()
+  const res = runHook(dir, { env: env({ PROBITY_HOOK_ID: id }), payload: { tool_name: 'Write', tool_input: { file_path: join(dir, 'src', 'a'.repeat(4000)), content: 'x' } } })
+  assert.equal(res.reason, 'Probity: judged')
+  const [line] = await linesWith(log, id)
+  assert.deepEqual([line.decision, line.by, line.class, line.truncated], ['deny', 'probe', 'policy', true], JSON.stringify(line))
+})
+
+test('--debug a --debug: the later bare flag is dropped, so the call runs as it did before the take-over (#267)', async (t) => {
+  // origin/main ran Probity with both flags, and Probity read the first.
+  const dir = ruleProject(t, "return { kind: 'violation', reason: 'judged' }")
+  const { log, env } = logSetup(t)
+  const id = hookId()
+  const res = runHook(dir, { env: env({ PROBITY_HOOK_ID: id }), args: ['--debug', 'a.jsonl', '--debug'] })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.reason, 'Probity: judged')
+  assert.equal(fileLines(join(dir, 'a.jsonl')).length, 1)
+  await linesWith(log, id)
+  const first = runHook(dir, { args: ['--debug'] })
+  assert.equal(first.status, 2)
+  assert.match(first.stderr, /--debug is missing its path/)
+})
+
+test('an empty --debug value or PROBITY_DEBUG means no user log, and says nothing on stderr (#267)', (t) => {
+  const dir = ruleProject(t, "return { kind: 'violation', reason: 'judged' }")
+  const { env } = logSetup(t)
+  for (const run of [{ env: env(), args: ['--debug', ''] }, { env: env({ PROBITY_DEBUG: '' }) }, { env: env({ PROBITY_DEBUG: '  ' }) }]) {
+    const res = runHook(dir, run)
+    assert.equal(res.reason, 'Probity: judged')
+    assert.equal(res.stderr, '')
+  }
+})
+
+test('with no user ids, no --debug is taken over and no writer starts; the user debug log goes to Probity as before (#267)', { skip: !POSIX }, (t) => {
+  const dir = ruleProject(t, "return { kind: 'violation', reason: 'debug=' + process.argv[process.argv.indexOf('--debug') + 1] }")
+  const { scratch, env } = logSetup(t)
+  const res = runDriven(dir, { env: env(), args: ['--debug', 'mine.jsonl'], seams: { userIds: false } })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.reason ?? reasonOf(res.stdout), `Probity: debug=${join(dir, 'mine.jsonl')}`)
+  assert.equal(fileLines(join(dir, 'mine.jsonl')).length, 1)
+  assert.deepEqual(res.handed, [], 'no line was handed off')
+  assert.deepEqual(readdirSync(scratch).filter((name) => name.startsWith('probity-claude')), [], 'no private --debug directory was made')
+})
+
+test('handOff hides the child\'s window, and swallows a spawn or a pipe write that throws (#267)', async () => {
+  const { handOff } = await import('./probity-claude.mjs')
+  let options
+  const child = (end) => ({ on() {}, stdin: { on() {}, end }, unref() {} })
+  handOff('x\n', '/', {}, 'writer.mjs', (_command, _args, given) => {
+    options = given
+    return child(() => {})
+  })
+  assert.deepEqual([options.windowsHide, options.detached, options.stdio], [true, true, ['pipe', 'ignore', 'ignore']])
+  assert.doesNotThrow(() => handOff('x\n', '/', {}, 'writer.mjs', () => { throw Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' }) }))
+  assert.doesNotThrow(() => handOff('x\n', '/', {}, 'writer.mjs', () => child(() => { throw Object.assign(new Error('write EPIPE'), { code: 'EPIPE' }) })))
+})
+
+test('a malformed session_id or agent_id never reaches the line (#267)', async (t) => {
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const { log, env } = logSetup(t)
+  const id = hookId()
+  runHook(dir, { env: env({ PROBITY_HOOK_ID: id }), payload: { session_id: 'bad id\nCANARY-SESSION', agent_id: `CANARY-AGENT${'a'.repeat(200)}` } })
+  const [line] = await linesWith(log, id)
+  assert.deepEqual(['session' in line, 'agent' in line], [false, false])
+  assert.ok(!readFileSync(log, 'utf8').includes('CANARY'))
+})
+
+test('a tree whose folder name fails the NAME form is written as (other), and a file named ..foo is inside its tree (#267)', { skip: !POSIX }, async (t) => {
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  mkdirSync(join(dir, '.git'))
+  const worktree = join(dir, 'trees', 'wt\nCANARY-TREE')
+  mkdirSync(join(worktree, 'src'), { recursive: true })
+  writeFileSync(join(worktree, '.git'), 'gitdir: /elsewhere\n')
+  writeFileSync(join(worktree, 'probity.config.mjs'), ruleConfig("return { kind: 'pass' }"))
+  const { log, env } = logSetup(t)
+  const inWorktree = hookId()
+  runHook(dir, { env: env({ PROBITY_HOOK_ID: inWorktree }), payload: { tool_name: 'Write', tool_input: { file_path: join(worktree, 'src', 'A.kt'), content: 'x' } } })
+  const [line] = await linesWith(log, inWorktree)
+  assert.deepEqual([line.tree, line.file], ['(other)', join('src', 'A.kt')], JSON.stringify(line))
+  assert.ok(!readFileSync(log, 'utf8').includes('CANARY'))
+  const dotted = hookId()
+  runHook(dir, { env: env({ PROBITY_HOOK_ID: dotted }), payload: { tool_name: 'Write', tool_input: { file_path: join(dir, '..foo'), content: 'x' } } })
+  assert.equal((await linesWith(log, dotted))[0].file, '..foo')
+})
