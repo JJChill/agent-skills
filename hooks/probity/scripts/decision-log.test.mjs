@@ -858,6 +858,37 @@ test('an over-long single value is dropped before the identity keys', () => {
   assert.deepEqual(huge, { v: 1, truncated: true })
 })
 
+// Issue #267, review R1: the judged agent chooses `file_path`, and a long
+// one used to push `decision`, `by` and `class` out of the line.
+const DECIDED = { v: 1, id: '5f0c2a9e1b7d4c36', at: '2026-12-08T10:15:02.123Z', harness: 'claude-code', session: 's1', tree: 'main', tool: 'Write' }
+const DECISION = { decision: 'deny', by: 'enforceTdd', class: 'policy', reasonHash: '0123456789ab', reasonLen: 40, ms: 12 }
+
+for (const [what, paths] of [
+  ['a 4,000-character file', { file: `src/${'a'.repeat(4000)}` }],
+  ['a 5,000-character writes entry', { writes: ['src/A.kt', `src/${'z/'.repeat(2500)}`] }],
+  ['a 700-character path of control characters', { file: '\u0001'.repeat(700) }],
+]) {
+  test(`${what} is cut before the decision: decision, by, class and ms stay with the identity (#267)`, () => {
+    const entry = { ...DECIDED, ...paths, ...DECISION, rules: [{ rule: 'enforceTdd', kind: 'violation', ms: 3 }] }
+    const line = formatDecisionLine(entry)
+    assert.ok(Buffer.byteLength(line) <= LINE_CAP, `${Buffer.byteLength(line)} bytes`)
+    assert.equal(line.indexOf('\n'), line.length - 1)
+    const parsed = JSON.parse(line)
+    assert.equal(parsed.truncated, true)
+    assert.deepEqual(
+      [parsed.v, parsed.id, parsed.at, parsed.decision, parsed.by, parsed.class, parsed.ms],
+      [1, DECIDED.id, DECIDED.at, 'deny', 'enforceTdd', 'policy', 12],
+      line,
+    )
+  })
+}
+
+test('an identity value too long for the cap is the one dropped, and the rest of the identity stays (#267)', () => {
+  // `by` passes the report's CHAIN form (400 characters) on the hook's lines; any other writer of a line gets this.
+  const parsed = JSON.parse(formatDecisionLine({ ...DECIDED, ...DECISION, by: 'b'.repeat(10000), file: 'f'.repeat(10000) }))
+  assert.deepEqual([parsed.decision, parsed.class, parsed.ms, parsed.id, parsed.truncated, 'by' in parsed], ['deny', 'policy', 12, DECIDED.id, true, false])
+})
+
 /**
  * formatDecisionLine run in a child process with a 5-second limit, so
  * a cut that takes quadratic time fails the test instead of stalling the
