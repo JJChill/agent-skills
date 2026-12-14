@@ -360,12 +360,13 @@ mode 600. Claude Code and Kiro sessions can share one file.
 **The decision log.** `probity-claude` also writes one line per call to
 the decision log, which is on by default (see
 [the decision log](../hooks/probity/docs/options.md#decision-log)). The
-shim's payload has no `hook_event_name`, so a line from a Kiro session
-says `"harness":"unknown"`. To label it `kiro`, put `PROBITY_HARNESS=kiro`
-in front of the hook commands as well. With that label the line also
-keeps the first 500 characters of a deny reason; add
-`PROBITY_DECISION_LOG_REASONS=0` to keep none. `PROBITY_DECISION_LOG=off`
-turns the decision log off.
+shim's payload has no `hook_event_name`, but the shim exports its start
+time as `PROBITY_KIRO_HOOK_STARTED`, and the wrapper labels a call that
+carries it `kiro` itself, so the hook commands need no `PROBITY_HARNESS`.
+With that label a line keeps the first 500 characters of a deny reason
+by default; put `PROBITY_DECISION_LOG_REASONS=0` in front of the hook
+commands to keep none. `PROBITY_DECISION_LOG=off` turns the decision log
+off.
 
 ---
 
