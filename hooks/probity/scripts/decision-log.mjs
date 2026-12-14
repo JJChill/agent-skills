@@ -193,13 +193,15 @@ const IDENTITY_VALUE_BYTES = 256
  * `entry` as one JSON line of at most `cap` bytes, or null when it is
  * not a plain object that JSON can write. An over-long entry is cut and
  * gets `truncated: true`: items come off the end of its last non-empty
- * array first, then whole keys from the end, keeping the
+ * array that is not an {@link IDENTITY} key first (an identity value is
+ * never emptied, whatever its type), then whole keys from the end, keeping the
  * {@link IDENTITY} keys (`v`, `id`, `at`, `decision`, `by`, `class`,
  * `ms`) until nothing else is left. While the line is more than twice
  * the cap, each pass halves what it cuts; nearer the cap, a pass cuts
  * as many items or keys as cover the excess. After {@link MAX_PASSES}
- * passes, only the identity is kept, less any value longer than
- * {@link IDENTITY_VALUE_BYTES} (a hook line's `by` passes the report's
+ * passes, or once only the identity is left, only the identity is kept, less any value longer than
+ * {@link IDENTITY_VALUE_BYTES} as JSON, which is dropped whole: the one
+ * case in which an identity key is lost (a hook line's `by` passes the report's
  * 400-character `CHAIN` form, but a line from elsewhere may not). So the
  * time stays close to linear in the entry's size. The entry passed in
  * is not changed.
@@ -237,7 +239,7 @@ function shorten(cut, size, cap) {
   const far = size > 2 * cap
   const excess = size - cap
   const keys = Object.keys(cut).filter((key) => key !== 'truncated').reverse()
-  const list = keys.find((key) => Array.isArray(cut[key]) && cut[key].length > 0)
+  const list = keys.find((key) => !IDENTITY.has(key) && Array.isArray(cut[key]) && cut[key].length > 0)
   if (list) {
     const items = cut[list]
     const count = far ? Math.ceil(items.length / 2) : covering(items.slice().reverse(), (item) => jsonBytes(item) + 1, excess)

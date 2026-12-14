@@ -889,6 +889,15 @@ test('an identity value too long for the cap is the one dropped, and the rest of
   assert.deepEqual([parsed.decision, parsed.class, parsed.ms, parsed.id, parsed.truncated, 'by' in parsed], ['deny', 'policy', 12, DECIDED.id, true, false])
 })
 
+// Second review O2: the array step emptied an identity key that was an array.
+test('an identity key that is an array is never emptied by the cut (#267)', () => {
+  const line = formatDecisionLine({ ...DECIDED, file: `src/${'a'.repeat(4000)}`, ...DECISION, decision: ['deny', 'ask'] })
+  assert.ok(Buffer.byteLength(line) <= LINE_CAP, `${Buffer.byteLength(line)} bytes`)
+  const parsed = JSON.parse(line)
+  assert.equal(parsed.truncated, true)
+  assert.deepEqual([parsed.decision, parsed.by, parsed.class, parsed.ms], [['deny', 'ask'], 'enforceTdd', 'policy', 12], line)
+})
+
 /**
  * formatDecisionLine run in a child process with a 5-second limit, so
  * a cut that takes quadratic time fails the test instead of stalling the
