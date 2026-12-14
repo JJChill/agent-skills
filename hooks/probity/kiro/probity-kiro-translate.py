@@ -509,6 +509,8 @@ def timeout_message(seconds, events, started, now, log_path=None):
                  "PROBITY_KIRO_TIMEOUT_S (57 at most).")
     if log_path:
         parts.append(f"Timings: {log_path}.")
+    elif not decision_log_off():
+        parts.append("Stage timings: the decision log's kiro.stages.")
     return " ".join(parts)
 
 
@@ -805,8 +807,12 @@ def decision_entry(decision, by, kind=None, tool=None, session=None, reason=None
         # Imported here: hashlib takes about 6.6 ms to load, and every step of
         # the shim runs this file, while only the rare shim line needs it.
         import hashlib
-        entry["reasonHash"] = hashlib.sha256(reason.encode("utf-8", "replace")).hexdigest()[:12]
-        entry["reasonLen"] = len(reason)
+        # The reason as JavaScript holds it: a surrogate pair is one code
+        # point and a lone surrogate becomes U+FFFD, so the hash and the
+        # length are the wrapper's for the same text.
+        text = reason.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+        entry["reasonHash"] = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+        entry["reasonLen"] = len(text)
     entry["ms"] = max(0, round((now - started) * 1000)) if started is not None else 0
     if missing:
         entry["missing"] = missing
@@ -818,10 +824,12 @@ def decision_entry(decision, by, kind=None, tool=None, session=None, reason=None
 
 def _detached(fn):
     """Runs fn() in a grandchild that holds none of this process's
-    descriptors (they point at /dev/null), in a session of its own, and
-    returns at once: the host reads the hook's output to its end, so a
-    child that kept it would hold the verdict. Python's buffers are
-    flushed first, so the child copies nothing out twice."""
+    descriptors: 0, 1 and 2 point at /dev/null and every other inherited
+    descriptor is closed before anything else runs, in a session of its
+    own, and returns at once: the host reads the hook's output to its end,
+    so a child that kept it would hold the verdict. Python's buffers are
+    flushed first, so the child copies nothing out twice. When the fork
+    fails, nothing is written and the caller goes on to its verdict."""
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.flush()
@@ -838,10 +846,15 @@ def _detached(fn):
             pass
         return
     try:
-        os.setsid()
         null = os.open(os.devnull, os.O_RDWR)
         for fd in (0, 1, 2):
             os.dup2(null, fd)
+        try:
+            limit = os.sysconf("SC_OPEN_MAX")
+        except (ValueError, OSError):
+            limit = 1024
+        os.closerange(3, min(limit if limit > 0 else 1024, 65536))
+        os.setsid()
         if os.fork():
             os._exit(0)
         fn()
@@ -851,25 +864,44 @@ def _detached(fn):
         os._exit(0)
 
 
+# JavaScript's String.prototype.trim and the off words, as
+# probity-kiro-decision-log.py and decision-log.mjs read PROBITY_DECISION_LOG,
+# so the hook can tell the log is off without loading the appender.
+_JS_SPACE = "\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+_JS_TRIM = re.compile(f"^[{_JS_SPACE}]+|[{_JS_SPACE}]+$")
+_LOG_OFF = {"off", "0", "false", "no", "none"}
+
+
+def decision_log_off():
+    setting = os.environ.get("PROBITY_DECISION_LOG")
+    return isinstance(setting, str) and _JS_TRIM.sub("", setting).lower() in _LOG_OFF
+
+
 def write_decision_line(entry):
-    """Hands `entry` to probity-kiro-decision-log.py in a child the shim
-    does not wait for. The append is bounded there (0.5 s), and even a
-    call that the bound cannot interrupt holds only that child. Never
-    raises; with no decision-log module, nothing is written."""
+    """Writes the decision line `entry` (a dict, or a function that makes
+    one) through probity-kiro-decision-log.py, in a grandchild the shim does
+    not wait for. With the log off, nothing more is done. Otherwise the
+    hook only flushes and forks; the module is loaded, the entry built and
+    the line appended in the grandchild, under the module's 0.5 s bound,
+    so neither the load nor a stalled file system holds the verdict.
+    Never raises; with no decision-log module, nothing is written."""
     try:
-        module = _decision_log()
-        if module is None:
+        if decision_log_off():
             return
-        _detached(lambda: module.append_decision_line(entry, project_dir=os.getcwd()))
+
+        def work():
+            module = _decision_log()
+            if module is None:
+                return
+            made = entry() if callable(entry) else entry
+            module.append_decision_line(made, project_dir=os.getcwd())
+        _detached(work)
     except Exception:
         pass
 
 
 def _say_line(*args, **kwargs):
-    try:
-        write_decision_line(decision_entry(*args, **kwargs))
-    except Exception:
-        pass
+    write_decision_line(lambda: decision_entry(*args, **kwargs))
 
 
 def cmd_note(argv):

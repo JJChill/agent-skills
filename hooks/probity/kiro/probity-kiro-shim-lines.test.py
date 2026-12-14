@@ -64,14 +64,61 @@ def lines(path):
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
-def settle(path, count=1, deadline_s=15, quiet_s=0.5):
-    """The log's lines once there are `count` and no more arrive for
-    `quiet_s`: the writers are children nobody waits for."""
+# The test's temp folder; every writer a call starts names it on its command
+# line (below), so none can be missed.
+BASE = None
+WRITERS_DEADLINE_S = 60
+
+
+def writers_running(base):
+    """The processes whose command line names `base`. Every writer a call
+    can start does: the shim's grandchildren are forks of the translator
+    (`python3 <base>/<project>/.kiro/hooks/probity-kiro-translate.py ...`),
+    the `note` step is a fork of the shim's bash and its python3 child,
+    both naming the shim's path, and the wrapper's writer is
+    `node .../decision-log-writer.mjs <base>/<project>`. Each is started
+    before the call's own process exits (a fork or spawn is synchronous),
+    so once the call has returned and no such process is left, every line
+    the call will ever write is on disk."""
+    res = subprocess.run(["ps", "-A", "-o", "command="], capture_output=True, text=True, timeout=30)
+    return [line for line in res.stdout.splitlines() if str(base) in line]
+
+
+def writers_gone(base=None, deadline_s=WRITERS_DEADLINE_S):
+    base = base or BASE
     end = time.time() + deadline_s
-    while time.time() < end and len(lines(path)) < count:
+    while time.time() < end:
+        if not writers_running(base):
+            return True
         time.sleep(0.05)
-    time.sleep(quiet_s)
+    return not writers_running(base)
+
+
+def settle(path, count=None):
+    """The log's lines once every writer the calls so far started has
+    ended (`writers_gone`); `count` is unused, kept for readability."""
+    if not writers_gone():
+        raise SystemExit(f"writers still running after {WRITERS_DEADLINE_S} s: {writers_running(BASE)}")
     return lines(path)
+
+
+class Scratch:
+    """A temp folder removed on the way out, even after a failure, once no
+    writer is left in it, so the removal never races a late line."""
+
+    def __enter__(self):
+        global BASE
+        BASE = pathlib.Path(tempfile.mkdtemp(prefix="shim-lines-")).resolve()
+        return str(BASE)
+
+    def __exit__(self, *exc):
+        writers_gone(BASE)
+        for _ in range(3):
+            shutil.rmtree(BASE, ignore_errors=True)
+            if not BASE.exists():
+                break
+            time.sleep(0.5)
+        return False
 
 
 def project_at(base, name, install="claude"):
@@ -104,7 +151,7 @@ def stand_in(project, name, script):
     path.chmod(0o755)
 
 
-with tempfile.TemporaryDirectory() as tmp:
+with Scratch() as tmp:
     base = pathlib.Path(tmp).resolve()
     home = base / "home"
     home.mkdir()
@@ -238,13 +285,13 @@ with tempfile.TemporaryDirectory() as tmp:
     stand_in(stub, "probity-claude", "exit 2\n")
     log = base / "status2.jsonl"
     res, _ = shim(stub, log)
-    found = settle(log, deadline_s=3)
+    found = settle(log)
     check("...but one that exits 2, which the wrapper does only after writing its own line, gets no shim line",
           res is not None and res.returncode == 2 and found == [], found)
     stand_in(stub, "probity-claude", "exit 0\n")
     log = base / "allowed.jsonl"
     res, _ = shim(stub, log)
-    check("...nor does a call the wrapper allowed", res is not None and res.returncode == 0 and settle(log, deadline_s=3) == [])
+    check("...nor does a call the wrapper allowed", res is not None and res.returncode == 0 and settle(log) == [])
 
     log = base / "shim-error.jsonl"
     env = dict(os.environ, PROBITY_DECISION_LOG=str(log), PROBITY_HOOK_ID="0123456789abcdef", PROBITY_KIRO_HOOK_STARTED=str(time.time()))
@@ -263,7 +310,7 @@ with tempfile.TemporaryDirectory() as tmp:
     reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
     try:
         res, took = shim(stub, fifo, tool="edit_code", tool_input={"path": "x"}, within=10)
-        time.sleep(0.5)
+        writers_gone()
         try:
             read = os.read(reader, 65536)
         except BlockingIOError:
@@ -281,12 +328,63 @@ with tempfile.TemporaryDirectory() as tmp:
     linked = fifo_dir / "linked.jsonl"
     linked.symlink_to(target)
     res, took = shim(stub, linked, tool="edit_code", tool_input={"path": "x"}, within=10)
-    time.sleep(1)
+    writers_gone()
     check("a symlink planted at the decision log: the verdict comes at once and the link's target is untouched",
           res is not None and res.returncode == 2 and took < 3 and target.read_text() == "keep\n", took)
 
+    # A translator that raises still blocks the call (#213): its line is
+    # written and the exception goes on, so the shim sees exit 1.
+    log = base / "raises.jsonl"
+    res, _ = shim(stub, log, tool="str_replace", tool_input={"path": 5, "oldStr": "a", "newStr": "b"})
+    found = settle(log)
+    check("a translator that raises blocks the call with the could-not-translate message",
+          res is not None and res.returncode == 2 and "could not translate this call (exit 1)" in res.stderr,
+          res and (res.returncode, res.stderr[-300:]))
+    check("...and writes one line: error, probity-kiro:translate, infra",
+          one_shim_line(found, "probity-kiro:translate", "error", "infra"), found)
+
+    # A bare probity that ends 1 with no verdict is an error, never an allow.
+    stand_in(bare, "probity", "exit 1\n")
+    log = base / "bare-exit1.jsonl"
+    res, _ = shim(bare, log)
+    found = settle(log)
+    check("a bare probity that exits 1 is blocked, with one line: error, probity-kiro:run, infra",
+          res is not None and res.returncode == 2 and one_shim_line(found, "probity-kiro:run", "error", "infra"), found)
+
+    # The caller's PROBITY_HARNESS is the shim line's harness too.
+    log = base / "harness-line.jsonl"
+    shim(stub, log, tool="edit_code", tool_input={"path": "x"}, PROBITY_HARNESS="other")
+    found = settle(log)
+    check("PROBITY_HARNESS set by the caller is the harness of the shim's own line",
+          [line.get("harness") for line in found] == ["other"], found)
+
+    # Under bash 3.2 an exported SRANDOM is an ordinary variable: the
+    # shell's version picks the id's source, so the ids stay random and
+    # nothing reaches stderr but the block's reason.
+    for value in ("5", "abc"):
+        log = base / f"srandom-{value}.jsonl"
+        first, _ = shim(stub, log, tool="edit_code", tool_input={"path": "x"}, SRANDOM=value)
+        second, _ = shim(stub, log, tool="edit_code", tool_input={"path": "x"}, SRANDOM=value)
+        found = settle(log)
+        ids = [line["id"] for line in found]
+        quiet = all(r is not None and r.stderr.strip().startswith("Probity can't judge Kiro's edit_code tool")
+                    and r.stderr.count("\n") == 1 for r in (first, second))
+        check(f"SRANDOM={value} exported: the two calls' ids differ, are 16 lowercase hex, and stderr holds only the reason",
+              len(ids) == 2 and ids[0] != ids[1] and all(HOOK_ID.fullmatch(i) for i in ids) and quiet,
+              (ids, first and first.stderr, second and second.stderr))
+
+    # The note step gives up the hook's stdout and stderr: a writer that
+    # stalls on the not-installed path does not hold the verdict.
+    stalled = project_at(base, "stalled-note", install="none")
+    (stalled / ".kiro" / "hooks" / "probity-kiro-decision-log.py").write_text(
+        "import time\ndef append_decision_line(entry, **kwargs):\n    time.sleep(5)\n")
+    res, took = shim(stalled, base / "stalled-note.jsonl")
+    check("Probity installed nowhere with a writer that stalls for 5 s: the block still comes at once",
+          res is not None and res.returncode == 2 and took < 3, (took, res and res.stderr))
+
     # A writer that stalls holds up only the child: the call that writes
-    # the line returns at once.
+    # the line returns at once. The log must be on for the hook to fork at all.
+    os.environ["PROBITY_DECISION_LOG"] = str(base / "unit.jsonl")
     real_loader = translate._decision_log
 
     class Stalled:
@@ -325,22 +423,122 @@ with tempfile.TemporaryDirectory() as tmp:
     check("...and its child holds none of the hook's output: a reader of stdout and stderr gets the end at once",
           res.stdout == "verdict\n" and took < 2, (res.stdout, took))
 
+    # With the log off, the hook neither loads the appender nor forks.
+    loads = []
+    translate._decision_log = lambda: loads.append(True) or Stalled
+    real_fork = translate.os.fork
+    forks = []
+    translate.os.fork = lambda: forks.append(True) or real_fork()
+    os.environ["PROBITY_DECISION_LOG"] = " Off\u00a0"
+    try:
+        started = time.time()
+        translate.write_decision_line({"v": 1})
+        took = time.time() - started
+    finally:
+        translate._decision_log = real_loader
+        translate.os.fork = real_fork
+        os.environ["PROBITY_DECISION_LOG"] = str(base / "unit.jsonl")
+    check("with the log off, write_decision_line forks nothing and loads nothing", not loads and not forks and took < 0.1,
+          (loads, forks, took))
+
+    # The module is loaded in the grandchild, not before the verdict: a
+    # module that takes 3 s to load does not hold the hook.
+    slow_module = ("import importlib.util, sys, time\nsys.dont_write_bytecode = True\n"
+                   f"spec = importlib.util.spec_from_file_location('t', {str(_TRANSLATE)!r})\n"
+                   "t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t)\n"
+                   "def slow():\n    time.sleep(3)\n    return None\n"
+                   "t._decision_log = slow\nprint('verdict', flush=True)\nt.write_decision_line({'v': 1})\n")
+    started = time.time()
+    res = subprocess.run([sys.executable, "-c", slow_module], capture_output=True, text=True, timeout=30,
+                         env=dict(os.environ, PROBITY_DECISION_LOG=str(base / "unit.jsonl")))
+    took = time.time() - started
+    check("...and with it on, a module that loads slowly is loaded in the grandchild, not before the verdict",
+          res.stdout == "verdict\n" and took < 2, (res.stdout, took))
+
+    # The grandchild is in a session of its own and holds no other
+    # descriptor of the hook's: an inherited pipe sees its end at once.
+    record = base / "grandchild.json"
+
+    class Recorder:
+        @staticmethod
+        def append_decision_line(entry, **kwargs):
+            record.write_text(json.dumps({"sid": os.getsid(0), "pid": os.getpid()}))
+            time.sleep(3)
+
+    read_end, write_end = os.pipe()
+    translate._decision_log = lambda: Recorder
+    try:
+        translate.write_decision_line({"v": 1})
+    finally:
+        translate._decision_log = real_loader
+        os.close(write_end)
+    import select
+    ready, _, _ = select.select([read_end], [], [], 2)
+    at_end = bool(ready) and os.read(read_end, 1) == b""
+    os.close(read_end)
+    for _ in range(100):
+        if record.exists() and record.read_text():
+            break
+        time.sleep(0.02)
+    seen = json.loads(record.read_text()) if record.exists() else {}
+    alive = False
+    try:
+        os.kill(seen.get("pid", 0), 0)
+        alive = seen.get("pid", 0) > 0
+    except OSError:
+        pass
+    check("the grandchild is in a session of its own", seen.get("sid") not in (None, os.getsid(0)), seen)
+    check("...and closes every inherited descriptor: a pipe it inherited is at its end while it still runs",
+          at_end and alive, (at_end, alive))
+
+    # A shim line's reason hash and length are the wrapper's: SHA-256 of the
+    # text as JavaScript holds it, a lone surrogate as U+FFFD, the length
+    # in code points.
+    reasons = ["Probity: plain", "Probity: caf\u00e9 \U0001F600 \u65e5\u672c", "Probity: " + "x\u00e9" * 400,
+               "Probity: lone \ud800 surrogate", "Probity: pair \ud83d\ude00 split"]
+    node = subprocess.run(
+        ["node", "-e",
+         "const { createHash } = require('node:crypto')\n"
+         "const reasons = JSON.parse(process.argv[1])\n"
+         "process.stdout.write(JSON.stringify(reasons.map((r) => [createHash('sha256').update(r).digest('hex').slice(0, 12), [...r].length])))\n",
+         json.dumps(reasons)], capture_output=True, text=True, timeout=30)
+    expected = json.loads(node.stdout) if node.returncode == 0 else node.stderr
+    got = [[e["reasonHash"], e["reasonLen"]] for e in (translate.decision_entry("deny", "probity-kiro:translate", "payload", reason=r)
+                                                      for r in reasons)]
+    check("reasonHash and reasonLen are the wrapper's for plain, non-ASCII, long and lone-surrogate reasons", got == expected,
+          (got, expected))
+
+    entry = translate.decision_entry("deny", "probity-kiro:translate", "payload", tool="bad tool\nname")
+    check("a tool name outside the line's form is (other) on a shim line", entry["tool"] == "(other)", entry["tool"])
+    started_s = time.time()
+    events = [{"event": "ask", "judge": name, "at": (started_s + 1) * 1000} for name in ("kiro", "judge 12", "a/b@c", "claude:x")]
+    os.environ["PROBITY_KIRO_HOOK_STARTED"] = str(started_s)
+    try:
+        part = translate._kiro_part(started_s, events)
+    finally:
+        os.environ.pop("PROBITY_KIRO_HOOK_STARTED", None)
+    check("a judge name outside the line's name form is dropped from kiro.judges, leaving (other)",
+          [j["judge"] for j in part.get("judges", [])] == ["kiro", "(other)", "(other)", "claude:x"], part)
+    os.environ.pop("PROBITY_DECISION_LOG", None)
+
     # --- PROBITY_KIRO_LOG is deprecated ---------------------------------------------
+    # These calls test the old log only, so the decision log is off: no
+    # wrapper writer is left running when the temp folder goes.
     project = project_at(base, "old-log")
     log = base / "old-log.jsonl"
-    res, _ = shim(project, log)
+    res, _ = shim(project, log, PROBITY_DECISION_LOG="off")
     check("with PROBITY_KIRO_LOG unset, nothing is written to the old temp-folder default",
           res is not None and res.returncode == 2 and not (shim_tmp / "probity-kiro-judge").exists(),
           list(shim_tmp.iterdir()))
     old_dir = base / "old"
     old_dir.mkdir(mode=0o700)
-    res, _ = shim(project, log, PROBITY_KIRO_LOG=str(old_dir / "shim-log.jsonl"))
+    res, _ = shim(project, log, PROBITY_KIRO_LOG=str(old_dir / "shim-log.jsonl"), PROBITY_DECISION_LOG="off")
     old = lines(old_dir / "shim-log.jsonl")
     check("with it set to a path, the old line is still written there",
           res is not None and res.returncode == 2 and len(old) == 1 and old[0]["outcome"] == "deny", old)
-    res, _ = shim(project, log, PROBITY_KIRO_LOG="off")
+    res, _ = shim(project, log, PROBITY_KIRO_LOG="off", PROBITY_DECISION_LOG="off")
     check("...and off still writes nothing", res is not None and len(lines(old_dir / "shim-log.jsonl")) == 1
-          and not (shim_tmp / "probity-kiro-judge").exists())
+          and not (shim_tmp / "probity-kiro-judge").exists() and not log.exists())
 
 if failures:
     raise SystemExit(f"{len(failures)} check(s) failed")
