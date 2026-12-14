@@ -617,33 +617,29 @@ export function isInstallCommand(command) {
   return typeof command === 'string' && INSTALL_COMMAND.test(command)
 }
 
-/** `args` with a relative `--debug <path>` anchored to `projectDir`, so the log stays put when Probity runs elsewhere. */
-export function debugArgs(args, projectDir) {
-  return args.map((arg, i) =>
-    args[i - 1] === '--debug' && !isAbsolute(arg) ? join(projectDir, arg) : arg,
-  )
-}
-
 /**
  * `args` without any `--debug <path>` pair, and the user's debug log:
  * the first `--debug` path, else `env.PROBITY_DEBUG`, anchored to
- * `projectDir` when relative; null when neither is given. Probity reads
- * only the first `--debug`, so one left behind would replace the
- * wrapper's private file. An empty first path, like an empty
- * `PROBITY_DEBUG`, is no log, as Probity treats it, and PROBITY_DEBUG
- * then applies. A `--debug` with no path after it stays when it comes
- * first, so Probity still rejects the command line as before; after a
- * pair it is dropped, since Probity, reading only the first, never
- * reached it.
+ * `projectDir` when relative; null when neither is given. As on
+ * origin/main, the word after a `--debug` is its path whatever it
+ * starts with, so `--debug --agent claude-code` names a log called
+ * `--agent` and leaves `claude-code` behind, which Probity ignores.
+ * Probity reads only the first `--debug`, so one left behind would
+ * replace the wrapper's private file. An empty first path, like an
+ * empty `PROBITY_DEBUG`, is no log, as Probity treats it, and
+ * PROBITY_DEBUG then applies. A `--debug` is bare only as the last
+ * word: then it stays when it is the first, so Probity still rejects
+ * the command line as before, and after a pair it is dropped, since
+ * Probity, reading only the first, never reached it.
  */
 export function splitDebugArgs(args, projectDir, env = {}) {
   const forwarded = []
   let paired = false
   let userLog = null
   for (let i = 0; i < args.length; i++) {
-    const value = args[i + 1]
     if (args[i] === '--debug') {
-      if (typeof value === 'string' && !value.startsWith('--')) {
+      if (i + 1 < args.length) {
+        const value = args[i + 1]
         if (!paired && value !== '') userLog = isAbsolute(value) ? value : join(projectDir, value)
         paired = true
         i++
