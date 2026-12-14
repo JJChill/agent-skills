@@ -1615,10 +1615,24 @@ test('an existing 0644 debug log still gets its entry; a symlink or a FIFO there
   assert.equal(readFileSync(target, 'utf8'), '')
   assert.match(linked.stderr, /^probity-claude: the debug log .*link\.jsonl was not written: open failed: ELOOP\n$/)
   execFileSync('mkfifo', [join(dir, 'fifo.jsonl')])
+  // A reader on the FIFO lets the open succeed, so the type check is what refuses it.
+  const reader = spawn('cat', [join(dir, 'fifo.jsonl')], { stdio: ['ignore', 'pipe', 'ignore'] })
+  t.after(() => reader.kill('SIGKILL'))
+  const read = []
+  reader.stdout.on('data', (chunk) => read.push(chunk))
   const fifo = runHook(dir, { args: ['--debug', 'fifo.jsonl'] })
   assert.equal(fifo.reason, 'Probity: judged')
   assert.ok(fifo.ms < 10_000, `took ${fifo.ms} ms`)
-  assert.match(fifo.stderr, /fifo\.jsonl was not written: /)
+  assert.match(fifo.stderr, /fifo\.jsonl was not written: (not a regular file|open failed: ENXIO)\n$/)
+  assert.equal(Buffer.concat(read).length, 0, 'nothing was written into the FIFO')
+})
+
+test('the hook never finds the log or appends itself: only the writer does (#267)', () => {
+  // Those calls are not bounded in time, and the agent controls the .git they read.
+  const source = readFileSync(WRAPPER, 'utf8')
+  for (const name of ['decisionLogTarget', 'repositoryKey', 'appendLine', 'appendDecisionLine', 'defaultLogDirectory']) {
+    assert.equal(source.includes(name), false, `probity-claude.mjs names ${name}`)
+  }
 })
 
 test('with the log off and no debug log, Probity gets no --debug, and the suite never reaches the default location (#267)', async (t) => {
