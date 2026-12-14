@@ -44,6 +44,12 @@
 - **Migration:** none. The record grammar, the gate and `probity-review-record` are unchanged. A project whose `review` export puts `code-reviewer` in `always` will see more records with it skipped, which records what actually happened. A route with `skip: 'never'`, a route whose skip keys don't fit, such as the templates' design route, or a `Review-obligation:` still needs a reviewer that ran. Run `/probity-update` to refresh the agent-skills block in `AGENTS.md`.
 
 
+**The package ships a Python port of the decision-log appender for the Kiro shim** ([#267](https://github.com/JJChill/agent-skills/issues/267)). The Kiro shim is a shell script with Python helpers, and some of its outcomes, such as its own timeout, never reach `probity-claude`, so it needs its own way to append to the same decision log.
+
+- **Before:** only `scripts/decision-log.mjs`, in Node, could find the decision log and append to it.
+- **Now:** `kiro/probity-kiro-decision-log.py` finds the same log as `scripts/decision-log.mjs` for the same checkout: the same `PROBITY_DECISION_LOG` forms, the same default folder and the same repository key, read from `.git` without running `git`. It appends one line under the same checks: no symlink is followed, no named pipe is waited on, the file must be a regular file of yours with one link and no group or other permission bits, folders are made `0700` and the file `0600`, and a line is at most 4,096 bytes. Each call gives up after 0.5 s and never raises. It needs Python 3.6 or later and nothing outside the standard library. Nothing calls it yet.
+- **Migration:** none.
+
 **`probity-claude` writes one decision line per hook call, on by default** ([#267](https://github.com/JJChill/agent-skills/issues/267)). Probity's debug log holds the code being written, so most projects keep it off, and nothing else recorded what each hook call decided, why and at what cost. A short line per call, outside the repository and with no code, lets denials and their causes be counted across sessions, worktrees and harnesses.
 
 - **Before:** nothing was recorded unless the debug log was on, and the debug log was written by Probity itself through any path it was given.
