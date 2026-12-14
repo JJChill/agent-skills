@@ -39,6 +39,19 @@ set -u
 
 # kiro-cli 3.x times the hook from its start, so the deadline does too.
 export PROBITY_KIRO_HOOK_STARTED="$(date +%s)"
+# One id for this hook call, so the wrapper's decision line and any line the
+# shim writes itself carry the same one (#267). bash 5.1 has SRANDOM; macOS's
+# bash 3.2 does not, and its RANDOM is a 15-bit generator with a 32-bit seed,
+# so the id there is the start time, the process id and 12 random bits: two
+# calls share one only in the same second with the same process id. No
+# process is started for it.
+if [ -n "${SRANDOM:-}" ]; then
+  printf -v PROBITY_HOOK_ID '%08x%08x' "$SRANDOM" "$SRANDOM"
+else
+  printf -v PROBITY_HOOK_ID '%08x%05x%03x' "$PROBITY_KIRO_HOOK_STARTED" "$(($$ % 1048576))" "$((RANDOM % 4096))"
+fi
+export PROBITY_HOOK_ID
+export PROBITY_HARNESS="${PROBITY_HARNESS:-kiro}"
 # When each step before Probity finishes, for the shim's log: a stall before
 # Probity starts is then traced to a step (#200). bash 5 gives microseconds;
 # macOS's bash 3.2 falls back to whole seconds.
@@ -107,7 +120,7 @@ trap cleanup EXIT
 # Empty stdout == non-mutating tool (or unparseable) -> allow, skip probity.
 # A non-zero exit is a write or shell tool the translator can't express, or
 # a translator failure: blocked, since allowing would skip every rule.
-PAYLOAD="$(printf '%s' "$EVENT" | python3 "$TRANSLATE" event)"
+PAYLOAD="$(printf '%s' "$EVENT" | PROBITY_KIRO_STAGES="$STAGES" python3 "$TRANSLATE" event)"
 TRANSLATED=$?
 stage translate
 if [ "$TRANSLATED" -ne 0 ]; then
@@ -119,10 +132,15 @@ if [ -z "$PAYLOAD" ]; then
 fi
 
 if [ ! -x "$PROBITY" ]; then
+  # The decision line for this outcome is written once the verdict is out, by
+  # a background step that holds none of the hook's output, so the host
+  # waits for nothing (#267).
   if printf '%s' "$PAYLOAD" | python3 "$TRANSLATE" install; then
+    { printf '%s' "$PAYLOAD" | PROBITY_KIRO_STAGES="$STAGES" python3 "$TRANSLATE" note allow probity-kiro:no-probity infra; } </dev/null >/dev/null 2>&1 &
     exit 0
   fi
   echo "Probity: not installed in $ROOT, so no rule can judge this call. Run npm ci in $ROOT." >&2
+  { printf '%s' "$PAYLOAD" | PROBITY_KIRO_STAGES="$STAGES" python3 "$TRANSLATE" note error probity-kiro:no-probity infra; } </dev/null >/dev/null 2>&1 &
   exit 2
 fi
 
@@ -131,10 +149,13 @@ fi
 # 3.x event Probity gets a deadline below that and a late verdict blocks.
 # Probity sees the deadline too, so kiroJudge leaves time for a fallback
 # judge; the block reason names the judge the call was waiting on (#200).
-# Every judged call is logged with its judges' timings (PROBITY_KIRO_LOG),
-# since Kiro keeps no hook output. The run step drops Probity's stderr but
-# passes on its own, which says when that log could not be written (#268):
-# on a block, Kiro returns it to the model with the reason.
+# Every judged call gets a decision line (#267): the wrapper writes it, and
+# the run step writes one itself only when the wrapper could not (the
+# shim's deadline, its own error, the bare probity bin, a wrapper that died
+# without a verdict). PROBITY_KIRO_LOG, when set to a path, still gets the
+# shim's old line. The run step drops Probity's stderr but passes on its
+# own, which says when that log could not be written (#268): on a block,
+# Kiro returns it to the model with the reason.
 DEADLINE="$(printf '%s' "$EVENT" | python3 "$TRANSLATE" deadline)"
 stage deadline
 RESPONSE="$(printf '%s' "$PAYLOAD" | PROBITY_KIRO_STAGES="$STAGES" python3 "$TRANSLATE" run "${DEADLINE:-0}" "$PROBITY" --agent claude-code)"
@@ -152,7 +173,7 @@ fi
 # Probity, or the shim's run step, failed without a verdict: allowing would
 # skip every rule (#213).
 if [ "$RAN" -ne 0 ]; then
-  echo "Probity: Probity ended with exit $RAN and gave no verdict, so the shim blocks this call. Retry it; if this keeps happening, check the Probity install in $ROOT. The shim log records each outcome." >&2
+  echo "Probity: Probity ended with exit $RAN and gave no verdict, so the shim blocks this call. Retry it; if this keeps happening, check the Probity install in $ROOT. The decision log records each outcome." >&2
   exit 2
 fi
 
