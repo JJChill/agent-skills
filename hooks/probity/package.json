@@ -36,6 +36,7 @@
     "kiro/kiro-agent.template.json",
     "kiro/kiro-transcript-to-claude.py",
     "kiro/probity-kiro-translate.py",
+    "kiro/probity-kiro-decision-log.py",
     "kiro/probity-kiro.sh",
     "kiro/skill-activation-forced-eval.sh",
     "kiro/README.md",
