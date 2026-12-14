@@ -69,7 +69,7 @@
     "clean": "rm -rf dist",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test rules/*.test.mts presets/*.test.mts scripts/*.test.mjs evals/*.test.mts",
-    "test:kiro": "for f in kiro/*.test.py; do python3 \"$f\" || exit 1; done",
+    "test:kiro": "for f in kiro/*.test.py; do PROBITY_DECISION_LOG=off python3 \"$f\" || exit 1; done",
     "eval": "tsx evals/workflow-eval.ts && tsx evals/workflow-eval.ts --concurrent-judges",
     "eval:judge-set": "tsx evals/judge-set.ts",
     "eval:judge": "tsx evals/judge-set.ts --out .probity/judge-set.jsonl && tsx scripts/shadow-replay.ts .probity/judge-set.jsonl",
