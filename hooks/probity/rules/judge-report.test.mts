@@ -969,6 +969,27 @@ test("a line of 4,095 bytes is read and one of 4,096 is not, and a long line tha
   }
 })
 
+test('with decisionLogOnly, every line over the cap is skipped unparsed, whatever it begins with; without it, only one that begins like a decision line (finding 26)', () => {
+  const line = ` [${'1,'.repeat(5_000)}1]`
+  assert.ok(line.length > 4095)
+  const parse = JSON.parse
+  let longParsed = 0
+  JSON.parse = ((text: string, ...rest: never[]) => {
+    if (text.length > 4095) longParsed++
+    return parse(text, ...rest)
+  }) as typeof JSON.parse
+  try {
+    const only = judgeReport({ decisionLogOnly: true })
+    only.add(line)
+    assert.deepEqual([only.summary().skippedLines, longParsed], [1, 0])
+    const any = judgeReport()
+    any.add(line)
+    assert.deepEqual([any.summary().skippedLines, longParsed], [1, 1])
+  } finally {
+    JSON.parse = parse
+  }
+})
+
 test('another version needs a numeric v other than 1 and a hook id; a debug entry with a v is still a debug entry (findings 13, 22)', () => {
   const summary = reportOf(
     JSON.stringify({ v: 2, x: 1 }),
