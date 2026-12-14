@@ -31,20 +31,26 @@ export function judgeReportLines(report: JudgeReport): string[] {
   const skippedFiles = [
     ...(report.errorsFiles ? [plural(report.errorsFiles, 'errors file')] : []),
     ...(report.notRegularFiles ? [`${plural(report.notRegularFiles, 'entry', 'entries')} that ${report.notRegularFiles === 1 ? 'is' : 'are'} not a regular file`] : []),
+    ...(report.unreadableFiles ? [`${plural(report.unreadableFiles, 'file')} that could not be opened`] : []),
+    ...(report.repeatedFiles ? [`${plural(report.repeatedFiles, 'file')} already read`] : []),
   ]
   out.push(`Read: ${plural(report.debugEntries, 'debug entry', 'debug entries')}, ${plural(report.decisionLines, 'decision line')}${files}${skippedFiles.length ? `; skipped unread: ${skippedFiles.join(', ')}` : ''}`)
   const shim = report.kiroShimLines ? ` (${report.kiroShimLines} from the Kiro shim's own log, which has no rule trace)` : ''
   const version = report.otherVersionLines ? `; ${plural(report.otherVersionLines, 'decision line')} of another version` : ''
   const outside = report.outsidePeriod ? `; outside the period: ${report.outsidePeriod}` : ''
   out.push(`Hook calls read: ${report.hookCalls}; lines skipped: ${report.skippedLines}${shim}${version}${outside}`)
+  // Ties are broken in code-unit order, so the same files always print the same bytes.
   const counts = (record: Record<string, number>) =>
     Object.entries(record)
-      .sort(([a, m], [b, n]) => n - m || a.localeCompare(b))
+      .sort(([a, m], [b, n]) => n - m || (a < b ? -1 : a > b ? 1 : 0))
       .map(([name, n]) => `${name} ${n}`)
       .join(', ')
   if (report.decisionLines) {
     out.push(`Hook calls from decision lines by harness: ${counts(report.harnesses) || 'none'}; by decision: ${counts(report.decisions) || 'none'}`)
-    out.push(`Duplicate decision lines dropped: ${report.duplicateLines}; hook calls decided by a Kiro shim line: ${report.shimDecisions}`)
+    const ignored = report.ignoredShimLines
+      ? `; ${plural(report.ignoredShimLines, 'Kiro shim line')} could not overrule ${report.ignoredShimLines === 1 ? 'its wrapper line' : 'their wrapper lines'} (a late step that says neither timeout nor error)`
+      : ''
+    out.push(`Duplicate decision lines dropped: ${report.duplicateLines}; hook calls decided by a Kiro shim line: ${report.shimDecisions}${ignored}`)
   }
   const floor = [
     ...(report.bareLines ? [`${plural(report.bareLines, 'line')} had no rules (no trace or no line module)`] : []),
@@ -54,9 +60,10 @@ export function judgeReportLines(report: JudgeReport): string[] {
   if (report.debugEntries && report.decisionLines) {
     out.push('Debug entries and decision lines were both read: nothing in a debug entry ties it to its decision line, so a hook call in both is counted twice')
   }
+  const blocked = report.blockedHookCalls ? ` (${report.blockedHookCalls} more ${report.blockedHookCalls === 1 ? 'was' : 'were'} blocked by a timeout or an error)` : ''
   out.push(
     `Hook calls that asked a judge: ${report.judgedHookCalls}; judge calls: ${report.judgeCalls}; ` +
-      `judge hours: ${hours(report.judgeMs)}; hook calls denied: ${report.deniedHookCalls}`,
+      `judge hours: ${hours(report.judgeMs)}; hook calls denied: ${report.deniedHookCalls}${blocked}`,
   )
   if (report.otherNames) out.push(`${plural(report.otherNames, 'name')} not of the allowed form printed as (other)`)
 
