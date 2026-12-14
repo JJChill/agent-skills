@@ -1196,6 +1196,56 @@ test('the next write to the same file after a denial: each outcome', () => {
   assert.deepEqual(nextOf(deny, figure(2, { tool: 'Read' }), figure(3, deniedBy(T))), only(nextRow({ denials: 2, sameRule: 1, none: 1 })), 'a read passed over')
 })
 
+test('"the same rule" is the same task, in repeats and next writes alike, however the rule is wrapped (findings 4 and 10)', () => {
+  const placed = (...rows: ReturnType<typeof repeatRow>[]) => ({ tasks: rows, unplaced: 0 })
+  const only = (...rows: ReturnType<typeof nextRow>[]) => ({ tasks: rows, unplaced: 0 })
+  // One file, one hash: denied by the task, then by a wrapper of it, then by the task again.
+  const wrapped = reportOf(figure(1, deniedBy(T)), figure(2, deniedBy(`kotlinFastPath(${T})`)), figure(3, deniedBy(T)))
+  assert.deepEqual(wrapped.repeatDenials, placed(repeatRow(3, 2, 1)))
+  assert.deepEqual(wrapped.nextWrites, only(nextRow({ denials: 3, sameRule: 2, none: 1 })))
+  // Two rules whose names print as (other) are still two rules.
+  const other = '(other)'
+  const unprinted = reportOf(figure(1, deniedBy('_firstProjectRule')), figure(2, deniedBy('_secondProjectRule')))
+  assert.deepEqual(unprinted.repeatDenials, placed(repeatRow(2, 0, 0, other)))
+  assert.deepEqual(unprinted.nextWrites, only(nextRow({ denials: 2, otherRule: 1, none: 1 }, other)))
+  // The same such rule twice is one rule.
+  const again = reportOf(figure(1, deniedBy('_firstProjectRule')), figure(2, deniedBy('_firstProjectRule')))
+  assert.deepEqual(again.repeatDenials, placed(repeatRow(2, 1, 1, other)))
+  assert.deepEqual(again.nextWrites, only(nextRow({ denials: 2, sameRule: 1, none: 1 }, other)))
+})
+
+test('NotebookEdit and MultiEdit are write tools, and a missing tree is a tree of its own, apart from main (finding 6)', () => {
+  const tools = reportOf(figure(1, { tool: 'NotebookEdit', ...deniedBy(T) }), figure(2, { tool: 'MultiEdit', ...allowedJudged(T) }))
+  assert.deepEqual([tools.judgedWrites.writeTool, tools.judgedWrites.shellCommand], [writeRow(2, 1), writeRow(0, 0)])
+  assert.deepEqual(tools.nextWrites, { tasks: [nextRow({ denials: 1, allowedWriteTool: 1 })], unplaced: 0 })
+  const nextOf = (...lines: string[]) => reportOf(...lines).nextWrites.tasks
+  assert.deepEqual(nextOf(figure(1, { tree: undefined, ...deniedBy(T) }), figure(2)), [nextRow({ denials: 1, none: 1 })], 'no tree, then main')
+  assert.deepEqual(nextOf(figure(1, deniedBy(T)), figure(2, { tree: undefined })), [nextRow({ denials: 1, none: 1 })], 'main, then no tree')
+  assert.deepEqual(nextOf(figure(1, { tree: undefined, ...deniedBy(T) }), figure(2, { tree: undefined })), [nextRow({ denials: 1, allowedWriteTool: 1 })], 'no tree twice')
+})
+
+test('a debug trace with two violations: the last is the denying rule (finding 6)', () => {
+  const deny = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Probity: Drifts.' } }
+  const entry = entryOf([step(T, { kind: 'violation', reason: 'Adds two tests.' }, 5, [judged(T, 5, 'violation', 'Adds two tests.')]), step(F, { kind: 'violation', reason: 'Drifts.' }, 0)], AT, deny)
+  assert.deepEqual(summaryIn('debug', [entry]).denialWeeks, [weekRow('2026-W02', F, { denies: 1, noJudge: 1 })])
+})
+
+test('the class footnote is true for one denial and for many, and for a denying rule whose line has a result but no usable class (finding 9)', () => {
+  const cut = (n: number) => figure(n, { ...deniedBy(T), rules: [], truncated: true })
+  const config = figure(3, deniedBy(T, { kind: 'config' }))
+  assert.deepEqual(reportOf(config).denialWeeks, [weekRow('2026-W02', T, { denies: 1, unsplit: 1 })])
+  assert.ok(judgeReportLines(reportOf(config)).includes('  1 denial is in no class column: its line gives no class for the denying rule'))
+  assert.ok(judgeReportLines(reportOf(cut(1), cut(2), config)).includes('  3 denials are in no class column: their lines give no class for the denying rule'))
+})
+
+test('repeat denials and next writes with only unplaced denials print their heading and footnote and no table (finding 6)', () => {
+  const text = judgeReportLines(reportOf(figure(1, { session: undefined, ...deniedBy(T) })))
+  const after = (heading: string) => text[text.indexOf(heading) + 1]
+  assert.equal(after(NEW_HEADINGS[2]!), '  1 denial had no session or no reason hash and is not counted here')
+  assert.equal(after(NEW_HEADINGS[3]!), '  1 denial named no file or had no session and is not counted here')
+  for (const legend of NEXT_LEGEND) assert.ok(!text.includes(legend), legend)
+})
+
 test('the next write: the same result in any order of lines or files, calls at one time ordered by id, and denials that cannot be placed counted', () => {
   const lines = [
     figure(1, deniedBy(T)),
@@ -1284,28 +1334,37 @@ test('a debug log alone: the three decision-line figures are empty and their sec
   assert.ok(!lines.includes(DECISION_LINES_ONLY))
 })
 
-test('the four sections print in the text report under 100 columns, and each is left out when it has nothing to show', () => {
+/** A task name as long as a real project's longest: every new table must still fit 100 columns with it (finding 1). */
+const LONG = 'withAThirtyTwoCharacterTaskNames'
+const NEXT_LEGEND = [
+  '  tool, shell: allowed by a write tool, by a shell command; none: no later write in the period',
+  '  same rule: denied by the same rule; other rule: denied by another rule; other: another decision',
+]
+
+test('the four sections print in the text report under 100 columns, with a 32-character task in every table, and each is left out when it has nothing to show', () => {
+  assert.equal(LONG.length, 32)
   const lines = [
     figure(1, deniedBy(T)),
     figure(2, deniedBy(T)),
     figure(3, { tool: 'Bash', file: undefined, writes: ['src/A.kt'], ...allowedJudged(T) }),
     figure(4, { file: undefined, session: undefined, ...deniedBy(T, { hash: 'bbbbbbbbbbbb' }) }),
     figure(5, { ...deniedBy(T), rules: [], truncated: true, file: 'src/B.kt' }),
+    figure(6, { file: 'src/L.kt', ...deniedBy(LONG) }),
   ]
   const text = judgeReportLines(reportOf(...lines))
   const at = (heading: string) => text.indexOf(heading)
   for (const heading of [WEEK_HEADING, ...NEW_HEADINGS]) assert.ok(at(heading) > 0, heading)
   assert.ok(at('By ISO week:') < at(WEEK_HEADING), 'after the existing sections')
-  const table = (heading: string) => text.slice(at(heading) + 1, at(heading) + 3).map((line) => line.trim().split(/\s{2,}/))
-  assert.deepEqual(table(WEEK_HEADING), [['week', 'task', 'denies', 'no judge', 'policy', 'infra', 'rule error'], ['2026-W02', T, '4', '0', '3', '0', '0']])
-  assert.deepEqual(table(NEW_HEADINGS[0]!), [['writes', 'judged', 'denied', 'deny rate', 'shim decided'], ['write tool', '2', '2', '100.0%', '0']])
-  assert.deepEqual(table(NEW_HEADINGS[1]!), [['task', 'judged', 'denied', 'deny rate'], [T, '3', '2', '66.7%']])
-  assert.deepEqual(table(NEW_HEADINGS[2]!), [['task', 'denials', 'repeats', 'sessions with a repeat'], [T, '3', '2', '1']])
-  assert.deepEqual(table(NEW_HEADINGS[3]!), [['task', 'denials', 'allowed tool', 'allowed shell', 'same rule', 'other rule', 'other', 'none'], [T, '3', '0', '1', '1', '0', '0', '1']])
+  const table = (heading: string, rows = 2) => text.slice(at(heading) + 1, at(heading) + 1 + rows).map((line) => line.trim().split(/\s{2,}/))
+  assert.deepEqual(table(WEEK_HEADING, 3), [['week', 'task', 'denies', 'no judge', 'policy', 'infra', 'rule error'], ['2026-W02', T, '4', '0', '3', '0', '0'], ['2026-W02', LONG, '1', '0', '1', '0', '0']])
+  assert.deepEqual(table(NEW_HEADINGS[0]!), [['writes', 'judged', 'denied', 'deny rate', 'shim decided'], ['write tool', '3', '3', '100.0%', '0']])
+  assert.deepEqual(table(NEW_HEADINGS[1]!, 3), [['task', 'judged', 'denied', 'deny rate'], [T, '3', '2', '66.7%'], [LONG, '1', '1', '100.0%']])
+  assert.deepEqual(table(NEW_HEADINGS[2]!, 3), [['task', 'denials', 'repeats', 'sessions with a repeat'], [T, '3', '2', '1'], [LONG, '1', '0', '0']])
+  assert.deepEqual(table(NEW_HEADINGS[3]!, 3), [['task', 'denials', 'tool', 'shell', 'same rule', 'other rule', 'other', 'none'], [T, '3', '0', '1', '1', '0', '0', '1'], [LONG, '1', '0', '0', '0', '0', '0', '1']])
   for (const line of [
-    '  1 denial is in no class column: its line names a denying rule it holds no result for',
+    '  1 denial is in no class column: its line gives no class for the denying rule',
     '  1 denial had no session or no reason hash and is not counted here',
-    '  allowed: by a write tool or a shell command; other: any other decision; none: none in the period',
+    ...NEXT_LEGEND,
     '  1 denial named no file or had no session and is not counted here',
   ]) assert.ok(text.includes(line), line)
   // The new sections, at least; the task table was wider before them.
