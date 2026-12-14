@@ -24,7 +24,11 @@ import {
  * environment.
  */
 
-/** What the wrapper knows about a hook call; each value is already checked by the caller. */
+/**
+ * What the wrapper knows about a hook call; each value is already
+ * checked by the caller, except `tree`, `file` and `writes`, which the
+ * line checks itself (see `ordered`).
+ */
 export type LineFacts = {
   id: string
   at: string
@@ -72,10 +76,38 @@ export type DecisionLine = LineFacts & {
   reason?: string
   missing?: string[]
   rules?: RuleLine[]
+  truncated?: true
 }
 
 /** The most reason text a line keeps. */
 export const MAX_REASON_CHARS = 500
+
+/** The most code points a line keeps of `file` or of one `writes` entry, the mark included. */
+export const MAX_PATH_CHARS = 256
+
+/**
+ * What ends a cut path: one code point that reads as "cut short" in any
+ * viewer and needs no JSON escape. A real path may hold it too, so a
+ * line with a cut path also has `truncated: true`.
+ */
+export const CUT_MARK = '\u2026'
+
+/**
+ * `path` cut to at most {@link MAX_PATH_CHARS} code points, its first
+ * ones followed by {@link CUT_MARK}, or unchanged when it fits. Counts
+ * code points, so a surrogate pair is never split. Under
+ * `PROBITY_DECISION_LOG_PATHS=hash` the writer hashes the path as cut,
+ * so two long paths that share their first 255 code points hash alike.
+ */
+export function cutPath(path: string): string {
+  let out = ''
+  let count = 0
+  for (const char of path) {
+    if (++count > MAX_PATH_CHARS) return `${firstChars(out, MAX_PATH_CHARS - 1)}${CUT_MARK}`
+    out += char
+  }
+  return path
+}
 
 type Json = Record<string, unknown>
 const isObject = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -184,11 +216,21 @@ function reasonFields(reason: string, options: LineOptions): Pick<DecisionLine, 
   return fields
 }
 
-/** The line in schema order, with every empty key left out. */
+/**
+ * The line in schema order, with every empty key left out. `tree`,
+ * `file` and `writes` are text the judged agent can choose (a worktree's
+ * folder name, a tool's path), so the tree must pass the report's
+ * `NAME` form and each path is cut ({@link cutPath}); a cut sets
+ * `truncated`.
+ */
 function ordered(facts: LineFacts, rest: Omit<DecisionLine, keyof LineFacts | 'v'>): DecisionLine {
-  const { id, at, harness, session, agent, tree, trees, tool, file, writes, ms } = facts
+  const { id, at, harness, session, agent, trees, tool, ms } = facts
+  const tree = facts.tree === undefined ? undefined : named(facts.tree, NAME)
+  const file = facts.file === undefined ? undefined : cutPath(facts.file)
+  const writes = facts.writes?.map(cutPath)
+  const cut = file !== facts.file || writes?.some((path, i) => path !== facts.writes![i])
   const { decision, by, class: kind, reasonHash, reasonLen, reason, missing, rules } = rest
-  const line = { v: 1, id, at, harness, session, agent, tree, trees, tool, file, writes, decision, by, class: kind, reasonHash, reasonLen, reason, ms, missing, rules }
+  const line = { v: 1, id, at, harness, session, agent, tree, trees, tool, file, writes, decision, by, class: kind, reasonHash, reasonLen, reason, ms, missing, rules, truncated: cut ? true : undefined }
   for (const key of Object.keys(line) as (keyof typeof line)[]) {
     const value = line[key]
     if (value === undefined || (Array.isArray(value) && value.length === 0)) delete line[key]
@@ -217,7 +259,8 @@ export function decisionLine(entry: unknown, answer: string, facts: LineFacts, o
   const steps = trace.filter((step) => step.kind === 'rule-evaluated' || step.kind === 'rule-failed')
   const rules = ruleLines(steps)
   if (reason === null) return ordered(facts, { decision, rules })
-  const last = steps.at(-1)
+  // The engine stops at the first violation, but a trace of several actions can end on a pass.
+  const last = [...steps].reverse().find((step) => step.kind === 'rule-failed' || (isObject(step.result) && step.result.kind === 'violation'))
   const lastResult = isObject(last?.result) ? last.result : {}
   let cause: Pick<DecisionLine, 'by' | 'class'>
   if (trace.some((step) => step.kind === 'parse-failed')) cause = { by: 'probity:payload', class: 'payload' }

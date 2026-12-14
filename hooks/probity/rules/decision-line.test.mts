@@ -3,17 +3,17 @@
 // response), as `probity-claude` gets it, so a change in the trace's
 // shape shows up here and not in a project's log.
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import test from 'node:test'
+import test, { after } from 'node:test'
 
 import type { Agent, Rule, RuleEntry, RuleResult } from '@nizos/probity'
 
 import { CONCURRENT_JUDGE_TASKS, concurrentJudges } from './concurrent-judges.ts'
-import { decisionLine, outcomeLine, type LineFacts } from './decision-line.ts'
+import { CUT_MARK, MAX_PATH_CHARS, cutPath, decisionLine, outcomeLine, type LineFacts } from './decision-line.ts'
 import { withJudgeTasks } from './judge-task.ts'
 import { claudeJudge, judgeChain, kiroJudge, type KiroRun } from './kiro-judge.ts'
 import { anchorEntries } from './scoping.ts'
@@ -55,6 +55,7 @@ const sdkQuery = ({ prompt }: { prompt: string }) =>
     yield { type: 'result', subtype: 'success', result: JSON.stringify(verdict), modelUsage: { 'some-model': { inputTokens: 1 } } }
   })()
 const cwd = mkdtempSync(join(tmpdir(), 'decision-line-'))
+after(() => rmSync(cwd, { recursive: true, force: true }))
 const claude = () => claudeJudge({ query: sdkQuery as never, executable: 'bundled' })
 const JUDGES: Record<string, Agent> = {
   kiro: kiroJudge({ run: kiroRun(), cwd }),
@@ -226,4 +227,47 @@ test('a line with many rules is cut to the cap and stays valid', async () => {
   const line = JSON.parse(text)
   assert.equal(line.truncated, true)
   assert.equal(line.decision, 'allow', 'the cut takes rules first')
+})
+
+// Issue #267, review R1: the judged agent chooses the paths, so each is
+// cut before it can crowd the decision out of the line.
+test('file and each writes entry are cut to 256 code points, the cut marked, and the line says it was cut', () => {
+  const long = `src/${'\u{1F600}'.repeat(400)}`
+  const line = written(outcomeLine({ ...FACTS, file: long, writes: ['src/A.kt', long] }, { decision: 'deny', by: 'probity-claude:config-guard', class: 'config' }))
+  for (const path of [line.file, line.writes[1]]) {
+    assert.equal([...path].length, MAX_PATH_CHARS)
+    assert.ok(path.endsWith(CUT_MARK), path)
+    assert.equal(path, `src/${'\u{1F600}'.repeat(MAX_PATH_CHARS - 5)}${CUT_MARK}`, 'no surrogate pair is split')
+  }
+  assert.equal(line.writes[0], 'src/A.kt')
+  assert.equal(line.truncated, true)
+  assert.deepEqual([line.decision, line.by, line.class], ['deny', 'probity-claude:config-guard', 'config'])
+  const exact = 'p'.repeat(MAX_PATH_CHARS)
+  assert.equal(cutPath(exact), exact)
+  assert.equal(written(decisionLine(null, '', { ...FACTS, file: exact })).truncated, undefined)
+})
+
+test('a 4,000-character file keeps decision, by and class on a rule deny', async () => {
+  const { entry, answer } = await entryOf([{ task: 'enforceTdd', deny: true }])
+  const line = written(decisionLine(entry, answer, { ...FACTS, file: `src/${'a'.repeat(4000)}` }))
+  assert.deepEqual([line.decision, line.by, line.class, line.truncated], ['deny', 'enforceTdd', 'policy', true])
+  assert.equal([...line.file].length, MAX_PATH_CHARS)
+})
+
+test('a tree name outside the report\'s NAME form becomes (other)', () => {
+  assert.equal(written(decisionLine(null, '', { ...FACTS, tree: `wt\n${INPUT_CANARY}` })).tree, '(other)')
+  assert.equal(written(decisionLine(null, '', { ...FACTS, tree: 'w'.repeat(255) })).tree, '(other)')
+  assert.equal(written(decisionLine(null, '', { ...FACTS, tree: 'project-wt' })).tree, 'project-wt')
+})
+
+// Review F1: the engine stops at the first violation, but a trace that
+// covers more than one action can end on a pass.
+test('by comes from the last violation in the trace, not from the last step', () => {
+  const response = JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Probity: denied' } })
+  const trace = [
+    { kind: 'rule-evaluated', rule: 'enforceTdd', durationMs: 2, result: { kind: 'violation', reason: 'denied' } },
+    { kind: 'rule-evaluated', rule: 'enforcePortsBoundary', durationMs: 1, result: { kind: 'pass' } },
+  ]
+  const line = written(decisionLine({ trace }, response, FACTS))
+  assert.deepEqual([line.decision, line.by, line.class], ['deny', 'enforceTdd', 'policy'])
 })
