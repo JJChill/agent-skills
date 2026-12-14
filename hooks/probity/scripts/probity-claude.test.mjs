@@ -5,6 +5,7 @@
 // work.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -13,7 +14,13 @@ import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { PROBITY_MAX_TRANSCRIPT_BYTES, activeConfig, afterState, debugArgs, isInstallCommand, landedInput, preparePayload, probityDirectory, subagentTranscript, targetsConfig, transcriptTail, withoutRequestBlobs } from './probity-claude.mjs'
+import { logFileName, repositoryKey } from './decision-log.mjs'
 import { landedWithin } from '../rules/landing.ts'
+
+// Every wrapper run here inherits this, so none reaches the user's own
+// decision log; a test that wants a line names a temp log instead.
+process.env.PROBITY_DECISION_LOG = 'off'
+delete process.env.PROBITY_DEBUG
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const WRAPPER = join(HERE, 'probity-claude.mjs')
@@ -712,9 +719,9 @@ const reasonOf = (stdout) => {
   }
 }
 
-function runHook(dir, { env = hookEnv(), payload = {} } = {}) {
+function runHook(dir, { env = hookEnv(), payload = {}, args = [] } = {}) {
   const started = Date.now()
-  const res = spawnSync(process.execPath, [WRAPPER], {
+  const res = spawnSync(process.execPath, [WRAPPER, ...args], {
     cwd: dir,
     env,
     encoding: 'utf8',
@@ -1498,4 +1505,255 @@ test('a deny printed by a child that then hangs is reported as a timeout (#289)'
   const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
   assert.equal(res.status, 0, res.stderr)
   assert.match(res.reason ?? '', /^Probity: Probity took longer than 2 seconds/)
+})
+
+// Issue #267: the wrapper writes one decision line per hook call, from
+// a private --debug file, through a child it does not wait for.
+
+/** A temp decision log and temp dir for a wrapper run, and the run's environment with them. */
+function logSetup(t) {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'probity-claude-log-')))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const scratch = join(base, 'tmp')
+  mkdirSync(scratch)
+  const log = join(base, 'decisions.jsonl')
+  return { base, log, scratch, env: (extra = {}) => hookEnv({ PROBITY_DECISION_LOG: log, TMPDIR: scratch, ...extra }) }
+}
+
+const hookId = () => randomBytes(8).toString('hex')
+const fileLines = (file) =>
+  existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []
+
+/** The lines in `file` with `id`, once there are `count`; fails after a hard deadline. */
+async function linesWith(file, id, count = 1) {
+  const found = () => fileLines(file).filter((line) => line.id === id)
+  assert.ok(await waitFor(() => found().length >= count, 15_000), `no line ${id} in ${file}: ${existsSync(file) ? readFileSync(file, 'utf8') : 'no file'}`)
+  return found()
+}
+
+/** A rule that denies and says whether Probity was given --debug. */
+const ARGV_RULE = "return { kind: 'violation', reason: 'debug=' + process.argv.includes('--debug') }"
+
+test('one decision line per call, from a private --debug file that is gone afterwards (#267)', async (t) => {
+  const dir = ruleProject(t, ARGV_RULE)
+  const { log, scratch, env } = logSetup(t)
+  const ids = [hookId(), hookId()]
+  for (const id of ids) {
+    const res = runHook(dir, { env: env({ PROBITY_HOOK_ID: id }) })
+    assert.equal(res.status, 0, res.stderr)
+    assert.equal(res.reason, 'Probity: debug=true')
+  }
+  for (const id of ids) {
+    const [line, ...more] = await linesWith(log, id)
+    assert.deepEqual(more, [])
+    assert.deepEqual(
+      [line.v, line.harness, line.session, line.tree, line.tool, line.decision, line.by, line.class],
+      [1, 'claude-code', 's', 'main', 'Bash', 'deny', 'probe', 'policy'],
+    )
+    assert.deepEqual(line.rules.map((rule) => [rule.rule, rule.kind]), [['probe', 'violation']])
+    assert.ok(Number.isInteger(line.ms) && line.ms > 0)
+    assert.equal('reason' in line, false)
+  }
+  assert.deepEqual(readdirSync(scratch).filter((name) => name.startsWith('probity-claude')), [], 'no private --debug directory is left')
+  const ids2 = fileLines(log).map((line) => line.id)
+  assert.equal(ids2.length, new Set(ids2).size)
+})
+
+test('the line names the file relative to its tree, never the content (#267)', async (t) => {
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const { log, env } = logSetup(t)
+  const id = hookId()
+  const res = runHook(dir, { env: env({ PROBITY_HOOK_ID: id }), payload: { tool_name: 'Write', tool_input: { file_path: join(dir, 'src', 'A.kt'), content: 'CANARY-CONTENT' } } })
+  assert.equal(res.status, 0, res.stderr)
+  const [line] = await linesWith(log, id)
+  assert.deepEqual([line.tool, line.file, line.decision], ['Write', join('src', 'A.kt'), 'allow'])
+  assert.ok(!readFileSync(log, 'utf8').includes('CANARY'))
+})
+
+test('a user --debug log gets the full entry, and so does PROBITY_DEBUG, the flag winning (#267)', async (t) => {
+  const dir = ruleProject(t, "return { kind: 'violation', reason: 'judged' }")
+  const { log, env } = logSetup(t)
+  const id = hookId()
+  const flagged = runHook(dir, { env: env({ PROBITY_HOOK_ID: id, PROBITY_DEBUG: 'from-env.jsonl' }), args: ['--debug', 'from-flag.jsonl'] })
+  assert.equal(flagged.reason, 'Probity: judged')
+  const [entry] = fileLines(join(dir, 'from-flag.jsonl'))
+  assert.equal(entry.request.tool_input.command, 'ls')
+  assert.equal(entry.trace[0].rule, 'probe')
+  assert.equal(existsSync(join(dir, 'from-env.jsonl')), false)
+  await linesWith(log, id)
+  // With the decision log off, PROBITY_DEBUG alone still gets the entry.
+  const viaEnv = runHook(dir, { env: hookEnv({ PROBITY_DECISION_LOG: 'off', PROBITY_DEBUG: join(dir, 'from-env.jsonl') }) })
+  assert.equal(viaEnv.reason, 'Probity: judged')
+  assert.equal(fileLines(join(dir, 'from-env.jsonl')).length, 1)
+})
+
+test('two --debug flags: the first is the user log, none is left for Probity, and the line is written (#267)', async (t) => {
+  const dir = ruleProject(t, "return { kind: 'violation', reason: 'judged' }")
+  const { log, env } = logSetup(t)
+  const id = hookId()
+  const res = runHook(dir, { env: env({ PROBITY_HOOK_ID: id }), args: ['--debug', 'a.jsonl', '--debug', 'b.jsonl'] })
+  assert.equal(res.reason, 'Probity: judged')
+  assert.equal(fileLines(join(dir, 'a.jsonl')).length, 1)
+  assert.equal(existsSync(join(dir, 'b.jsonl')), false)
+  const [line] = await linesWith(log, id)
+  assert.deepEqual(line.missing, undefined)
+  assert.equal(line.by, 'probe')
+})
+
+test('an existing 0644 debug log still gets its entry; a symlink or a FIFO there is refused without delaying the verdict (#267)', { skip: !POSIX }, (t) => {
+  const dir = ruleProject(t, "return { kind: 'violation', reason: 'judged' }")
+  const open = join(dir, 'open.jsonl')
+  writeFileSync(open, '')
+  chmodSync(open, 0o644)
+  assert.equal(runHook(dir, { args: ['--debug', open] }).reason, 'Probity: judged')
+  assert.equal(fileLines(open).length, 1)
+  const target = join(dir, 'target.jsonl')
+  writeFileSync(target, '')
+  symlinkSync(target, join(dir, 'link.jsonl'))
+  const linked = runHook(dir, { args: ['--debug', 'link.jsonl'] })
+  assert.equal(linked.reason, 'Probity: judged')
+  assert.equal(readFileSync(target, 'utf8'), '')
+  assert.match(linked.stderr, /^probity-claude: the debug log .*link\.jsonl was not written: open failed: ELOOP\n$/)
+  execFileSync('mkfifo', [join(dir, 'fifo.jsonl')])
+  const fifo = runHook(dir, { args: ['--debug', 'fifo.jsonl'] })
+  assert.equal(fifo.reason, 'Probity: judged')
+  assert.ok(fifo.ms < 10_000, `took ${fifo.ms} ms`)
+  assert.match(fifo.stderr, /fifo\.jsonl was not written: /)
+})
+
+test('with the log off and no debug log, Probity gets no --debug, and the suite never reaches the default location (#267)', async (t) => {
+  // hookEnv() is this suite's environment: the top of the file turns the log off.
+  const dir = ruleProject(t, ARGV_RULE)
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'probity-claude-home-')))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const env = hookEnv({ HOME: home })
+  delete env.XDG_STATE_HOME
+  const res = runHook(dir, { env })
+  assert.equal(res.reason, 'Probity: debug=false')
+  assert.deepEqual(readdirSync(home), [])
+})
+
+test('with no setting, the line lands in the per-user state directory under HOME (#267)', async (t) => {
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'probity-claude-home-')))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const env = hookEnv({ HOME: home, PROBITY_HOOK_ID: hookId() })
+  delete env.PROBITY_DECISION_LOG
+  delete env.XDG_STATE_HOME
+  assert.equal(runHook(dir, { env }).status, 0)
+  const file = join(home, '.local', 'state', 'probity', 'decisions', repositoryKey(dir), logFileName(new Date()))
+  const [line] = await linesWith(file, env.PROBITY_HOOK_ID)
+  assert.equal(line.decision, 'allow')
+})
+
+test('under PROBITY_HARNESS=kiro the reason text is kept to 500 characters, and REASONS=0 removes it (#267)', async (t) => {
+  const dir = ruleProject(t, "return { kind: 'violation', reason: 'r'.repeat(600) }")
+  const { log, env } = logSetup(t)
+  const kept = hookId()
+  runHook(dir, { env: env({ PROBITY_HOOK_ID: kept, PROBITY_HARNESS: 'kiro' }) })
+  const [line] = await linesWith(log, kept)
+  assert.equal(line.harness, 'kiro')
+  assert.equal(line.reason, `Probity: ${'r'.repeat(491)}`)
+  assert.equal(line.reasonLen, 609)
+  const none = hookId()
+  runHook(dir, { env: env({ PROBITY_HOOK_ID: none, PROBITY_HARNESS: 'kiro', PROBITY_DECISION_LOG_REASONS: '0' }) })
+  const [bare] = await linesWith(log, none)
+  assert.equal('reason' in bare, false)
+  const claude = hookId()
+  runHook(dir, { env: env({ PROBITY_HOOK_ID: claude }) })
+  assert.equal('reason' in (await linesWith(log, claude))[0], false)
+})
+
+test('a Bash call that writes into a second tree gives one line, with trees and the writes (#267)', { skip: !POSIX }, async (t) => {
+  const { project, sibling } = siblingLayout(t, { siblingConfig: "export default { rules: [function sib() { return { kind: 'violation', reason: 'sib' } }] }\n" })
+  writeFileSync(join(project, 'probity.config.ts'), ALLOW_ALL_CONFIG)
+  symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
+  const { log, env } = logSetup(t)
+  const id = hookId()
+  const res = runHook(project, { env: env({ PROBITY_HOOK_ID: id }), payload: { tool_input: { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` } } })
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.reason, 'Probity: sib')
+  const [line, ...more] = await linesWith(log, id)
+  assert.deepEqual(more, [])
+  // The sibling's run answered, so the line names its tree and rule.
+  assert.deepEqual([line.trees, line.writes, line.tree, line.by], [2, [join('src', 'A.kt')], 'project-wt', 'sib'], JSON.stringify(line))
+})
+
+test('a run whose private entry is missing keeps its verdict, and its line says the trace is missing (#267)', async (t) => {
+  // A directory at the --debug path makes Probity's own append fail, so no entry is written.
+  const dir = ruleProject(t, "const { mkdirSync } = await import('node:fs'); mkdirSync(process.argv[process.argv.indexOf('--debug') + 1]); return { kind: 'violation', reason: 'judged' }")
+  const { log, env } = logSetup(t)
+  const id = hookId()
+  const res = runHook(dir, { env: env({ PROBITY_HOOK_ID: id }) })
+  assert.equal(res.reason, 'Probity: judged')
+  const [line] = await linesWith(log, id)
+  assert.deepEqual([line.decision, line.class, line.missing, line.rules], ['deny', 'policy', ['trace'], undefined])
+})
+
+/** Runs one outcome and returns its line. */
+async function outcomeOf(t, dir, options = {}) {
+  const { log, env } = logSetup(t)
+  const id = hookId()
+  const res = runHook(dir, { ...options, env: env({ PROBITY_HOOK_ID: id, ...options.env }) })
+  const [line] = await linesWith(log, id)
+  return { res, line }
+}
+
+test('the outcomes the wrapper decides itself each write a line with a fixed by and class (#267)', { skip: !POSIX || process.getuid?.() === 0 }, async (t) => {
+  const check = (line, decision, by, kind) => {
+    assert.deepEqual([line.decision, line.by, line.class, line.rules], [decision, by, kind, undefined], JSON.stringify(line))
+  }
+  const dir = ruleProject(t, "return { kind: 'pass' }")
+  const config = join(dir, 'probity.config.mjs')
+  const write = (content) => ({ tool_name: 'Write', tool_input: { file_path: config, content } })
+
+  check((await outcomeOf(t, dir, { payload: write("throw new Error('no')\n") })).line, 'deny', 'probity-claude:config-guard', 'config')
+  const slow = 'await new Promise((done) => setTimeout(done, 1000))\nexport default { rules: [] }\n'
+  check((await outcomeOf(t, dir, { env: { PROBITY_HOOK_DEADLINE_MS: String(Date.now() + 400) }, payload: write(slow) })).line, 'timeout', 'probity-claude:deadline', 'timeout')
+  check((await outcomeOf(t, dir, { payload: write('await new Promise(() => {})\nexport default { rules: [] }\n') })).line, 'error', 'probity-claude:exit', 'infra')
+  const forever = 'setInterval(() => {}, 1000)\nawait new Promise(() => {})\nexport default { rules: [] }\n'
+  check((await outcomeOf(t, dir, { env: { PROBITY_CLAUDE_TIMEOUT_S: '2' }, payload: write(forever) })).line, 'timeout', 'probity-claude:backstop', 'timeout')
+  const transcript = join(dir, 'huge.jsonl')
+  writeFileSync(transcript, '')
+  truncateSync(transcript, PROBITY_MAX_TRANSCRIPT_BYTES + 1)
+  chmodSync(transcript, 0o000)
+  check((await outcomeOf(t, dir, { payload: { transcript_path: transcript } })).line, 'error', 'probity-claude:error', 'infra')
+
+  writeFileSync(config, "throw new Error('broken')\n")
+  const broken = await outcomeOf(t, dir, { payload: write('export default { rules: [] }\n') })
+  assert.equal(broken.res.stdout, '')
+  check(broken.line, 'allow', 'probity-claude:config-broken', 'config')
+
+  check((await outcomeOf(t, ruleProject(t, 'record(process.pid); await sleep()'), { env: { PROBITY_CLAUDE_TIMEOUT_S: '2' } })).line, 'timeout', 'probity-claude:timeout', 'timeout')
+  check((await outcomeOf(t, ruleProject(t, 'process.abort()'))).line, 'error', 'probity-claude:no-answer', 'infra')
+
+  const bare = realpathSync(mkdtempSync(join(tmpdir(), 'probity-claude-bare-')))
+  t.after(() => rmSync(bare, { recursive: true, force: true }))
+  const missing = await outcomeOf(t, bare)
+  assert.equal(missing.res.status, 2)
+  check(missing.line, 'error', 'probity-claude:no-probity', 'infra')
+})
+
+test('handOff returns at once, under a $(...) reader, while the writer is still busy (#267)', { skip: !POSIX }, async (t) => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), 'probity-claude-handoff-')))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const out = join(base, 'out.jsonl')
+  const writer = join(base, 'slow-writer.mjs')
+  writeFileSync(writer, `import { appendFileSync } from 'node:fs'
+const chunks = []
+for await (const chunk of process.stdin) chunks.push(chunk)
+await new Promise((done) => setTimeout(done, 5000))
+appendFileSync(${JSON.stringify(out)}, Buffer.concat(chunks))
+`)
+  const parent = join(base, 'parent.mjs')
+  writeFileSync(parent, `import { handOff } from ${JSON.stringify(pathToFileURL(WRAPPER).href)}
+handOff('{"id":"handed"}\\n', ${JSON.stringify(base)}, process.env, ${JSON.stringify(writer)})
+`)
+  const started = Date.now()
+  const res = spawnSync('bash', ['-c', `out=$("${process.execPath}" "${parent}"); echo "[$out]"`], { encoding: 'utf8', timeout: 15_000 })
+  const ms = Date.now() - started
+  assert.equal(res.stdout, '[]\n', res.stderr)
+  assert.ok(ms < 2000, `the reader waited ${ms} ms`)
+  assert.equal(existsSync(out), false)
+  assert.ok(await waitFor(() => existsSync(out) && readFileSync(out, 'utf8') === '{"id":"handed"}\n', 15_000), 'the writer never wrote')
 })
