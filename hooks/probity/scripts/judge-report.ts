@@ -116,7 +116,8 @@ function sourceOf(path: string): Source {
 
 const typed = paths.length > 0
 const sources = typed ? paths.map(sourceOf) : [defaultSource()]
-const report = judgeReport({ since, until })
+// With no path, only this repository's decision log is read, which holds no debug entry.
+const report = judgeReport({ since, until, decisionLogOnly: !typed })
 
 // Line by line: a debug log carries every payload and reaches hundreds of megabytes.
 try {

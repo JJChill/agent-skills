@@ -688,3 +688,14 @@ test('the script fails with one line when the appender module is missing from th
   assert.equal(res.status, 1)
   assert.deepEqual(stderrLines(res), ['probity-judge-report: cannot load scripts/decision-log.mjs from this package: ERR_MODULE_NOT_FOUND'])
 })
+
+test('with no path, a line over the cap that does not begin like a decision line is counted as skipped (finding 26)', (t) => {
+  const home = temp(t, 'judge-report-long-')
+  const project = join(home, 'p')
+  mkdirSync(project)
+  const folder = join(home, '.local', 'state', 'probity', 'decisions', repositoryKey(project))
+  mkdirSync(folder, { recursive: true })
+  writeFileSync(join(folder, '2026-01.jsonl'), `${allowLine('2026-01-05T10:00:00.000Z', ids(1))}\n [${'1,'.repeat(5_000)}1]\n`)
+  const summary = json(run(['--json'], { env: { HOME: home, XDG_STATE_HOME: undefined, PROBITY_DECISION_LOG: undefined }, cwd: project }))
+  assert.deepEqual([summary.hookCalls, summary.skippedLines, summary.decisionLines], [1, 1, 1])
+})

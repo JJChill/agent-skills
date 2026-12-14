@@ -152,6 +152,13 @@ export type JudgeReport = {
  * file), kept in memory only and never printed. Every value is checked
  * and bounded when read, so a call costs at most a few kilobytes
  * whatever its lines held.
+ *
+ * `rule` is the rule name as the line's `by` has it, a wrapper chain
+ * such as `kotlinFastPath(enforceTdd)`, while `judgedTasks` holds task
+ * names, so joining the two needs `taskOf(rule)`. `calls()` yields only
+ * the calls inside the period, so a figure that looks at the next call
+ * after one near the period's end sees none, and it yields nothing for
+ * debug entries.
  */
 export type DecisionCall = {
   at: number
@@ -355,7 +362,13 @@ function settle({ wrapper, wrapperOutside, shim }: CallLines, outside: (at: numb
   return done({ ...kept, decision: shim.decision, ...(shim.class !== undefined && { class: shim.class }), by: shim.by }, true, false, false)
 }
 
-export function judgeReport({ since, until }: { since?: number; until?: number } = {}) {
+/**
+ * `decisionLogOnly`: every file read is a decision log, which holds no
+ * debug entry, so any line over the cap is skipped unparsed, whatever
+ * it begins with. Without it, only a long line that begins like a
+ * decision line is; a debug entry may be any size.
+ */
+export function judgeReport({ since, until, decisionLogOnly = false }: { since?: number; until?: number; decisionLogOnly?: boolean } = {}) {
   let from = Infinity
   let to = -Infinity
   const totals = {
@@ -659,7 +672,7 @@ export function judgeReport({ since, until }: { since?: number; until?: number }
     add(line: string): void {
       if (!line.trim()) return
       // Probity writes no longer line, so a long one that begins like a decision line was planted: it is not even parsed.
-      if (line.startsWith(LINE_START) && (line.length > LINE_BYTES || Buffer.byteLength(line) > LINE_BYTES)) {
+      if ((decisionLogOnly || line.startsWith(LINE_START)) && (line.length > LINE_BYTES || Buffer.byteLength(line) > LINE_BYTES)) {
         totals.skippedLines++
         return
       }
