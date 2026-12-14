@@ -166,8 +166,9 @@ function figureLines(report: JudgeReport): string[] {
           next.tasks.map((n) => [n.task, n.denials, n.allowedWriteTool, n.allowedShell, n.sameRule, n.otherRule, n.otherDecision, n.none]),
         ),
       )
-      out.push('  tool, shell: allowed by a write tool, by a shell command; none: no later write in the period')
-      out.push('  same rule: denied by the same rule; other rule: denied by another rule; other: another decision')
+      out.push('  tool, shell: an allowed write, made by a write tool or by a shell command')
+      out.push('  same rule: denied by the same task, however wrapped; other rule: denied by another')
+      out.push('  other: another decision; none: no later write in the period')
     }
     if (next.unplaced) out.push(`  ${plural(next.unplaced, 'denial')} named no file or had no session and ${are(next.unplaced)} not counted here`)
   }

@@ -1356,8 +1356,9 @@ test('a debug log alone: the three decision-line figures are empty and their sec
 /** A task name as long as a real project's longest: every new table must still fit 100 columns with it (finding 1). */
 const LONG = 'withAThirtyTwoCharacterTaskNames'
 const NEXT_LEGEND = [
-  '  tool, shell: allowed by a write tool, by a shell command; none: no later write in the period',
-  '  same rule: denied by the same rule; other rule: denied by another rule; other: another decision',
+  '  tool, shell: an allowed write, made by a write tool or by a shell command',
+  '  same rule: denied by the same task, however wrapped; other rule: denied by another',
+  '  other: another decision; none: no later write in the period',
 ]
 
 test('the four sections print in the text report under 100 columns, with a 32-character task in every table, and each is left out when it has nothing to show', () => {
