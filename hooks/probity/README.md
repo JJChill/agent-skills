@@ -74,7 +74,7 @@ These examples show only the preset call. The shipped templates also use
 `ai: claudeJudge({ model: 'claude-opus-5-5' })`, and add the review record
 gate (`requireReviewRecord(review)` with a `review` export), so start from
 a template. The settings a project should add beyond the template (the
-hook's `--debug` log, `"onFailure": "block"`, the CI jobs, `AGENTS.md`)
+hook's debug log (`--debug`, or `PROBITY_DEBUG` under Kiro), `"onFailure": "block"`, the CI jobs, `AGENTS.md`)
 are listed under "Recommended settings" in the repository README's Quick
 Start, Part 2.
 
@@ -90,8 +90,10 @@ classic Kotlin preset has only the write-time `Covers:` gate.
   (`cd "$CLAUDE_PROJECT_DIR" && ./node_modules/.bin/probity-claude`). It
   runs Probity with sub-agent transcripts, worktree configs and a guard on
   config edits, and denies the call when Probity crashes or runs past its
-  deadline ([docs/claude-code-hook.md](docs/claude-code-hook.md)). The
-  Kiro shim runs it too.
+  deadline ([docs/claude-code-hook.md](docs/claude-code-hook.md)). It
+  writes Probity's debug log when given `--debug <path>` or
+  `PROBITY_DEBUG=<path>`, and one line per call to the decision log
+  ([options](docs/options.md#decision-log)). The Kiro shim runs it too.
 - `npx probity-scope-report [--config probity.config.ts] [--root .] [--strict]`
   — dry-runs your config's `{ files, rules }` blocks against your real repo
   and reports dead scopes (globs matching zero files) and suspicious claims

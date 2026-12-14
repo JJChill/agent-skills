@@ -64,7 +64,7 @@ If the config builds on the Kotlin or KMP preset and the installed CHANGELOG des
 
 ## 5. Refresh the Kiro shim
 
-If .kiro/hooks/probity-kiro.sh exists, this project also runs Kiro. Compare each file in node_modules/@jjchill/probity-rules/kiro/ against its copy in .kiro/hooks/ (sha256 both sides). Re-copy any that changed, and chmod +x the scripts. These are vendored files nobody hand-edits, apart from the debug flag below. If the project's probity-kiro.sh adds `--debug <path>` after `--agent claude-code` on the line that runs Probity, put the flag back on that line in the refreshed copy, and say so in the report. Skip this refresh if there's no .kiro/hooks/ directory; the agent check below runs either way.
+If .kiro/hooks/probity-kiro.sh exists, this project also runs Kiro. Compare each file in node_modules/@jjchill/probity-rules/kiro/ against its copy in .kiro/hooks/ (sha256 both sides). Re-copy any that changed, and chmod +x the scripts. These are vendored files nobody hand-edits. Older setup docs asked projects to add `--debug <path>` after `--agent claude-code` on the line of probity-kiro.sh that runs Probity. If the project's copy carries that flag, don't put it back on the refreshed copy, and don't replace that copy yet: propose moving the path to `PROBITY_DEBUG=<path>` in front of the probity-kiro.sh hook commands in the project's Kiro agent files (docs/kiro-setup.md, "The debug log"), then replacing the shim with the package's. Apply neither without the user's yes, and say in the report which was done. Skip this refresh if there's no .kiro/hooks/ directory; the agent check below runs either way.
 
 Whether or not .kiro/hooks/ exists, if .kiro/agents/ exists, check the Kiro agents that use this framework: those that list a skill:// resource or whose hooks run probity-kiro.sh or skill-activation-forced-eval.sh. Warn about each one that can't load this framework's skills. Change agent files only with the user's approval.
 
@@ -104,7 +104,8 @@ Tell the user:
 - Changelog highlights between those versions
 - Config edits made, or proposed and declined (with reasons)
 - Which Kiro files were refreshed, if any
-- Whether the hook command runs probity-claude with `"onFailure": "block"` and a `--debug` log kept out of git
+- Whether the hook command runs probity-claude with `"onFailure": "block"` and a debug log kept out of git (`--debug <path>`, or `PROBITY_DEBUG=<path>` on the Kiro hook commands)
+- What `node node_modules/@jjchill/probity-rules/scripts/decision-log-writer.mjs --check` printed: where the decision log goes, or that it is off, and any remedy it gave
 - Whether the agent-skills block in AGENTS.md was added, refreshed or already current, and whether CLAUDE.md imports it
 - The scope-report result
 
