@@ -44,6 +44,17 @@
 - **Migration:** none. The record grammar, the gate and `probity-review-record` are unchanged. A project whose `review` export puts `code-reviewer` in `always` will see more records with it skipped, which records what actually happened. A route with `skip: 'never'`, a route whose skip keys don't fit, such as the templates' design route, or a `Review-obligation:` still needs a reviewer that ran. Run `/probity-update` to refresh the agent-skills block in `AGENTS.md`.
 
 
+**The judge report counts denials per week, judged writes, repeats and the next write after a denial** ([#267](https://github.com/JJChill/agent-skills/issues/267)). The report gave judge time and denies per rule over the whole period, so it could not say whether a rule's denials fell after a change, how often a judged write was denied, whether the agent hit the same denial again, or what it did next.
+
+- **Before:** denies per rule for the period, and per week only for rules that ask no judge.
+- **Now:** four sections at the end of the report, each with its own `--json` key, and each left out of the text when it has nothing to show:
+  - `denialWeeks`: per ISO week and task, the hook calls that rule denied, split into no judge, policy, infra and rule error. It comes from debug entries and decision lines alike.
+  - `judgedWrites`: writes for which a rule asked a judge, by write tool and by shell command, how many were denied and the deny rate, overall and per task. A call a Kiro shim line decided is counted apart, never as denied.
+  - `repeatDenials`: per task, denials that repeat an earlier one with the same reason hash for the same harness, session and agent, and how many sessions had one.
+  - `nextWrites`: per task, what the next write to a denied file did in the same session and tree, by any agent: allowed by a write tool or a shell command, denied by the same rule or another, another decision, or no later write in the period.
+  - The last three need sessions and files, so they come from decision lines only, and the report says so when debug entries were read. They print counts and checked names only. [docs/options.md](docs/options.md#denials-repeats-and-next-writes) defines each column and says how the weekly table differs from the task and week tables.
+- **Migration:** none. The existing figures and their order are unchanged, and the JSON gains four keys. A report of a debug log alone gains one header line, saying the last three sections come from decision lines only, and the weekly denials section.
+
 **The judge report reads the decision log** ([#267](https://github.com/JJChill/agent-skills/issues/267)). `probity-judge-report` read only Probity's debug log, which holds the code being written, so most projects keep it off and the report had nothing to read. The decision log is on by default, holds no code, and covers Claude Code and Kiro, but nothing read it.
 
 - **Before:** the report took exactly one debug log. A second path and a folder were refused, and a FIFO given as the path made the report wait for ever.
