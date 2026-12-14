@@ -13,7 +13,7 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { PROBITY_MAX_TRANSCRIPT_BYTES, activeConfig, afterState, debugArgs, isInstallCommand, landedInput, preparePayload, probityDirectory, subagentTranscript, targetsConfig, transcriptTail, withoutRequestBlobs } from './probity-claude.mjs'
+import { PROBITY_MAX_TRANSCRIPT_BYTES, activeConfig, afterState, isInstallCommand, landedInput, preparePayload, probityDirectory, subagentTranscript, targetsConfig, transcriptTail, withoutRequestBlobs } from './probity-claude.mjs'
 import { logFileName, repositoryKey } from './decision-log.mjs'
 import { landedWithin } from '../rules/landing.ts'
 
@@ -290,12 +290,6 @@ test('probityDirectory keeps the project for main-checkout work, outside paths, 
   assert.equal(probityDirectory({}, root), null)
   const bare = nestedLayout(t, { worktreeConfig: false })
   assert.equal(probityDirectory(edit(join(bare.worktree, 'cli/src/A.kt')), bare.root), null)
-})
-
-test('debugArgs keeps a relative --debug log path in the project directory', () => {
-  assert.deepEqual(debugArgs(['--debug', 'log.jsonl', '--agent', 'claude-code'], '/proj'), ['--debug', '/proj/log.jsonl', '--agent', 'claude-code'])
-  assert.deepEqual(debugArgs(['--debug', '/abs/log.jsonl'], '/proj'), ['--debug', '/abs/log.jsonl'])
-  assert.deepEqual(debugArgs(['--agent', 'claude-code'], '/proj'), ['--agent', 'claude-code'])
 })
 
 test('end to end: an edit in a nested git worktree is judged by that worktree\'s config', (t) => {
@@ -1916,6 +1910,40 @@ test('--debug a --debug: the later bare flag is dropped, so the call runs as it 
   assert.equal(first.status, 2)
   assert.match(first.stderr, /--debug is missing its path/)
 })
+
+// Issue #267, second review R1: after a --debug, origin/main took the
+// next word as its path whatever it started with, so `--debug --agent
+// claude-code` was judged as usual and the entry went to a file named
+// `--agent`. Each row is origin/main's status, verdict and the files its
+// Probity wrote in the project, as the review recorded them; the wrapper
+// must match it with the log on and off.
+const DEBUG_FORMS = [
+  [['--debug'], 2, null, []],
+  [['--debug', ''], 0, 'Probity: judged', []],
+  [['--debug', '', '--debug', 'b.jsonl'], 0, 'Probity: judged', []],
+  [['--debug', 'a.jsonl', '--debug', 'b.jsonl', '--debug'], 0, 'Probity: judged', ['a.jsonl']],
+  [['--debug', '-x'], 0, 'Probity: judged', ['-x']],
+  [['--debug', '--agent', 'claude-code'], 0, 'Probity: judged', ['--agent']],
+  [['--debug', '--agent', 'kiro'], 0, 'Probity: judged', ['--agent']],
+  [['--debug', '--debug', 'b.jsonl'], 0, 'Probity: judged', ['--debug']],
+]
+for (const [args, status, reason, made] of DEBUG_FORMS) {
+  test(`${args.map((arg) => JSON.stringify(arg)).join(' ')}: the status, verdict and debug log origin/main gave, log on and off (#267)`, async (t) => {
+    for (const on of [true, false]) {
+      const dir = ruleProject(t, "return { kind: 'violation', reason: 'judged' }")
+      const before = new Set(readdirSync(dir))
+      const { log, env } = logSetup(t)
+      const id = hookId()
+      const res = runHook(dir, { env: env({ PROBITY_HOOK_ID: id, ...(!on && { PROBITY_DECISION_LOG: 'off' }) }), args })
+      const where = `${args.join(' ')}, log ${on ? 'on' : 'off'}`
+      assert.equal(res.status, status, `${where}: ${res.stderr}`)
+      assert.equal(res.reason, reason, `${where}: ${res.stdout}`)
+      assert.deepEqual(readdirSync(dir).filter((name) => !before.has(name)).sort(), made, where)
+      for (const name of made) assert.equal(fileLines(join(dir, name)).length, 1, `${where}: ${name}`)
+      if (on) assert.equal((await linesWith(log, id))[0].decision, status === 0 ? 'deny' : 'error', where)
+    }
+  })
+}
 
 test('an empty --debug value or PROBITY_DEBUG means no user log, and says nothing on stderr (#267)', (t) => {
   const dir = ruleProject(t, "return { kind: 'violation', reason: 'judged' }")
