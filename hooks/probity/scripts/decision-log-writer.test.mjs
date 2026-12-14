@@ -63,6 +63,29 @@ test('hashed paths: the same path hashes the same twice, two paths differ, and n
   assert.equal(readFileSync(join(log, KEY_NAME)).length, 32)
 })
 
+// PR 3, review O2: hashing keeps the schema order, `rules`, `kiro` and
+// `truncated` last, with or without a key.
+test('hashed paths keep every key in schema order: rules, then kiro, then truncated last (#267)', (t) => {
+  const home = temp(t)
+  const log = join(home, 'log')
+  const env = { HOME: home, PROBITY_DECISION_LOG: log, PROBITY_DECISION_LOG_PATHS: 'hash' }
+  const full = { ...LINE, tool: 'Bash', writes: ['a.txt'], missing: ['trace'], rules: [{ rule: 'probe', kind: 'pass', ms: 1 }], kiro: { stages: { input: 3 } }, truncated: true }
+  write(home, full, env)
+  const [hashed] = lines(join(log, logFileName(new Date())))
+  assert.deepEqual(Object.keys(hashed), Object.keys(full))
+  assert.match(hashed.file, /^[0-9a-f]{16}$/)
+  // Without a key the paths go and `missing` gets `paths`, in its own place.
+  const keyless = join(home, 'keyless')
+  mkdirSync(keyless, { mode: 0o700 })
+  mkdirSync(join(keyless, KEY_NAME))
+  const noKey = { HOME: home, PROBITY_DECISION_LOG: keyless, PROBITY_DECISION_LOG_PATHS: 'hash' }
+  const { missing, ...withoutMissing } = full
+  write(home, withoutMissing, noKey)
+  const [dropped] = lines(join(keyless, logFileName(new Date())))
+  assert.deepEqual(Object.keys(dropped), ['v', 'id', 'at', 'harness', 'tool', 'decision', 'ms', 'missing', 'rules', 'kiro', 'truncated'])
+  assert.deepEqual(dropped.missing, ['paths'])
+})
+
 test('hashed paths with a key that cannot be read: the paths are dropped, never written in plain', (t) => {
   const home = temp(t)
   const log = join(home, 'log')

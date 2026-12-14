@@ -739,6 +739,8 @@ function fromKiroShim(env) {
 const KIRO_STAGES_CHARS = 4096
 const KIRO_STAGES_KEPT = 16
 const KIRO_STAGE_MAX_MS = 3_600_000
+/** The judge report's `NAME` form (`rules/trace-forms.ts`), which `rules/decision-line` keeps a stage name to. */
+const STAGE_NAME = /^[A-Za-z][\w.:()-]{0,79}$/
 
 /**
  * The Kiro shim's timings for the line's `kiro` object: each stage of
@@ -758,9 +760,11 @@ export function kiroFacts(env) {
     if (kept >= KIRO_STAGES_KEPT) break
     const at = item.indexOf('=')
     if (at <= 0 || !/^\d{1,12}(?:[.,]\d{1,9})?$/.test(item.slice(at + 1))) continue
+    const name = item.slice(0, at)
+    // Checked before it is counted, so names the line would drop cannot crowd out good ones.
+    if (!STAGE_NAME.test(name)) continue
     const ms = Math.round((Number(item.slice(at + 1).replace(',', '.')) - started) * 1000)
     if (!(ms >= 0 && ms <= KIRO_STAGE_MAX_MS)) continue
-    const name = item.slice(0, at)
     if (!Object.hasOwn(stages, name)) kept++
     stages[name] = ms
   }
