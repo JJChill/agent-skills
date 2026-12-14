@@ -115,6 +115,8 @@ npx probity-scope-report --config probity.config.ts
 
 The config must load with no `DEAD SCOPE` or mis-claim warnings; fix or report any that appear. Then run the project's own test command once to confirm the update didn't break anything else.
 
+Then check the decision log from the project root with the same `PROBITY_DECISION_LOG`, `PROBITY_DECISION_LOG_PATHS` and `PROBITY_DECISION_LOG_REASONS` settings the project's hook commands set in front of `probity-claude` or `probity-kiro.sh` (in `.claude/settings.json` and in the Kiro agent files), for example `PROBITY_DECISION_LOG=off node node_modules/@jjchill/probity-rules/scripts/decision-log-writer.mjs --check`. With no such setting, run it with none. It makes the log's folders as the next hook call would, and no file. If it exits 1, put its remedy in the report and apply nothing without the user's yes.
+
 ## 8. Report
 
 Tell the user:
