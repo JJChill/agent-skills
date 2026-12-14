@@ -295,8 +295,10 @@ with Scratch() as tmp:
 
     log = base / "shim-error.jsonl"
     env = dict(os.environ, PROBITY_DECISION_LOG=str(log), PROBITY_HOOK_ID="0123456789abcdef", PROBITY_KIRO_HOOK_STARTED=str(time.time()))
-    res = subprocess.run([sys.executable, str(_TRANSLATE), "run", "nan"], input="{}", capture_output=True, text=True,
-                         timeout=30, env=env, cwd=str(stub))
+    # The project's own copy of the translator, so its writer's command line
+    # names the temp folder and `settle` waits for it.
+    res = subprocess.run([sys.executable, str(stub / ".kiro" / "hooks" / "probity-kiro-translate.py"), "run", "nan"], input="{}",
+                         capture_output=True, text=True, timeout=30, env=env, cwd=str(stub))
     found = settle(log)
     check("an error of the shim's own run step blocks (124) and writes one line: error, probity-kiro:error, infra",
           res.returncode == 124 and one_shim_line(found, "probity-kiro:error", "error", "infra")
