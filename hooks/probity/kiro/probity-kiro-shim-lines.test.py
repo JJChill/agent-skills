@@ -178,6 +178,14 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a call the shim can't translate is blocked, and writes one line: deny, probity-kiro:translate, payload",
           res is not None and res.returncode == 2 and one_shim_line(found, "probity-kiro:translate", "deny", "payload")
           and found[0]["tool"] == "edit_code", (res and res.stderr, found))
+    check("...with the stages the shim had finished by then",
+          bool(found) and {"worktree", "input", "transcript"} <= set(found[0].get("kiro", {}).get("stages", {})), found)
+
+    stand_in(stub, "probity-claude", "printf '{\"hookSpecificOutput\":{\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"harness=%s\"}}' \"$PROBITY_HARNESS\"\n")
+    res, _ = shim(stub, base / "harness.jsonl")
+    check("the shim exports PROBITY_HARNESS=kiro to probity-claude", res is not None and "harness=kiro" in res.stderr,
+          res and res.stderr)
+    stand_in(stub, "probity-claude", "sleep 30\n")
 
     log = base / "missing-edit.jsonl"
     res, _ = shim(stub, log, tool="str_replace", tool_input={"path": str(stub / "src" / "Gone.kt"), "oldStr": "a", "newStr": "b"},
@@ -303,6 +311,19 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         translate._decision_log = real_loader
     check("...and with no decision-log module beside the shim, it writes nothing and raises nothing", missing_ok is True, missing_ok)
+
+    # The host reads the hook's output to its end: the child writing the
+    # line must hold none of it, or a stalled write would hold the verdict.
+    holder = ("import importlib.util, sys, time\nsys.dont_write_bytecode = True\n"
+              f"spec = importlib.util.spec_from_file_location('t', {str(_TRANSLATE)!r})\n"
+              "t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t)\n"
+              "class Stalled:\n    @staticmethod\n    def append_decision_line(entry, **kwargs):\n        time.sleep(3)\n"
+              "t._decision_log = lambda: Stalled\nprint('verdict', flush=True)\nt.write_decision_line({'v': 1})\n")
+    started = time.time()
+    res = subprocess.run([sys.executable, "-c", holder], capture_output=True, text=True, timeout=30)
+    took = time.time() - started
+    check("...and its child holds none of the hook's output: a reader of stdout and stderr gets the end at once",
+          res.stdout == "verdict\n" and took < 2, (res.stdout, took))
 
     # --- PROBITY_KIRO_LOG is deprecated ---------------------------------------------
     project = project_at(base, "old-log")
