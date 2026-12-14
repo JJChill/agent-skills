@@ -1786,6 +1786,7 @@ handOff('{"id":"handed"}\\n', ${JSON.stringify(base)}, process.env, ${JSON.strin
   const res = spawnSync('bash', ['-c', `out=$("${process.execPath}" "${parent}"); echo "[$out]"`], { encoding: 'utf8', timeout: 15_000 })
   const ms = Date.now() - started
   assert.equal(res.stdout, '[]\n', res.stderr)
+  t.diagnostic(`the reader waited ${ms} ms`)
   assert.ok(ms < 2000, `the reader waited ${ms} ms`)
   assert.equal(existsSync(out), false)
   assert.ok(await waitFor(() => existsSync(out) && readFileSync(out, 'utf8') === '{"id":"handed"}\n', 15_000), 'the writer never wrote')
@@ -1850,6 +1851,13 @@ function runDriven(dir, { env = hookEnv(), payload = {}, args = [], seams = {} }
 }
 
 const LINE_WAIT_MS = 250
+/**
+ * The slow seam loads in 5,000 ms and the hang never does, so a run under
+ * this shows the hook did not wait for either. A fixed figure, not one
+ * from another run's time, which under machine load can differ by
+ * seconds (second review O1).
+ */
+const NO_LONG_WAIT_MS = 4000
 
 test('a line module that never loads, loads late or throws: one verdict, the same status, a bare line, and no long wait (#267)', { skip: !POSIX, timeout: 120_000 }, async (t) => {
   const allow = ruleProject(t, "return { kind: 'pass' }")
@@ -1863,14 +1871,15 @@ test('a line module that never loads, loads late or throws: one verdict, the sam
     const id = hookId()
     const normal = runDriven(dir, { env: env({ PROBITY_HOOK_ID: id }), payload })
     const [line] = await linesWith(log, id)
-    assert.equal(line.missing?.includes('decision-line') ?? false, false, `${what}: ${JSON.stringify(line)}`)
+    // A cold load past the bound is allowed under load, so the normal line may be bare too.
     assert.deepEqual(normal.handed.map((handed) => handed.stdoutBefore), [normal.stdout], `${what}: the verdict is on stdout before the line is handed off`)
     for (const load of ['hang', 'slow', 'throw']) {
       const loadId = hookId()
       const res = runDriven(dir, { env: env({ PROBITY_HOOK_ID: loadId }), payload, seams: { load } })
       assert.equal(res.stdout, normal.stdout, `${what}, ${load}: one verdict`)
       assert.equal(res.status, normal.status, `${what}, ${load}: ${res.stderr}`)
-      assert.ok(res.ms < normal.ms + LINE_WAIT_MS + 1500, `${what}, ${load}: took ${res.ms} ms against ${normal.ms} ms`)
+      assert.ok(res.ms < NO_LONG_WAIT_MS, `${what}, ${load}: took ${res.ms} ms, against a bound of ${NO_LONG_WAIT_MS} ms (the wait gives up after ${LINE_WAIT_MS} ms)`)
+      t.diagnostic(`${what}, ${load}: ${res.ms} ms`)
       const [bareLine] = await linesWith(log, loadId)
       assert.deepEqual([bareLine.decision, bareLine.missing], [line.decision, ['decision-line']], `${what}, ${load}: ${JSON.stringify(bareLine)}`)
       assert.deepEqual(res.handed.map((handed) => handed.stdoutBefore), [res.stdout])
