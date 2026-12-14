@@ -21,6 +21,7 @@ Back to the [overview](../../PROBITY.md).
 - [Choosing the AI judge (`ai`)](#choosing-the-ai-judge-ai)
 - [Judge prompt size (`compactJudgeFiles`)](#judge-prompt-size-compactjudgefiles)
 - [Judges started together (`concurrentJudges`)](#judges-started-together-concurrentjudges)
+- [Decision log](#decision-log)
 - [Judge time report (`probity-judge-report`)](#judge-time-report-probity-judge-report)
 
 ## Excluding paths from every rule (`excludeGlobs`)
@@ -777,6 +778,106 @@ Three things can still come out differently with the option on, all from timing 
 
 The same project's replay, with stand-in judges that take each logged call's time, gave 9.8 hours of waiting in place of 17.2, or 8.5 in place of 14.1 once the judge skips of the same release are counted.
 
+## Decision log
+
+`probity-claude` writes one short JSON line for each hook call to a file outside the repository: what was decided, which rule or step decided it, and how long the call took ([#267](https://github.com/JJChill/agent-skills/issues/267)). Unlike the debug log, it holds no code, and a deny reason only as a hash and a length unless its text is asked for or the call comes from Kiro (see Settings), so it can stay on in every session and be kept for months. It lets denials, their causes and their cost be counted across sessions, worktrees and harnesses. It is on by default.
+
+The hook does not write the line itself. It hands the line to a separate program, `scripts/decision-log-writer.mjs`, in a child process it does not wait for, so a slow disk delays only that child. If a line cannot be written, the line is lost and the verdict is unchanged.
+
+### Where it goes
+
+By default the log is in `~/.local/state/probity/decisions/<repository key>/<year>-<month>.jsonl`, or under `$XDG_STATE_HOME` instead of `~/.local/state` when that is set to an absolute path. There is one file per UTC month, never renamed.
+
+- **The repository key** is a readable label, a hyphen, and the first 8 hex digits of a SHA-256 of the real path of the repository's git common directory (`.git`). For a checkout in a folder named `My Repo` it looks like `My_Repo-4870f6cb`. The label comes from the name of the folder that holds `.git`, which for every worktree is the main checkout's folder, since all worktrees share its `.git`. For a bare repository, which has no such folder, it is the repository's own name without a trailing `.git`. In the label, every character outside `A-Z`, `a-z`, `0-9`, `.`, `_` and `-` is replaced by `_`, leading dots are removed, and the result is cut to 40 characters; when nothing is left, the label is `repo`. Every worktree of a repository shares the common directory, so they share one key and one log. Outside git, the key comes from the project folder's own real path. The key is found by reading files under `.git`; no `git` command runs.
+- **Modes.** Each directory the writer makes is `0700` and the log file is `0600`.
+- **What is refused.** The base (`~/.local/state` or `$XDG_STATE_HOME`) may be a symlink, but it must be a directory you own that no group or other user can write to. Each level below it must be a real directory, not a symlink, with the same checks. The log file must be a regular file you own with one link and no group or other permission bits. The writer never follows a symlink at the file and never waits on a FIFO. A file that fails a check is refused, not fixed. Run `--check` (below) to see why and how to fix it.
+
+### What a line holds
+
+Keys appear in this order, and a key with no value is left out.
+
+| Key | What it is | Where the value comes from |
+|---|---|---|
+| `v` | Schema version, `1` | Fixed |
+| `id` | 16 hex digits for this hook call | `PROBITY_HOOK_ID` when it is 16 lowercase hex digits, else random |
+| `at` | When the line was made, ISO 8601 in UTC | The clock |
+| `harness` | Which agent host ran the hook | `PROBITY_HARNESS` when set to a lowercase name (`^[a-z][a-z0-9-]{0,31}$`), else `kiro` when the call comes from the Kiro shim (the shim exports its start time as `PROBITY_KIRO_HOOK_STARTED`, and a value of that form marks the call), else `claude-code` when the payload has `hook_event_name`, else `unknown` |
+| `session`, `agent` | The host's session and sub-agent ids | The payload's `session_id` and `agent_id`, when each matches `^[\w.:-]{1,128}$` |
+| `tree` | Which tree Probity judged the call in | `main` for the project, else the worktree folder's name, or `(other)` when that name is outside the judge report's name form |
+| `trees` | How many trees Probity ran in | Present when a Bash command writes into more than one tree |
+| `tool` | The tool called | The payload's `tool_name`, or `(other)` when it is not a plain name |
+| `file` | The file a Write, Edit or NotebookEdit targets | Its path relative to its tree, `(outside)` when it is in no tree. Left out when another tree's run answered |
+| `writes` | For Bash, the files the command writes | Up to 5 paths found by the shell-write screen's parser, each relative to its tree or `(outside)`. Never the command |
+| `decision` | `allow`, `deny`, `timeout` or `error` | The answer the host got. `timeout` and `error` are blocks given without any rule's verdict: Probity ran out of time, gave no answer or could not start, or the wrapper itself failed |
+| `by` | What decided a block | The rule name of the last violation or rule error in the trace. Or a fixed step: `probity:payload` (Probity could not read the payload), `probity:config` (the config did not load), `probity:usage` (a bad command line, exit 2), or one of `probity-claude:config-guard`, `config-broken`, `deadline`, `timeout`, `no-answer`, `no-probity`, `error`, `exit` and `backstop` for the outcomes the wrapper decides |
+| `class` | Why it was blocked | `policy` (a rule's own verdict), `judge-unavailable`, `infra` (no verdict could be had), `rule-error`, `config`, `payload` or `timeout` |
+| `reasonHash` | The deny reason's fingerprint | The first 12 hex digits of its SHA-256, so equal reasons can be counted without storing them |
+| `reasonLen` | The deny reason's length | In code points |
+| `reason` | The start of the deny reason | Only with `PROBITY_DECISION_LOG_REASONS`, or under the `kiro` harness |
+| `ms` | How long the hook call had taken when the line was made | Milliseconds from the wrapper's start |
+| `missing` | What the line could not include | `trace` (no debug entry to read), `decision-line` (the line module did not load in time) or `paths` (paths were to be hashed but the key could not be read) |
+| `rules` | Each rule Probity ran | `rule` (its name), `kind` (`pass`, `violation` or `error`), `ms`, `notes` (note kinds), `callMs` (for a rule started early), and `calls`: each judge call with `judge`, `model`, `effort`, `task`, `kind`, `ms`, and `unavailable`, `fallback` (how many judges failed first), `deadlineLimited` and `together` when they apply |
+| `truncated` | `true` when the line was cut | A path over 256 code points, or a line over the cap |
+
+A deny from a rule in this project looks like this:
+
+```json
+{"v":1,"id":"08814c06ad12e099","at":"2026-12-14T02:23:38.457Z","harness":"claude-code","session":"s1","tree":"main","tool":"Write","file":"src/A.kt","decision":"deny","by":"probe","class":"policy","reasonHash":"576c0b7e041b","reasonLen":13,"ms":285,"rules":[{"rule":"probe","kind":"violation","ms":0}]}
+```
+
+**What a line never holds:** the tool input, file contents, the shell command, a judge's prompt or its output. A rule name, note kind, task or judge label outside the forms `probity-judge-report` prints is written as `(other)`. A path outside every tree is written as `(outside)`, so no absolute path is written. A path is cut to 256 code points, ending in `…`, and the line then has `truncated: true`. A line is at most 4,096 bytes. A longer one is cut from the end, the items of `rules` first. A line the hook makes always keeps `v`, `id`, `at`, `decision`, `by`, `class` and `ms` when it is cut. A line handed to the writer from elsewhere keeps them too, except a value over 256 bytes, which is dropped at the last cut.
+
+### Settings
+
+Set these in the environment of the hook command, for example as a prefix: `cd "$CLAUDE_PROJECT_DIR" && PROBITY_DECISION_LOG=off ./node_modules/.bin/probity-claude`.
+
+| Variable | Values | Default |
+|---|---|---|
+| `PROBITY_DECISION_LOG` | `off`, `0`, `false`, `no` or `none` (any case) turns the log off. A path ending in `.jsonl` is the log file. Any other path is a folder of monthly files. The path must be absolute or start with `~/`. A relative value writes nothing, and `--check` reports it. A file named `errors.jsonl`, or with a name ending in `.errors.jsonl`, is refused in the same way, because those names are kept for notes about lines that could not be written; `--check` says so and suggests another name | Unset: the default location |
+| `PROBITY_DECISION_LOG_REASONS` | A whole number of characters of the deny reason to keep as `reason`, at most 500. `0` keeps none. A call from the Kiro shim is labelled `kiro`, so under Kiro a line keeps the first 500 characters of a deny reason unless the hook commands set `PROBITY_DECISION_LOG_REASONS=0` | `0`, or `500` when the harness is `kiro` |
+| `PROBITY_DECISION_LOG_PATHS` | `hash` writes `file` and each `writes` entry as an HMAC-SHA-256 of the path, cut to 16 hex digits. The key is 32 random bytes in `.path-hash-key` (mode `0600`), made on first use in `~/.local/state/probity/decisions/`, or beside a log you named. One path hashes the same in every month and repository under one key. A path over 256 code points is hashed as cut. When the key cannot be made or read, the paths are left out and the line has `missing: ["paths"]`. Paths are never written in plain once hashing is asked for | Unset: paths in plain |
+| `PROBITY_HOOK_ID` | 16 lowercase hex digits to use as the line's `id` | A random id |
+| `PROBITY_HARNESS` | The `harness` label, a lowercase name such as `kiro`. Under Kiro it is not needed: the wrapper labels a call from the shim `kiro` itself | Read from the environment and the payload (see the table above) |
+
+### Checking it
+
+```sh
+node node_modules/@jjchill/probity-rules/scripts/decision-log-writer.mjs --check
+```
+
+Run it from the project root, or pass the project folder after `--check`. It reads the same variables the hook does, so run it with the same settings. It prints where this project's log goes and whether a line can be written there:
+
+```text
+Decision log: /home/you/.local/state/probity/decisions/My_Repo-4870f6cb/2026-12.jsonl
+A line can be written there.
+```
+
+When a line cannot be written, it names the file and the reason and prints a command to fix it, quoted so that it can be pasted into a shell:
+
+```text
+A line cannot be written there: /home/you/.local/state/probity/decisions/My_Repo-4870f6cb/2026-12.jsonl: log file: open to others.
+To fix it: chmod 600 '/home/you/.local/state/probity/decisions/My_Repo-4870f6cb/2026-12.jsonl'
+```
+
+The remedies are `chmod 600` for a file others can read or write, `chmod go-w` for a directory others can write to, and moving the file away for a hard link or a file that is not a regular file. When a folder fails a check, the message and the remedy name that folder, which may be one above the log's own folder, such as `$XDG_STATE_HOME` itself. A folder that is a symlink where a real directory is needed gets the remedy to move that symlink away. A path with a control character in it gets the remedy in words, with no command. With `PROBITY_DECISION_LOG_PATHS=hash` it also checks the key. A refused key is named the same way, with the remedy to remove it. Hashes made after that will not match older ones. When the key's second link is a scratch file left by a writer that was stopped, the remedy is to remove that file instead, which keeps the key.
+
+It exits 0 when the log is off or a line can be written, and 1 otherwise. It makes the log's directories, as the next hook call would, and never a file: not the log and not the key.
+
+### When a line is not written
+
+The writer drops a line it cannot write safely. When the log's directory itself is usable, it appends `{"at":…,"problem":…}` to an errors file beside the log, with the same reason `--check` prints and never the line or a path. In the default location the errors file is `errors.jsonl`. Beside a log you named it takes that file's name: `mine.errors.jsonl` beside `mine.jsonl`, or `2026-12.errors.jsonl` beside a monthly file. A reader of the log skips every file named `errors.jsonl` or ending in `.errors.jsonl`. Nothing is written to stderr, and the verdict is never changed. Run `--check` to see why lines are missing.
+
+### Cost and limits
+
+- **Time.** In 200 interleaved runs of a 4 KB Write on one machine, the median hook call took 236 ms without this change, 232 ms with it and the log off, and 242 ms with the log on, so the log adds 6 to 10 ms.
+- **The line module.** The hook loads `rules/decision-line` while it reads the payload. Once it has the answer, it writes the verdict to stdout first, then waits at most 250 ms for that load. The verdict is never changed, but the host reads the hook until it exits, so a slow load can hold the hook's exit by up to 250 ms after the verdict. A first load took 72 to 76 ms on that machine and a later one 6 ms. When the wait runs out, or the module does not load, the hook writes a shorter line with `missing: ["decision-line"]`: it has the decision, the fixed `by` and `class` of an outcome the wrapper decided, and the time, but no `rules`, `file`, `writes` or tree name other than `main`.
+- **An unwritable temp folder.** The hook gives each call a private folder in the temp folder for Probity's debug entries. When that folder cannot be made, as on a full disk, the call runs as it did before this release, and its line has `missing: ["trace"]`.
+- **Windows.** The file checks need user ids, so on a host without them (Windows) no line is written and no child is started. The user's debug log, from the first `--debug` path or else `PROBITY_DEBUG`, is passed to Probity as one `--debug` with the path anchored to the project, and Probity writes it itself. `--check` says the log is not supported on this platform and exits 1.
+- **After `SIGKILL`.** A hook killed with `SIGKILL` cannot remove its private folder, `probity-claude-debug-XXXXXX` in the temp folder, mode `0700`. It holds each run's debug entry, which is the whole payload and the rule trace, and a Probity run still going may write its entry there after the hook is gone. No other user can read it, and no later call reuses or removes it, so remove it by hand.
+- **Readers.** Nothing in this package reads the log yet. `probity-judge-report` will in a later release.
+
+**To turn it off,** set `PROBITY_DECISION_LOG=off` on the hook command. With the log off and no debug log asked for, the hook passes no `--debug` to Probity and starts no child, so it runs as it did before this release.
+
 ## Judge time report (`probity-judge-report`)
 
 Where a project's judge time goes, read from its own Probity debug log, so a judge skip, `concurrentJudges` or a judge change can be measured where it runs ([#265](https://github.com/JJChill/agent-skills/issues/265)).
@@ -785,7 +886,8 @@ Where a project's judge time goes, read from its own Probity debug log, so a jud
 npx probity-judge-report .probity/debug.jsonl [--since 2026-01-05] [--until 2026-02-02] [--json]
 ```
 
-- **The log.** Add `--debug .probity/debug.jsonl` to the hook command (`./node_modules/.bin/probity-claude --debug .probity/debug.jsonl`; a relative path is kept in the project directory): Probity appends one line per hook call, with the payload, the response and each rule's trace. Under Kiro, the shim runs Probity without it; add the same flag after `--agent claude-code` in `probity-kiro.sh`, and the log has the same shape, since the shim passes Probity a Claude Code payload. The shim's own log (`PROBITY_KIRO_LOG`) has no rule trace: the report counts its lines as skipped and says how many there were.
+- **The log.** Turn on Probity's debug log, which appends one line per hook call with the payload, the response and each rule's trace. In Claude Code, add `--debug .probity/debug.jsonl` to the hook command (`./node_modules/.bin/probity-claude --debug .probity/debug.jsonl`), or set `PROBITY_DEBUG=.probity/debug.jsonl` on it. Both work, and a non-empty flag wins when both are set. Under Kiro, put `PROBITY_DEBUG=.probity/debug.jsonl ` in front of the shim's hook command in the project's agent file (`.kiro/agents/<name>.json`); the copied shim needs no edit ([Kiro setup](../../../docs/kiro-setup.md#the-debug-log)). The log has the same shape under both hosts, since the shim passes Probity a Claude Code payload. A relative path is kept in the project directory, and its folder must exist. The shim's own log (`PROBITY_KIRO_LOG`) has no rule trace: the report counts its lines as skipped and says how many there were.
+- **Who writes it.** `probity-claude` writes each entry to the debug log itself, after Probity has run. The file must be a regular file you own with one link. A symlink, a hard link, a FIFO or a directory at that path is refused with one line on stderr (`probity-claude: the debug log <path> was not written: <reason>`), and the verdict is unchanged; under Kiro that line is not shown, since the shim drops the wrapper's stderr. An existing log keeps its mode, and a new one is created `0600`. Each entry is one append, so two sessions, or Claude Code and Kiro, can share one file: in a test of eight hook calls at once, five rounds of 1 MB entries, none of the 40 lines was broken.
 - **Reading.** Line by line, so a log of hundreds of megabytes fits. Lines that aren't a hook call with a trace and a date are counted and skipped; when no line is a hook call, the report says the file may be compressed or not a debug log. `--since` and `--until` take a day (`2026-01-05`, midnight UTC) or an ISO date-time with a zone (`2026-01-05T09:00Z`, `2026-01-05T09:00+10:00`), and keep the hook calls from the first up to, not including, the second. A time without a zone, an unknown option or a second path is refused.
 - **Which rule a call was for.** Each verdict from `kiroJudge` and `claudeJudge` names its judging task (`meta.task`). The report reads a hook call one judge call at a time. A call naming a task is that task's, wherever Probity listed it, and the first rule of that task takes it. A call naming no task (from a log written before verdicts named their task, or from a judge other than `kiroJudge` and `claudeJudge`, such as a project's own `ai` or a fallback to one) belongs to the rule it is listed under. A rule was judged when a call names its task, a call names a second question its rule asks (`extractionUnderGreen`, which the extraction check asks inside the TDD rule), or a call naming no task is listed under it. So a TDD write the extraction check passed or denied reads as a judged pass or a policy deny of the TDD task, and the extraction judge's time stays in the `extractionUnderGreen` row. A hook call ran together when a rule carries a `started-early` note or a verdict carries `meta.concurrent: true`, which `kiroJudge` and `claudeJudge` add to every call made inside `concurrentJudges` (the first rule's included) and to no other. One case reads as serial although it ran together: with the option on and only judges that set no `meta` (a project's own `ai`), a hook call in which no rule started early passes has neither signal. That is a hook call whose first rule denies, or whose only rule started early that the engine reached denies, since a deny carries no note. Such a judge can add `concurrent: true` to its verdict's `meta` when `inConcurrentJudges()` (from `rules/judge-call`) is true. With the option on, a call naming no task that ended while the engine waited for another rule is listed there, so its time is counted under the rule that waited; a line counts the hook calls that ran together and hold such a call. When two rules of one hook call share a task, the first takes that task's calls. A call naming a task no rule of its hook call ran under (a rule started early that the engine never reached because an earlier rule denied, or a second question of a project's own rule) counts in that task's calls and hours and in no pass or deny column; a line says how many.
 

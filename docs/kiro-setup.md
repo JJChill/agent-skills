@@ -323,6 +323,51 @@ so a stalled hook fails open. No check inside the hook prevents that.
 Only a shell allowlist that leaves out such commands does (or kiro-cli
 failing closed on a slow hook, which 3.x does not do).
 
+## The debug log
+
+Probity's debug log appends one line per judged call with the payload,
+the response and each rule's trace. `probity-judge-report` reads it (see
+[the judge time report](../hooks/probity/docs/options.md#judge-time-report-probity-judge-report)).
+Under Kiro, turn it on with `PROBITY_DEBUG` in front of both `preToolUse`
+hook commands in the project's agent file, `.kiro/agents/<agent-name>.json`:
+
+```json
+{
+  "matcher": "write",
+  "command": "PROBITY_DEBUG=.probity/debug.jsonl bash \"$( (git rev-parse --show-toplevel 2>/dev/null || echo \"$PWD\") )/.kiro/hooks/probity-kiro.sh\"",
+  "timeout_ms": 300000
+}
+```
+
+Do the same for the `shell` entry. The hook command runs in a shell (it
+uses `$(...)`), so the variable reaches the shim, and the shim passes its
+environment on to `probity-claude`, which writes the log. A relative path
+is kept in the project root. Its folder must exist, so run `mkdir -p
+.probity`, and add `.probity/debug.jsonl` to `.gitignore`, since the log
+holds the code being written. The agent file is the project's own, so
+`/probity-update` leaves the setting alone. Don't edit the copied
+`probity-kiro.sh` for this: `/probity-update` replaces the copy whenever
+the package's file changes.
+
+`probity-claude` writes each entry itself. The file must be a regular
+file you own with one link; a symlink, a hard link, a named pipe or a
+directory there is refused, and the verdict is unchanged. The wrapper
+says so on stderr, but the shim drops the wrapper's stderr, so under Kiro
+a refused debug log shows nothing: if the log stays empty, check the
+path with `ls -l`. A new file is created with
+mode 600. Claude Code and Kiro sessions can share one file.
+
+**The decision log.** `probity-claude` also writes one line per call to
+the decision log, which is on by default (see
+[the decision log](../hooks/probity/docs/options.md#decision-log)). The
+shim's payload has no `hook_event_name`, but the shim exports its start
+time as `PROBITY_KIRO_HOOK_STARTED`, and the wrapper labels a call that
+carries it `kiro` itself, so the hook commands need no `PROBITY_HARNESS`.
+With that label a line keeps the first 500 characters of a deny reason
+by default; put `PROBITY_DECISION_LOG_REASONS=0` in front of the hook
+commands to keep none. `PROBITY_DECISION_LOG=off` turns the decision log
+off.
+
 ---
 
 ## Limitations

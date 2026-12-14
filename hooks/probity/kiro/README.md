@@ -46,6 +46,14 @@ Kiro shows the model when the call is blocked. An agent with a free-form
 shell can still delete or fill the log, so deny that agent's shell the log
 directory (see [`docs/kiro-setup.md`](../../../docs/kiro-setup.md#the-shims-log)).
 
+**The debug log.** Probity's debug log is turned on with
+`PROBITY_DEBUG=.probity/debug.jsonl` in front of the two `preToolUse`
+hook commands in the project's agent file, not by editing the copied
+`probity-kiro.sh`, which `/probity-update` replaces. The shim passes the
+variable on to `probity-claude`, which writes the log under the project
+root. See [`docs/kiro-setup.md`](../../../docs/kiro-setup.md#the-debug-log),
+which also covers the decision log's `harness` label under Kiro.
+
 **Setup:** see [`docs/kiro-setup.md`](../../../docs/kiro-setup.md).
 
 These are copy-in artifacts (like the `probity.config.*.ts` presets): install

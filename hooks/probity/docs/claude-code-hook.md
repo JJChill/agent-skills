@@ -87,4 +87,10 @@ Claude Code lets a call through when its hook exits with a status other than 0 o
 
 ## Capturing what the judge said
 
-Add `--debug <path>` to the hook command to append each hook payload and response to a file. When the judge answers in a malformed format twice, the response quotes its output in full, so the log holds what an issue report needs.
+Add `--debug <path>` to the hook command, or set `PROBITY_DEBUG=<path>` on it, to append each hook payload, response and rule trace to a file. Both work, and a non-empty flag wins when both are set. A relative path is kept in the project directory, and its folder must exist. When the judge answers in a malformed format twice, the response quotes its output in full, so the log holds what an issue report needs.
+
+`probity-claude` writes the log itself: it gives Probity a private file for each run and appends each entry to your log after the run. An existing log must be a regular file you own with one link. A symlink, a hard link, a named pipe or a directory at that path is refused with one line on stderr, such as `probity-claude: the debug log /path/to/link.jsonl was not written: open failed: ELOOP`, and the verdict is unchanged. A new log is created with mode `0600`. Each entry is one append, so two sessions can write to one file without breaking each other's lines. An empty `--debug ""` or `PROBITY_DEBUG` means no log.
+
+## Decision log
+
+Apart from the debug log, `probity-claude` writes one short line per hook call to a decision log outside the repository, on by default. It holds the decision, the rule or step that made it and the time it took, never the code. `PROBITY_DECISION_LOG=off` on the hook command turns it off. See [the decision log](options.md#decision-log).
