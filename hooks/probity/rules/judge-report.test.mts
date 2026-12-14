@@ -860,6 +860,17 @@ test("a decision line's harness is kept only in the writer's form (finding 11)",
   assert.deepEqual(summary.harnesses, { '(other)': 6, 'claude-code': 1, 'my-host2': 1 })
 })
 
+test('a shim step other than the three late ones never overrules, even when it says error, in either order (mutant: every probity-kiro: step wins)', () => {
+  for (const [by, decision, kind] of [['probity-kiro:translate', 'error', 'infra'], ['probity-kiro:no-probity', 'error', 'infra'], ['probity-kiro:edit-missing', 'error', 'payload']] as const) {
+    const wrapper = lineOf(DENIED_ENTRY, kiroFacts())
+    const shim = shimLine(by, decision, kind)
+    for (const lines of [[wrapper, shim], [shim, wrapper]]) {
+      const summary = reportOf(...lines)
+      assert.deepEqual([summary.decisions, summary.deniedHookCalls, summary.blockedHookCalls, summary.shimDecisions, summary.ignoredShimLines], [{ deny: 1 }, 1, 0, 0, 0], by)
+    }
+  }
+})
+
 test('a shim line of the three late steps overrules only with a timeout or an error, in either order (finding 4)', () => {
   for (const [by, decision] of [['probity-kiro:timeout', 'allow'], ['probity-kiro:error', 'deny'], ['probity-kiro:run', 'allow']] as const) {
     const wrapper = lineOf(DENIED_ENTRY, kiroFacts())
