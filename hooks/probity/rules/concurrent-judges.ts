@@ -3,6 +3,7 @@ import type { Action, Rule, RuleContext, RuleEntry, RuleResult } from '@nizos/pr
 import { runInCall, type Call } from './judge-call.js'
 import { taskOf, withJudgeTask } from './judge-task.js'
 import { actionMatchesFilesScope, anchorGlob, isRuleBlock } from './scoping.js'
+import { STARTED_EARLY_NOTE } from './trace-forms.js'
 
 /**
  * Runs the judges of one write at the same time instead of one after
@@ -20,8 +21,8 @@ import { actionMatchesFilesScope, anchorGlob, isRuleBlock } from './scoping.js'
  * and a judge chain writes no state for them. Commands run as before.
  */
 
-/** The trace note on the pass of a rule started before the engine reached it. */
-export const STARTED_EARLY_NOTE = 'started-early' as const
+/** The trace note on the pass of a rule started before the engine reached it (defined in trace-forms.ts, which the hook loads alone). */
+export { STARTED_EARLY_NOTE }
 
 /**
  * The judging tasks the Kotlin and KMP presets start early: every

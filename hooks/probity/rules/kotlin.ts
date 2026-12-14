@@ -11,6 +11,7 @@ import { splitTopLevelCommands } from './commit-target.js'
 import { loadKotlinAstGrep, type AstGrepModule, type AstGrepNode } from './kotlin-parser.js'
 import { kotlinEditFacts, type KotlinEditFacts } from './kotlin-edit-facts.js'
 import type { ApiDumpFormat, ExportLanguage } from './ports-and-adapters.js'
+import { KOTLIN_FAST_PATH_DECLINE_REASONS, KOTLIN_FAST_PATH_DECLINED_NOTE } from './trace-forms.js'
 
 /**
  * Kotlin/JVM/Android preset for the ports-and-adapters rules. The
@@ -582,35 +583,11 @@ function matchesTestPath(pattern: RegExp, path: string): boolean {
   )
 }
 
-/**
- * Why {@link withKotlinFastPath} sent a write it could read to the
- * judge: the first check, in the order it runs them, the write failed.
- * The judge's pass carries `kotlin-fast-path-declined:<reason>`, so a
- * report can count which check turns single-test writes away.
- */
-export const KOTLIN_FAST_PATH_DECLINE_REASONS = [
-  'not-insert-only',
-  'existing-test-changed',
-  'no-new-test',
-  'several-new-tests',
-  'duplicates-existing-test',
-  'new-test-outside-insertion',
-  'disabling-control-added',
-  'test-container-header-changed',
-  'shadows-existing-test-identifier',
-  'test-not-in-top-level-class',
-  'test-class-disabled',
-  'new-file-not-one-class',
-  'new-file-extra-functions',
-  'new-test-class-extra-members',
-  'new-class-placement-ambiguous',
-  'insertion-has-other-code',
-] as const
+// The decline reasons live in trace-forms.ts, which the judge report and
+// the hook's decision line read without loading the Kotlin rules.
+export { KOTLIN_FAST_PATH_DECLINE_REASONS, KOTLIN_FAST_PATH_DECLINED_NOTE }
 
 export type KotlinFastPathDeclineReason = (typeof KOTLIN_FAST_PATH_DECLINE_REASONS)[number]
-
-/** Kind prefix of the note naming a {@link KotlinFastPathDeclineReason}. */
-export const KOTLIN_FAST_PATH_DECLINED_NOTE = 'kotlin-fast-path-declined:'
 
 async function delegateDeclined(
   rule: Rule,

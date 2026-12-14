@@ -1,6 +1,7 @@
 /**
  * The decision log's location, and an appender that writes one line to
- * it safely (issue #267). Nothing calls this module yet.
+ * it safely (issue #267). `decision-log-writer.mjs` calls it, in a child
+ * `probity-claude` starts and does not wait for.
  *
  * Plain JavaScript with no dependency, because `probity-claude.mjs`
  * imports it at hook time.
@@ -117,16 +118,17 @@ function failure(error) {
 
 /**
  * The checked log directory for `target`, made where missing: its path,
- * its stats, and how to look at it again; or `{ problem }` when the base
- * or a level fails a check. Throws on a file-system error, which the
- * caller catches.
+ * its stats, and how to look at it again; or `{ problem, at }` when the
+ * base or a level fails a check, `at` being the path of that level (for
+ * a level that is a symlink, the symlink itself). Throws on a
+ * file-system error, which the caller catches.
  */
 function logDirectory({ base, levels }, uid) {
   if (!Array.isArray(levels) || !levels.every(isLevelName)) return { problem: 'bad levels' }
   mkdirSync(base, { recursive: true, mode: 0o700 })
   let directory = { path: base, look: statSync, stats: statSync(base) }
   const problem = directoryProblem(directory.stats, uid)
-  if (problem) return { problem: `base directory: ${problem}` }
+  if (problem) return { problem: `base directory: ${problem}`, at: base }
   for (const level of levels) {
     const path = join(directory.path, level)
     try {
@@ -136,13 +138,34 @@ function logDirectory({ base, levels }, uid) {
     }
     directory = { path, look: lstatSync, stats: lstatSync(path) }
     const problem = directoryProblem(directory.stats, uid)
-    if (problem) return { problem: `log directory: ${problem}` }
+    if (problem) return { problem: `log directory: ${problem}`, at: path }
   }
   return directory
 }
 
 function isLevelName(level) {
   return typeof level === 'string' && level !== '' && level !== '.' && level !== '..' && !/[\\/]/.test(level)
+}
+
+/**
+ * The checked directory for `target` (`base` and `levels`, as for
+ * {@link appendLine}), made where missing: `{ path }`, or `{ problem }`
+ * when a level fails a check or the file system refuses, with `at`, the
+ * path of the level that failed, when one did. Never throws.
+ * For a file other than the log that must sit beside it under the same
+ * checks, such as the writer's key.
+ */
+export function checkedLogDirectory(target) {
+  try {
+    const uid = process.getuid?.()
+    if (uid === undefined) return { problem: 'unsupported host' }
+    if (typeof target?.base !== 'string' || !target.base) return { problem: 'no target' }
+    const directory = logDirectory(target, uid)
+    if (!directory.problem) return { path: directory.path }
+    return directory.at === undefined ? { problem: directory.problem } : { problem: directory.problem, at: directory.at }
+  } catch (error) {
+    return { problem: failure(error) }
+  }
 }
 
 function sameEntry(a, b) {
@@ -155,19 +178,36 @@ function sameEntry(a, b) {
  */
 export const LINE_CAP = 4096
 
-/** Keys an over-long line keeps longest: what it is and when it was. */
-const IDENTITY = new Set(['v', 'id', 'at'])
+/**
+ * Keys an over-long line keeps longest: what it is, when it was, and
+ * what was decided, by whom and how long it took. The judged agent
+ * chooses `file` and `writes`, which come before `decision` in schema
+ * order, so dropping keys from the end must never reach these.
+ */
+const IDENTITY = new Set(['v', 'id', 'at', 'decision', 'by', 'class', 'ms'])
+
+/**
+ * The longest identity value, as JSON, that the last cut keeps. Seven
+ * such values stay well under the cap, so the line always fits.
+ */
+const IDENTITY_VALUE_BYTES = 256
 
 /**
  * `entry` as one JSON line of at most `cap` bytes, or null when it is
  * not a plain object that JSON can write. An over-long entry is cut and
  * gets `truncated: true`: items come off the end of its last non-empty
- * array first, then whole keys from the end, keeping `v`, `id` and `at`
- * until nothing else is left. While the line is more than twice the cap,
- * each pass halves what it cuts; nearer the cap, a pass cuts as many
- * items or keys as cover the excess. After {@link MAX_PASSES} passes,
- * only the identity is kept. So the time stays close to linear in the
- * entry's size. The entry passed in is not changed.
+ * array that is not an {@link IDENTITY} key first (an identity value is
+ * never emptied, whatever its type), then whole keys from the end, keeping the
+ * {@link IDENTITY} keys (`v`, `id`, `at`, `decision`, `by`, `class`,
+ * `ms`) until nothing else is left. While the line is more than twice
+ * the cap, each pass halves what it cuts; nearer the cap, a pass cuts
+ * as many items or keys as cover the excess. After {@link MAX_PASSES}
+ * passes, or once only the identity is left, only the identity is kept, less any value longer than
+ * {@link IDENTITY_VALUE_BYTES} as JSON, which is dropped whole: the one
+ * case in which an identity key is lost (a hook line's `by` passes the report's
+ * 400-character `CHAIN` form, but a line from elsewhere may not). So the
+ * time stays close to linear in the entry's size. The entry passed in
+ * is not changed.
  */
 export function formatDecisionLine(entry, cap = LINE_CAP) {
   try {
@@ -181,8 +221,11 @@ export function formatDecisionLine(entry, cap = LINE_CAP) {
       if (size <= cap) return line
       if (!shorten(cut, size, cap)) break
     }
-    const identity = { truncated: true }
-    for (const key of IDENTITY) if (key in entry) identity[key] = entry[key]
+    const identity = {}
+    for (const key of Object.keys(entry)) {
+      if (IDENTITY.has(key) && jsonBytes(entry[key]) <= IDENTITY_VALUE_BYTES) identity[key] = entry[key]
+    }
+    identity.truncated = true
     line = `${JSON.stringify(identity)}\n`
     if (Buffer.byteLength(line) <= cap) return line
     return `${JSON.stringify(typeof entry.v === 'number' ? { v: entry.v, truncated: true } : { truncated: true })}\n`
@@ -199,7 +242,7 @@ function shorten(cut, size, cap) {
   const far = size > 2 * cap
   const excess = size - cap
   const keys = Object.keys(cut).filter((key) => key !== 'truncated').reverse()
-  const list = keys.find((key) => Array.isArray(cut[key]) && cut[key].length > 0)
+  const list = keys.find((key) => !IDENTITY.has(key) && Array.isArray(cut[key]) && cut[key].length > 0)
   if (list) {
     const items = cut[list]
     const count = far ? Math.ceil(items.length / 2) : covering(items.slice().reverse(), (item) => jsonBytes(item) + 1, excess)
@@ -245,6 +288,29 @@ export function logFileName(now) {
 }
 
 /**
+ * Where the writer notes a line it could not write to `target.file`
+ * (a target from {@link decisionLogTarget}). In the default location,
+ * whose folder holds only this repository's log, it is `errors.jsonl`
+ * beside the monthly files. Where `PROBITY_DECISION_LOG` names a file
+ * or a folder, the folder is the user's and may hold other things, so
+ * the name comes from the log file's: `mine.errors.jsonl` beside
+ * `mine.jsonl`, `2026-05.errors.jsonl` beside `2026-05.jsonl`. A reader
+ * of the log skips every file named `errors.jsonl` or ending in
+ * `.errors.jsonl` ({@link isErrorsFile}). Null when `target.file` is
+ * itself such a file, so a refused errors file is not noted anywhere.
+ */
+export function errorsFileFor(target) {
+  if (typeof target?.file !== 'string' || isErrorsFile(basename(target.file))) return null
+  const defaultLocation = Array.isArray(target.levels) && target.levels.length > 0
+  return join(dirname(target.file), defaultLocation ? 'errors.jsonl' : basename(target.file).replace(/(\.jsonl)?$/, '.errors.jsonl'))
+}
+
+/** Whether a file named `name` holds dropped-line notes, not decision lines ({@link errorsFileFor}). */
+export function isErrorsFile(name) {
+  return name === 'errors.jsonl' || name.endsWith('.errors.jsonl')
+}
+
+/**
  * The default log directory, as a base the user chose (the XDG state
  * directory, which may be a link) and the levels below it that the
  * appender owns and checks one by one. Change the default location here
@@ -263,6 +329,15 @@ export function defaultLogDirectory(env, home, projectDir) {
 /** Values of `PROBITY_DECISION_LOG` that turn the log off, compared in lower case. */
 const OFF = new Set(['off', '0', 'false', 'no', 'none'])
 
+/** Why a `PROBITY_DECISION_LOG` with an errors file's name is refused ({@link decisionLogTarget}). */
+export const RESERVED_NAME = 'PROBITY_DECISION_LOG: the name errors.jsonl, and any name ending in .errors.jsonl, is kept for notes about lines that could not be written'
+
+/** Whether `env.PROBITY_DECISION_LOG` turns the log off. Reads nothing else, so the hook can ask it on its own path. */
+export function decisionLogOff(env) {
+  const setting = typeof env?.PROBITY_DECISION_LOG === 'string' ? env.PROBITY_DECISION_LOG.trim() : ''
+  return OFF.has(setting.toLowerCase())
+}
+
 /**
  * Where the decision log goes: a target for {@link appendLine}, null
  * when the log is off, or `{ problem }` when there is nowhere usable to
@@ -277,7 +352,11 @@ const OFF = new Set(['off', '0', 'false', 'no', 'none'])
  * Any other value must then be an absolute path: a relative one would
  * put the log inside a worktree, where it goes when the worktree does.
  * A path ending in `.jsonl` names the file; any other path names a
- * directory of monthly files. Unset or blank, the log goes to
+ * directory of monthly files. A file named `errors.jsonl` or ending in
+ * `.errors.jsonl` is refused ({@link RESERVED_NAME}): those names are
+ * kept for notes about lines that could not be written, which a reader
+ * skips ({@link isErrorsFile}); the problem target carries `instead`, a
+ * name in the same folder to suggest. Unset or blank, the log goes to
  * {@link defaultLogDirectory}, which needs a home directory that is an
  * absolute path (or an absolute `XDG_STATE_HOME`) and a working
  * directory that still exists (`no home directory`, `no working
@@ -293,7 +372,7 @@ const OFF = new Set(['off', '0', 'false', 'no', 'none'])
  */
 export function decisionLogTarget({ env = process.env, home = safeHome(), projectDir = safeCwd(), now = new Date() } = {}) {
   const setting = typeof env.PROBITY_DECISION_LOG === 'string' ? env.PROBITY_DECISION_LOG.trim() : ''
-  if (OFF.has(setting.toLowerCase())) return null
+  if (decisionLogOff(env)) return null
   if (setting) {
     let path = setting
     if (path.startsWith('~/')) {
@@ -302,6 +381,7 @@ export function decisionLogTarget({ env = process.env, home = safeHome(), projec
     }
     if (!isAbsolute(path)) return { problem: 'PROBITY_DECISION_LOG: not an absolute path' }
     path = resolve(path)
+    if (isErrorsFile(basename(path))) return { problem: RESERVED_NAME, instead: join(dirname(path), 'decisions.jsonl') }
     if (path.endsWith('.jsonl')) return { base: dirname(path), levels: [], file: path }
     return { base: path, levels: [], file: join(path, logFileName(now)) }
   }
