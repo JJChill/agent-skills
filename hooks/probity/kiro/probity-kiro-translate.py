@@ -46,15 +46,25 @@ piped payload on stdin, silently producing empty output = allow):
           judge it was waiting on, is written to stdout with exit 124.
           An error of the shim's own also writes a reason and exits 124,
           so the call is blocked rather than let through (#213).
-          Every run appends one line to $PROBITY_KIRO_LOG (default
-          <tmpdir>/probity-kiro-judge/shim-log.jsonl; "off" disables it):
+          Every run appends one line to $PROBITY_KIRO_LOG when it names a
+          path (deprecated, #267; unset or "off", nothing is written):
           the tool and file, the outcome, the reason for a block, and each
           judge event in ms from the hook's start. $PROBITY_KIRO_STAGES
           ("name=epoch-seconds ...", from the shim) adds when each step
-          before CMD finished. Kiro keeps no hook output, so this is the
-          only record of why a call was blocked. A log path that isn't a
+          before CMD finished. A log path that isn't a
           plain file of this user's, in a directory only this user can
           write, is not written, and the run says so on stderr (#268).
+          For an outcome probity-claude never saw (the deadline, the run
+          step's own error, the bare probity bin, a wrapper that ended
+          without a verdict and not by its own exit), the run step writes
+          a decision line itself after the verdict, with the shim's
+          $PROBITY_HOOK_ID (see the decision lines below).
+
+  note DECISION BY CLASS
+          Read a claude-code payload JSON on stdin and write the shim's
+          decision line for an outcome the shell script decided (Probity
+          installed nowhere). The shim runs it in the background after
+          the verdict.
 
   install Read a claude-code payload JSON on stdin; exit 0 when it is a
           shell command that only installs packages (`npm ci`, `npm
@@ -211,10 +221,10 @@ def cmd_event():
     # is judged from it.
     shell_cwd = ti.get("cwd") if isinstance(ti.get("cwd"), str) and ti.get("cwd") else cwd
     if tool in UNTRANSLATABLE:
-        sys.stdout.write(
-            f"Probity can't judge Kiro's {tool} tool, so the call is blocked. "
-            "Make the change with fs_write, str_replace or fs_append instead."
-        )
+        message = (f"Probity can't judge Kiro's {tool} tool, so the call is blocked. "
+                   "Make the change with fs_write, str_replace or fs_append instead.")
+        sys.stdout.write(message)
+        _say_line("deny", "probity-kiro:translate", "payload", tool=tool, session=event.get("session_id"), reason=message)
         return 2
     if tool in SHELL_TOOLS:
         payload = {"tool_name": "Bash", "tool_input": {"command": ti.get("command", "")}, "cwd": shell_cwd}
@@ -230,6 +240,8 @@ def cmd_event():
         missing = _edit_target_missing(ti.get("path", ""), cwd)
         if missing:
             sys.stdout.write(missing)
+            _say_line("deny", "probity-kiro:edit-missing", "payload", tool="Edit", session=event.get("session_id"),
+                      reason=missing)
             return 2
         payload = _edit(ti.get("path", ""), cwd, ti)
     elif tool in APPEND_TOOLS:
@@ -245,6 +257,8 @@ def cmd_event():
             missing = _edit_target_missing(path, cwd)
             if missing:
                 sys.stdout.write(missing)
+                _say_line("deny", "probity-kiro:edit-missing", "payload", tool="Edit", session=event.get("session_id"),
+                          reason=missing)
                 return 2
             payload = _edit(path, cwd, ti)
         elif ti.get("command") == "insert":
@@ -271,7 +285,7 @@ def cmd_event():
     transcript = os.environ.get("TRANSCRIPT_TMP") or ""
     if transcript:
         payload["transcript_path"] = transcript
-    # The Kiro session, so the shim's log can name it.
+    # The Kiro session, so the decision line can name it.
     session = event.get("session_id")
     if isinstance(session, str) and session:
         payload["session_id"] = session
@@ -335,9 +349,10 @@ def cmd_transcript_path():
 DEFAULT_TIMEOUT_S = 55
 # kiro-cli 3.x lets a call through once its hook has run 60 s. Past the
 # deadline the shim still sends SIGTERM, waits up to 1 s, sends SIGKILL,
-# then reads the judge events (at most 0.5 s), writes the log (at most
-# 0.5 s) and the block reason, so the block can land a second or two after
-# the deadline.
+# then reads the judge events (at most 0.5 s), writes the deprecated log
+# when it is set (at most 0.5 s) and the block reason, and hands the
+# decision line to a child it does not wait for (a fork, a few ms), so the
+# block can land a second or two after the deadline.
 # 57 keeps that inside 60 s with a little margin for a loaded machine.
 MAX_TIMEOUT_S = 57
 
@@ -494,15 +509,20 @@ def timeout_message(seconds, events, started, now, log_path=None):
                  "PROBITY_KIRO_TIMEOUT_S (57 at most).")
     if log_path:
         parts.append(f"Timings: {log_path}.")
+    elif not decision_log_off() and os.path.isfile(_decision_log_path()):
+        parts.append("Stage timings: the decision log's kiro.stages.")
     return " ".join(parts)
 
 
 def log_path():
-    """Where the shim logs each judged call; None when $PROBITY_KIRO_LOG is "off"."""
+    """Where the shim's old log goes: $PROBITY_KIRO_LOG when it names a path.
+    None when it is unset, empty or "off": the decision log (#267) holds
+    what this log did, so the old temp-folder default is no longer written.
+    PROBITY_KIRO_LOG is deprecated."""
     configured = os.environ.get("PROBITY_KIRO_LOG")
-    if configured == "off":
+    if not configured or configured == "off":
         return None
-    return configured or os.path.join(tempfile.gettempdir(), "probity-kiro-judge", "shim-log.jsonl")
+    return configured
 
 
 def _directory_problem(info, mode=True):
@@ -538,31 +558,22 @@ def _os_problem(error):
     return f"{errno.errorcode.get(error.errno, 'error')}: {error.strerror}"
 
 
-def _append_log(path, line, tighten=False):
+def _append_log(path, line):
     directory = os.path.dirname(path) or "."
     name = os.path.basename(path)
     try:
         os.makedirs(directory, mode=0o700, exist_ok=True)
     except FileExistsError:
         pass  # Not a directory: the checks below say so.
-    problem = _directory_problem(os.lstat(directory), mode=not tighten)
+    problem = _directory_problem(os.lstat(directory))
     if problem:
         return problem, None
     dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         # Checked again on what was opened, so a directory swapped in after
         # the lstat isn't used; the file is then reached through this one.
+        # A directory chosen through $PROBITY_KIRO_LOG is never changed.
         info = os.fstat(dir_fd)
-        problem = _directory_problem(info, mode=False)
-        if problem:
-            return problem, None
-        # The default directory, which an older kiroJudge created with the
-        # umask's mode (0775 under umask 002), is made private once it is
-        # known to be a real directory of this user's. A directory chosen
-        # through $PROBITY_KIRO_LOG is never changed.
-        if tighten and stat.S_IMODE(info.st_mode) != 0o700:
-            os.fchmod(dir_fd, 0o700)
-            info = os.fstat(dir_fd)
         problem = _directory_problem(info)
         if problem:
             return problem, None
@@ -596,22 +607,18 @@ def _append_log(path, line, tighten=False):
 
 
 def write_log(path, record):
-    """Appends one line; a log that can't be written only loses the record,
-    and says so on stderr (#268). The default directory sits in the shared
-    temp directory, so it is created private (0700). The log is written
-    only in a real directory this user owns that no one else can write to,
-    only to a plain file of this user's with one link, and never through a
-    symlink (#216). The write runs under a 0.5 s timer, so nothing at the
-    log path can hold back the verdict: kiro-cli 3.x lets a call through
-    once its hook has run 60 s. The default directory, and only that one,
-    is tightened to 0700 when it is a real directory of this user's."""
+    """Appends one line to the shim's old log ($PROBITY_KIRO_LOG, deprecated);
+    a log that can't be written only loses the record, and says so on
+    stderr (#268). The log is written only in a real directory this user
+    owns that no one else can write to, only to a plain file of this user's
+    with one link, and never through a symlink (#216). The write runs under
+    a 0.5 s timer, so nothing at the log path can hold back the verdict:
+    kiro-cli 3.x lets a call through once its hook has run 60 s."""
     if not path:
         return
-    tighten = not os.environ.get("PROBITY_KIRO_LOG") and path == log_path()
     problem = rotation = None
     try:
-        problem, rotation = _bounded(LOG_WRITE_LIMIT_S, _append_log, path, (json.dumps(record) + "\n").encode(),
-                                     tighten)
+        problem, rotation = _bounded(LOG_WRITE_LIMIT_S, _append_log, path, (json.dumps(record) + "\n").encode())
     except _Overrun:
         problem = f"writing it took longer than {LOG_WRITE_LIMIT_S} s"
     except OSError as error:
@@ -678,6 +685,253 @@ def deny_reason(out):
     return None
 
 
+# --- The shim's own decision lines (#267) -----------------------------------
+# probity-claude writes a decision line for every call it sees. The shim
+# writes one itself only for an outcome the wrapper never saw or may have
+# been killed before writing, with the same hook id ($PROBITY_HOOK_ID),
+# through probity-kiro-decision-log.py beside this file. A line holds no
+# path and no reason text: the shim's reasons can name the file.
+
+# The forms probity-claude and rules/decision-line check (ASCII \w, as in
+# JavaScript), so a line from here passes the same filters.
+LINE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_.:()-]{0,79}")
+LINE_SESSION = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+LINE_TOOL = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,63}")
+LINE_HARNESS = re.compile(r"[a-z][a-z0-9-]{0,31}")
+LINE_HOOK_ID = re.compile(r"[0-9a-f]{16}")
+LINE_STAGE_AT = re.compile(r"[0-9]{1,12}(?:[.,][0-9]{1,9})?")
+LINE_STAGES = 16
+LINE_JUDGE_EVENTS = 16
+LINE_MAX_MS = 3_600_000
+
+
+def _decision_log_path():
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "probity-kiro-decision-log.py")
+
+
+def _decision_log():
+    """probity-kiro-decision-log.py from this file's folder, or None when it
+    is missing or broken (a project that copied an older shim), so the
+    verdict never depends on it. No bytecode is written beside the shim."""
+    try:
+        import importlib.util
+        path = _decision_log_path()
+        if not os.path.isfile(path):
+            return None
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("probity_kiro_decision_log", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    except Exception:
+        return None
+
+
+def _hook_started():
+    try:
+        started = float(os.environ.get("PROBITY_KIRO_HOOK_STARTED") or "")
+        return started if math.isfinite(started) else None
+    except ValueError:
+        return None
+
+
+def _since_start_ms(at, started):
+    ms = round((at - started) * 1000)
+    return ms if 0 <= ms <= LINE_MAX_MS else None
+
+
+def _kiro_part(started, events=None):
+    """The line's `kiro` object: the shim's stages and, for a timeout, the
+    judge events, each in whole ms from the hook's start, names checked."""
+    kiro = {}
+    stages = {}
+    if started is not None:
+        for item in os.environ.get("PROBITY_KIRO_STAGES", "")[:4096].split():
+            name, _, at = item.partition("=")
+            if len(stages) >= LINE_STAGES or not LINE_NAME.fullmatch(name) or not LINE_STAGE_AT.fullmatch(at):
+                continue
+            ms = _since_start_ms(float(at.replace(",", ".")), started)
+            if ms is not None:
+                stages[name] = ms
+    if stages:
+        kiro["stages"] = stages
+    judges = []
+    for event in (events or [])[-LINE_JUDGE_EVENTS:]:
+        kind = event.get("event")
+        ms = _since_start_ms(event["at"] / 1000, started) if started is not None else None
+        if kind not in ("ask", "answer", "skip") or ms is None:
+            continue
+        judge = {"judge": event["judge"] if LINE_NAME.fullmatch(event["judge"]) else "(other)", "event": kind, "atMs": ms}
+        if kind == "answer":
+            if event.get("kind") in ("pass", "violation"):
+                judge["kind"] = event["kind"]
+            duration = event.get("durationMs")
+            if isinstance(duration, (int, float)) and not isinstance(duration, bool) and math.isfinite(duration) \
+                    and 0 <= duration <= LINE_MAX_MS:
+                judge["ms"] = round(duration)
+            if event.get("unavailable"):
+                judge["unavailable"] = True
+            if event.get("deadlineLimited") is True:
+                judge["deadlineLimited"] = True
+        judges.append(judge)
+    if judges:
+        kiro["judges"] = judges
+    return kiro
+
+
+def decision_entry(decision, by, kind=None, tool=None, session=None, reason=None, events=None, missing=None):
+    """One decision line (schema v1) for an outcome the shim decided. The
+    session rule is the wrapper's: under kiro-cli 3.x KIRO_SESSION_ID is
+    the root conversation, so when it differs from the event's own session,
+    the root is `session` and the event's session `agent`."""
+    env = os.environ
+    started = _hook_started()
+    hook_id = env.get("PROBITY_HOOK_ID", "")
+    harness = env.get("PROBITY_HARNESS", "")
+    now = time.time()
+    entry = {
+        "v": 1,
+        "id": hook_id if LINE_HOOK_ID.fullmatch(hook_id) else os.urandom(8).hex(),
+        "at": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + f".{int(now * 1000) % 1000:03d}Z",
+        "harness": harness if LINE_HARNESS.fullmatch(harness) else "kiro",
+    }
+    root = env.get("KIRO_SESSION_ID", "")
+    root = root if LINE_SESSION.fullmatch(root) else None
+    own = session if isinstance(session, str) and LINE_SESSION.fullmatch(session) else None
+    if root or own:
+        entry["session"] = root or own
+    if root and own and own != root:
+        entry["agent"] = own
+    entry["tool"] = tool if isinstance(tool, str) and LINE_TOOL.fullmatch(tool) else "(other)"
+    entry["decision"] = decision
+    entry["by"] = by
+    if kind:
+        entry["class"] = kind
+    if isinstance(reason, str):
+        # Imported here: hashlib takes about 6.6 ms to load, and every step of
+        # the shim runs this file, while only the rare shim line needs it.
+        import hashlib
+        # The reason as JavaScript holds it: a surrogate pair is one code
+        # point and a lone surrogate becomes U+FFFD, so the hash and the
+        # length are the wrapper's for the same text.
+        text = reason.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+        entry["reasonHash"] = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+        entry["reasonLen"] = len(text)
+    entry["ms"] = max(0, round((now - started) * 1000)) if started is not None else 0
+    if missing:
+        entry["missing"] = missing
+    kiro = _kiro_part(started, events)
+    if kiro:
+        entry["kiro"] = kiro
+    return entry
+
+
+def _detached(fn):
+    """Runs fn() in a grandchild that holds none of this process's
+    descriptors: 0, 1 and 2 point at /dev/null and every other inherited
+    descriptor is closed before anything else runs, in a session of its
+    own, and returns at once: the host reads the hook's output to its end,
+    so a child that kept it would hold the verdict. Python's buffers are
+    flushed first, so the child copies nothing out twice. When the fork
+    fails, nothing is written and the caller goes on to its verdict."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            pass
+    try:
+        pid = os.fork()
+    except (OSError, AttributeError):
+        return
+    if pid:
+        try:
+            os.waitpid(pid, 0)
+        except OSError:
+            pass
+        return
+    try:
+        # The first child only starts a session and forks, so the hook's
+        # wait for it is short; the grandchild gives up every descriptor
+        # before it does anything else.
+        os.setsid()
+        if os.fork():
+            os._exit(0)
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        try:
+            limit = os.sysconf("SC_OPEN_MAX")
+        except (ValueError, OSError):
+            limit = 1024
+        os.closerange(3, min(limit if limit > 0 else 1024, 65536))
+        fn()
+    except BaseException:
+        pass
+    finally:
+        os._exit(0)
+
+
+# JavaScript's String.prototype.trim and the off words, as
+# probity-kiro-decision-log.py and decision-log.mjs read PROBITY_DECISION_LOG,
+# so the hook can tell the log is off without loading the appender.
+_JS_SPACE = "\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+_JS_TRIM = re.compile(f"^[{_JS_SPACE}]+|[{_JS_SPACE}]+$")
+_LOG_OFF = {"off", "0", "false", "no", "none"}
+
+
+def decision_log_off():
+    setting = os.environ.get("PROBITY_DECISION_LOG")
+    return isinstance(setting, str) and _JS_TRIM.sub("", setting).lower() in _LOG_OFF
+
+
+def write_decision_line(entry):
+    """Writes the decision line `entry` (a dict, or a function that makes
+    one) through probity-kiro-decision-log.py, in a grandchild the shim does
+    not wait for. With the log off, nothing more is done. Otherwise the
+    hook only flushes and forks; the module is loaded, the entry built and
+    the line appended in the grandchild, under the module's 0.5 s bound,
+    so neither the load nor a stalled file system holds the verdict.
+    Never raises; with no decision-log module, nothing is written."""
+    try:
+        if decision_log_off():
+            return
+
+        def work():
+            module = _decision_log()
+            if module is None:
+                return
+            made = entry() if callable(entry) else entry
+            module.append_decision_line(made, project_dir=os.getcwd())
+        _detached(work)
+    except Exception:
+        pass
+
+
+def _say_line(*args, **kwargs):
+    write_decision_line(lambda: decision_entry(*args, **kwargs))
+
+
+def cmd_note(argv):
+    """`note DECISION BY CLASS`, the payload on stdin: the shim's line for an
+    outcome the shell script decided (Probity installed nowhere). Run in the
+    background after the verdict, so it writes in-process."""
+    try:
+        decision, by, kind = argv[:3]
+        try:
+            payload = json.load(sys.stdin)
+        except ValueError:
+            payload = {}
+        payload = payload if isinstance(payload, dict) else {}
+        module = _decision_log()
+        if module is not None:
+            module.append_decision_line(decision_entry(decision, by, kind, tool=payload.get("tool_name"),
+                                                       session=payload.get("session_id")),
+                                        project_dir=os.getcwd())
+    except Exception:
+        pass
+    return 0
+
+
 def cmd_run(argv):
     """Runs Probity; an error of the shim's own blocks the call as a timeout
     does (exit 124 and a reason), since an empty exit 1 let it through (#213)."""
@@ -693,6 +947,7 @@ def cmd_run(argv):
         except Exception:
             pass
         sys.stdout.write(message + "\n")
+        _say_line("error", "probity-kiro:error", "infra", reason=message)
         return 124
 
 
@@ -769,6 +1024,8 @@ def _run(argv):
                           judges=[dict(e, atMs=ms(e["at"] / 1000)) for e in events])
             write_log(log, record)
             sys.stdout.write(message + "\n")
+            _say_line("timeout", "probity-kiro:timeout", "timeout", tool=payload.get("tool_name"),
+                      session=payload.get("session_id"), reason=message, events=events)
             return 124
         text = out.decode("utf-8", "replace")
         reason = deny_reason(text)
@@ -779,6 +1036,18 @@ def _run(argv):
             record["reason"] = reason[:LOG_REASON_LIMIT]
         write_log(log, record)
         sys.stdout.buffer.write(out)
+        # The wrapper wrote this call's line unless it is not there (the
+        # bare probity bin) or ended without a verdict and not by one of its
+        # own exits (0 or 2): killed, or Node failing to start it.
+        line = None
+        bare = os.path.basename(command[0]) == "probity"
+        if bare and (reason or process.returncode == 0):
+            line = ("deny" if reason else "allow", "probity-kiro:bare-probity", None)
+        elif not reason and (bare or process.returncode not in (0, 2)):
+            line = ("error", "probity-kiro:run", "infra")
+        if line:
+            _say_line(*line, tool=payload.get("tool_name"), session=payload.get("session_id"), reason=reason,
+                      missing=["trace"] if line[1] == "probity-kiro:bare-probity" else None)
         return process.returncode
     finally:
         # An error of the shim's own must not leave Probity or its judges running.
@@ -805,7 +1074,15 @@ def cmd_install():
 def main(argv):
     mode = argv[1] if len(argv) > 1 else ""
     if mode == "event":
-        return cmd_event()
+        try:
+            return cmd_event()
+        except Exception:
+            # The shim blocks a translator that fails (exit 1, the traceback
+            # on stderr, as before); the line says so.
+            _say_line("error", "probity-kiro:translate", "infra")
+            raise
+    if mode == "note":
+        return cmd_note(argv[2:])
     if mode == "reason":
         return cmd_reason()
     if mode == "install":
@@ -816,7 +1093,7 @@ def main(argv):
         return cmd_deadline()
     if mode == "run":
         return cmd_run(argv[2:])
-    sys.stderr.write("usage: probity-kiro-translate.py {event|reason|transcript-path|deadline|run|install}\n")
+    sys.stderr.write("usage: probity-kiro-translate.py {event|reason|transcript-path|deadline|run|install|note}\n")
     return 64
 
 

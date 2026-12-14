@@ -4,10 +4,12 @@
 
 Run: python3 hooks/probity/kiro/probity-kiro-log.test.py
 
-The log lives in <tmpdir>/probity-kiro-judge, a shared directory on most
-systems. Another local user could create that directory first, or plant a
-symlink at it or at the log file, and have the shim append to a file of
-their choosing. The agent being judged runs as the same user, so with a
+The log is deprecated (#267): it is written only when PROBITY_KIRO_LOG
+names a path, and its old default in the shared temp directory is no
+longer used. Where it lived there, another local user could create that
+directory first, or plant a symlink at it or at the log file, and have the
+shim append to a file of their choosing; any directory the user names is
+checked the same way. The agent being judged runs as the same user, so with a
 free-form shell it can put a named pipe, a hard link or a symlink at the
 log path. The shim writes the log after Probity's deadline has ended, and
 kiro-cli 3.x lets a call through once its hook has run 60 s, so a write
@@ -168,29 +170,23 @@ with tempfile.TemporaryDirectory() as tmp:
     check("...and a directory chosen through PROBITY_KIRO_LOG keeps its mode",
           stat.S_IMODE(group_dir.stat().st_mode) == 0o770, oct(group_dir.stat().st_mode))
 
-    # The default directory, left 0775 by an older kiroJudge under umask
-    # 002, is tightened to 0700 once it is known to be a real directory of
-    # this user's.
+    # PROBITY_KIRO_LOG is deprecated (#267): unset, the old default in the
+    # temp folder is no longer written, and a directory left there by an
+    # older release, or a symlink at it, is not touched.
     default_tmp = base / "default-tmp"
     default_tmp.mkdir(mode=0o700)
     default_dir = default_tmp / "probity-kiro-judge"
     default_dir.mkdir()
     default_dir.chmod(0o775)
     result = run_step(None, stub, env_extra={"TMPDIR": str(default_tmp)})
-    check("a 0775 default log directory is tightened to 0700 and the record written",
-          denied(result) and stat.S_IMODE(default_dir.stat().st_mode) == 0o700 and result[3] == ""
-          and len((default_dir / "shim-log.jsonl").read_text().splitlines()) == 1,
-          (oct(default_dir.stat().st_mode), result))
-    default_link_tmp = base / "default-link-tmp"
-    default_link_tmp.mkdir(mode=0o700)
-    linked_target = base / "default-link-target"
-    linked_target.mkdir()
-    linked_target.chmod(0o775)
-    (default_link_tmp / "probity-kiro-judge").symlink_to(linked_target)
-    result = run_step(None, stub, env_extra={"TMPDIR": str(default_link_tmp)})
-    check("...but a symlink at the default directory is refused and its target left as it was",
-          denied(result) and stat.S_IMODE(linked_target.stat().st_mode) == 0o775 and not any(linked_target.iterdir())
-          and "directory is a symlink" in result[3], (oct(linked_target.stat().st_mode), result))
+    check("with PROBITY_KIRO_LOG unset, the old default log is not written and its directory is left as it was",
+          denied(result) and stat.S_IMODE(default_dir.stat().st_mode) == 0o775 and result[3] == ""
+          and not any(default_dir.iterdir()), (oct(default_dir.stat().st_mode), result))
+    empty_tmp = base / "empty-tmp"
+    empty_tmp.mkdir(mode=0o700)
+    result = run_step("", stub, env_extra={"TMPDIR": str(empty_tmp)})
+    check("...and an empty PROBITY_KIRO_LOG writes nothing to the temp folder either",
+          denied(result) and not any(empty_tmp.iterdir()) and result[3] == "", (list(empty_tmp.iterdir()), result))
 
     # /tmp is world-writable with the sticky bit; the log refuses it too.
     sticky_dir = base / "sticky"
@@ -282,34 +278,18 @@ with tempfile.TemporaryDirectory() as tmp:
           swapped and not any(target.iterdir()) and (moved / "shim-log.jsonl").read_text().strip() == '{"outcome": "allow"}'
           and err == "", (list(target.iterdir()), err))
 
-    # The default directory is tightened through its descriptor. A chmod by
-    # path would follow a symlink swapped in after the open and make its
-    # target, any directory of the user's, 0700.
-    tighten_tmp = base / "tighten-swap-tmp"
-    tighten_tmp.mkdir(mode=0o700)
-    directory = tighten_tmp / "probity-kiro-judge"
-    directory.mkdir()
-    directory.chmod(0o775)
-    moved = base / "tighten-swap-moved"
-    target = base / "tighten-swap-target"
-    target.mkdir()
-    target.chmod(0o775)
-    real_tempdir = translate.tempfile.tempdir
+    # Nothing is tightened any more: the only directory the shim ever
+    # changed was the old default, which is no longer written (#267).
     configured = os.environ.pop("PROBITY_KIRO_LOG", None)
-    translate.tempfile.tempdir = str(tighten_tmp)
     try:
-        default = translate.log_path() == str(directory / "shim-log.jsonl")
-        swapped, err = write_with_swap(directory, lambda: (directory.rename(moved), directory.symlink_to(target)), True)
+        unset = translate.log_path()
+        os.environ["PROBITY_KIRO_LOG"] = "off"
+        off = translate.log_path()
     finally:
-        translate.tempfile.tempdir = real_tempdir
+        os.environ.pop("PROBITY_KIRO_LOG", None)
         if configured is not None:
             os.environ["PROBITY_KIRO_LOG"] = configured
-    check("a symlink swapped in after the default directory's open: the directory is tightened through its "
-          "descriptor, and the symlink's target keeps its mode",
-          default and swapped and stat.S_IMODE(target.stat().st_mode) == 0o775 and not any(target.iterdir())
-          and stat.S_IMODE(moved.stat().st_mode) == 0o700
-          and (moved / "shim-log.jsonl").read_text().strip() == '{"outcome": "allow"}' and err == "",
-          (default, oct(target.stat().st_mode), oct(moved.stat().st_mode), err))
+    check("log_path is None when PROBITY_KIRO_LOG is unset or off", unset is None and off is None, (unset, off))
 
     # The file owner check: fstat of the log file reports another user.
     owner_dir = base / "file-owner"

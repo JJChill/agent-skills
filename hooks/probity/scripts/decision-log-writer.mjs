@@ -161,21 +161,36 @@ export function hashPath(key, path) {
 /**
  * `line` with `file` and each of `writes` hashed under `key`; with no
  * key, both are dropped and `missing` says so, so no path is ever
- * written in plain when hashing was asked for.
+ * written in plain when hashing was asked for. Every key keeps its place
+ * in schema order (`rules`, then `kiro`, then `truncated` last); a new
+ * `missing` goes where the schema puts it, after `ms`. The hook measured
+ * the line before the paths were hashed, so a line that loses `kiro` to
+ * the cap there may have fitted with its hashed paths.
  */
 export function withHashedPaths(line, key) {
   if (line.file === undefined && line.writes === undefined) return line
-  const { rules, ...rest } = line
-  const out = { ...rest }
-  if (key) {
-    if (typeof out.file === 'string') out.file = hashPath(key, out.file)
-    if (Array.isArray(out.writes)) out.writes = out.writes.map((path) => hashPath(key, String(path)))
-  } else {
-    delete out.file
-    delete out.writes
-    out.missing = [...(Array.isArray(out.missing) ? out.missing : []), 'paths']
+  const out = {}
+  const addMissing = () => {
+    out.missing = [...(Array.isArray(line.missing) ? line.missing : []), 'paths']
   }
-  return rules === undefined ? out : { ...out, rules }
+  let missingPlaced = Boolean(key)
+  for (const [name, value] of Object.entries(line)) {
+    if (!missingPlaced && (name === 'missing' || name === 'rules' || name === 'kiro' || name === 'truncated')) {
+      addMissing()
+      missingPlaced = true
+      if (name === 'missing') continue
+    }
+    if (name === 'file' || name === 'writes') {
+      if (!key) continue
+      if (name === 'file' && typeof value === 'string') out.file = hashPath(key, value)
+      else if (name === 'writes' && Array.isArray(value)) out.writes = value.map((path) => hashPath(key, String(path)))
+      else out[name] = value
+      continue
+    }
+    out[name] = value
+  }
+  if (!missingPlaced) addMissing()
+  return out
 }
 
 /** Notes `problem` in the errors file beside the log ({@link errorsFileFor}), through the same appender; best effort. */

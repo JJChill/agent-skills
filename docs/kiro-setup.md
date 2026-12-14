@@ -18,6 +18,7 @@ Assets live in [`hooks/probity/kiro/`](../hooks/probity/kiro/):
 |------|------|
 | `probity-kiro.sh` | preToolUse shim: translates a Kiro tool event to Probity's claude-code contract and back |
 | `probity-kiro-translate.py` | `event` (Kiro event → claude payload) and `reason` (deny → reason) helpers |
+| `probity-kiro-decision-log.py` | writes the decision-log lines the shim writes itself (see [the decision log](../hooks/probity/docs/options.md#lines-the-kiro-shim-writes)) |
 | `kiro-transcript-to-claude.py` | transduces Kiro's session JSONL to the Anthropic shape Probity's history rules read |
 | `skill-activation-forced-eval.sh` | userPromptSubmit hook that forces explicit skill evaluation each turn |
 | `kiro-agent.template.json` | agent config template wiring the skills, permission rules and both hooks |
@@ -166,6 +167,7 @@ Copy the shim files from the installed `@jjchill/probity-rules` package's `kiro/
 mkdir -p .kiro/hooks
 cp node_modules/@jjchill/probity-rules/kiro/probity-kiro.sh            .kiro/hooks/
 cp node_modules/@jjchill/probity-rules/kiro/probity-kiro-translate.py  .kiro/hooks/
+cp node_modules/@jjchill/probity-rules/kiro/probity-kiro-decision-log.py .kiro/hooks/
 cp node_modules/@jjchill/probity-rules/kiro/kiro-transcript-to-claude.py .kiro/hooks/
 cp node_modules/@jjchill/probity-rules/kiro/skill-activation-forced-eval.sh .kiro/hooks/
 chmod +x .kiro/hooks/*.sh .kiro/hooks/*.py
@@ -176,6 +178,14 @@ and runs `node_modules/.bin/probity-claude` (or `node_modules/.bin/probity` on a
 install without it), so no path edits are needed.
 Once these are installed, `/probity-update` refreshes them automatically whenever
 the package ships changes — you don't need to repeat this step by hand.
+Replace the shim files together, never one at a time. An older
+`probity-kiro.sh` beside a newer `probity-kiro-translate.py` still gives
+the same verdicts, but it exports no hook id, so the shim's own
+decision-log lines and the wrapper's no longer share an `id`, its
+not-installed path writes no line, and its "gave no verdict" message
+still says the shim log records each outcome, which is no longer true.
+Without `probity-kiro-decision-log.py` the shim works as before and
+writes no decision-log lines of its own.
 
 ### 3. Add the agent
 
@@ -271,26 +281,33 @@ commands already point at the scripts you copied in step 2.
 
 ---
 
-## The shim's log
+## The shim's old log
 
-Kiro keeps no hook output, so the shim appends one JSON line per judged
-call to `<tmpdir>/probity-kiro-judge/shim-log.jsonl`. `PROBITY_KIRO_LOG`
-moves it and `off` turns it off. It rolls over to `.1` at 5 MB. A line can
-quote the code being judged, so keep the log outside the repository.
+`PROBITY_KIRO_LOG` is deprecated. The
+[decision log](../hooks/probity/docs/options.md#decision-log) now records
+every judged call under Kiro, including the outcomes only the
+shim sees, such as its own timeout (see
+[Lines the Kiro shim writes](../hooks/probity/docs/options.md#lines-the-kiro-shim-writes)).
+
+Set to a path, `PROBITY_KIRO_LOG` still gets the shim's old line there,
+one JSON line per judged call, and it rolls over to `.1` at 5 MB. Unset,
+empty or `off`, nothing is written: the shim no longer writes
+`<tmpdir>/probity-kiro-judge/shim-log.jsonl`. A folder an older release
+left there is not touched. You can remove the old `shim-log.jsonl` by
+hand; `kiroJudge` still keeps its working directory and `judge-chain.json`
+in that folder. A line in the old log can quote the code being judged, so
+keep a named log outside the repository.
 
 The log is written after Probity's deadline, and kiro-cli 3.x lets a call
 through once its hook has run 60 s, so a log write that blocked would turn
-a deny into an allow. From the release after 0.4.76 the shim refuses the
-log, and drops the record, when:
+a deny into an allow. The shim refuses the log, and drops the record,
+when:
 
 - **the directory** is a symlink, is not a directory, belongs to another
   user, or is group- or world-writable. That includes `/tmp` itself, which
-  is world-writable with the sticky bit: put a custom log in a directory
-  of your own, such as one under the project with mode 755, or under
-  `<tmpdir>/probity-kiro-judge` (created with mode 700). The shim makes the
-  default `<tmpdir>/probity-kiro-judge` 0700 when an older version left it
-  group-writable; it never changes a directory you chose through
-  `PROBITY_KIRO_LOG`.
+  is world-writable with the sticky bit: put the log in a directory of
+  your own, such as one under the project with mode 755. The shim never
+  changes a directory you chose.
 - **the file** is not a regular file (a named pipe, a device), belongs to
   another user, or has more than one link. The shim opens it without
   following a symlink and without waiting for a named pipe's reader, and
@@ -306,13 +323,13 @@ call is blocked. What kiro-cli does with the stderr of a hook that exits
 for an allowed call. The verdict is unaffected either way.
 
 **Keep agents out of the log directory.** The agent being judged runs as
-you, so these checks stop it redirecting the log but not deleting or
+you, so these checks stop it redirecting a log but not deleting or
 filling it. An agent held to a shell allowlist can't reach the directory.
-For any agent with a free-form shell and a deny list, add the log
-directory (`probity-kiro-judge`, or the directory of your
-`PROBITY_KIRO_LOG`) to that agent's denied shell commands. A deny list on
-a free-form shell can be worked around, so treat it as a stopgap. The
-template in step 3 has no shell rules, so it has nothing to add.
+For any agent with a free-form shell and a deny list, add the directory
+of your `PROBITY_KIRO_LOG`, if you set one, to that agent's denied shell
+commands. A deny list on a free-form shell can be worked around, so treat
+it as a stopgap. The template in step 3 has no shell rules, so it has
+nothing to add.
 
 The log directory is not the only way in. An agent that can start a
 process that outlives its shell call (a background job, `nohup`, a
@@ -360,13 +377,17 @@ mode 600. Claude Code and Kiro sessions can share one file.
 **The decision log.** `probity-claude` also writes one line per call to
 the decision log, which is on by default (see
 [the decision log](../hooks/probity/docs/options.md#decision-log)). The
-shim's payload has no `hook_event_name`, but the shim exports its start
-time as `PROBITY_KIRO_HOOK_STARTED`, and the wrapper labels a call that
-carries it `kiro` itself, so the hook commands need no `PROBITY_HARNESS`.
-With that label a line keeps the first 500 characters of a deny reason
-by default; put `PROBITY_DECISION_LOG_REASONS=0` in front of the hook
-commands to keep none. `PROBITY_DECISION_LOG=off` turns the decision log
-off.
+shim exports `PROBITY_HARNESS=kiro`, unless the hook command already sets
+`PROBITY_HARNESS`, and its start time as `PROBITY_KIRO_HOOK_STARTED`, which
+the wrapper also takes as the mark of a Kiro call, so the hook commands
+need no setting for the label. The shim also exports one `PROBITY_HOOK_ID`
+per call, so the line the wrapper writes and any line the shim writes
+itself share an `id`. With the `kiro` label a line keeps the first 500
+characters of a deny reason by default; put
+`PROBITY_DECISION_LOG_REASONS=0` in front of the hook commands to keep
+none. The shim's own lines never keep reason text.
+`PROBITY_DECISION_LOG=off` turns the decision log off for the wrapper and
+the shim.
 
 ---
 
