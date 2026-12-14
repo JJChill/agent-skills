@@ -173,7 +173,7 @@ export function withHashedPaths(line, key) {
   const addMissing = () => {
     out.missing = [...(Array.isArray(line.missing) ? line.missing : []), 'paths']
   }
-  let missingPlaced = key !== null && key !== undefined
+  let missingPlaced = Boolean(key)
   for (const [name, value] of Object.entries(line)) {
     if (!missingPlaced && (name === 'missing' || name === 'rules' || name === 'kiro' || name === 'truncated')) {
       addMissing()
@@ -182,7 +182,9 @@ export function withHashedPaths(line, key) {
     }
     if (name === 'file' || name === 'writes') {
       if (!key) continue
-      out[name] = name === 'file' ? (typeof value === 'string' ? hashPath(key, value) : value) : Array.isArray(value) ? value.map((path) => hashPath(key, String(path))) : value
+      if (name === 'file' && typeof value === 'string') out.file = hashPath(key, value)
+      else if (name === 'writes' && Array.isArray(value)) out.writes = value.map((path) => hashPath(key, String(path)))
+      else out[name] = value
       continue
     }
     out[name] = value
