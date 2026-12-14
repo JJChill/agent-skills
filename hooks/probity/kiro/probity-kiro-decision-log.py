@@ -33,8 +33,8 @@ in time also keeps this off its own path. Nothing here raises: a line
 that can't be written is lost, and the call returns a short fixed reason
 that never holds the line or a path.
 
-Python 3.6 or later, standard library only. Loaded by
-`probity-kiro-translate.py` from the same folder.
+Python 3.6 or later, standard library only. Written for the Kiro shim
+(`probity-kiro-translate.py`), to be kept in the same folder as it.
 """
 import datetime
 import errno
@@ -93,7 +93,11 @@ def _overrun(signum, frame):
 
 def _bounded(fn, *args, **kwargs):
     """fn(...) under an APPEND_LIMIT_S timer: its result, or "timed out".
-    Restores the SIGALRM handler and clears the timer on return."""
+    Restores the caller's SIGALRM handler on return. Not reentrant, and it
+    replaces any ITIMER_REAL timer the caller had running: that timer is
+    cancelled, not resumed. A timer that fires just after a successful
+    write, before it is cleared, reports "timed out" for a line that was
+    written."""
     if not hasattr(signal, "setitimer") or threading.current_thread() is not threading.main_thread():
         return fn(*args, **kwargs)
     try:
@@ -217,7 +221,9 @@ def decision_log_target(env=None, home=None, project_dir=None, now=None):
         if path.startswith("~/"):
             if not _usable_home(home):
                 return {"problem": "PROBITY_DECISION_LOG: no home directory for ~/"}
-            path = os.path.join(home, path[2:])
+            # Node's join(home, rest): the rest is joined even when it starts
+            # with a slash, where os.path.join would throw the home away.
+            path = os.path.normpath(home + "/" + path[2:])
         if not os.path.isabs(path):
             return {"problem": "PROBITY_DECISION_LOG: not an absolute path"}
         path = _resolve(path)

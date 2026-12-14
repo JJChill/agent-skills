@@ -153,6 +153,35 @@ with tempfile.TemporaryDirectory() as tmp:
           all(target.get("problem") == dl.RESERVED_NAME and target.get("instead") == "/logs/decisions.jsonl"
               for target in reserved), reserved)
 
+    # The same settings through Node's decisionLogTarget: `~//` keeps the
+    # home (Node's join), and JavaScript's trim, not Python's strip, decides
+    # what is "off" (U+0085 and U+001C are not trimmed; NBSP and BOM are).
+    forms = ["~//x.jsonl", "~//tmp/d.jsonl", "~/a//b/", "~/../x.jsonl", "\x85off", "\x1coff", "\u00a0off\ufeff",
+             "\ufeffoff", " off\u2028", "/logs/./a/../b.jsonl"]
+    node = subprocess.run(
+        ["node", "--input-type=module", "-e",
+         f"import {{ decisionLogTarget }} from {json.dumps(_NODE_MODULE.as_uri())}\n"
+         "const now = new Date('2026-12-08T10:15:02.123Z')\n"
+         "process.stdout.write(JSON.stringify(JSON.parse(process.argv[1]).map((value) =>"
+         " decisionLogTarget({ env: { PROBITY_DECISION_LOG: value }, home: '/h', projectDir: '/p', now }) ?? 'off')))\n",
+         json.dumps(forms)], capture_output=True, text=True, timeout=30)
+    node_targets = json.loads(node.stdout) if node.returncode == 0 else node.stderr
+    python_targets = [dl.decision_log_target(env={"PROBITY_DECISION_LOG": v}, home="/h", project_dir="/p", now=NOW) or "off"
+                      for v in forms]
+    check("PROBITY_DECISION_LOG forms give the target Node gives: ~// keeps the home, and only JavaScript's spaces are trimmed",
+          python_targets == node_targets and python_targets[0]["file"] == "/h/x.jsonl"
+          and python_targets[1]["file"] == "/h/tmp/d.jsonl" and python_targets[4] != "off" and python_targets[5] != "off"
+          and python_targets[6] == "off" and python_targets[7] == "off",
+          list(zip(map(repr, forms), python_targets, node_targets if isinstance(node_targets, list) else [])))
+
+    # A target that is a problem gets no errors note anywhere.
+    quiet = scratch()
+    problem = in_child("import os\nos.chdir(sys.argv[1])\n"
+                       "print(json.dumps(dl.append_decision_line({'v': 1}, env={'PROBITY_DECISION_LOG': 'rel/errors-test.jsonl'})))\n",
+                       quiet, cwd=quiet)
+    check("a target that is a problem writes no errors note, and nothing else",
+          problem == "PROBITY_DECISION_LOG: not an absolute path" and list(quiet.iterdir()) == [], (problem, list(quiet.iterdir())))
+
     repo = repository(scratch())
     key = dl.repository_key(str(repo))
     default = dl.decision_log_target(env={}, home="/h", project_dir=str(repo), now=NOW)
@@ -216,12 +245,21 @@ with tempfile.TemporaryDirectory() as tmp:
     orphan = shared / "orphan"
     orphan.mkdir()
     (orphan / ".git").write_text(f"gitdir: {shared / 'nowhere' / '.git' / 'worktrees' / 'orphan'}\n")
+    # A .git that is a symlink to a regular `gitdir:` file: Node never
+    # follows the link to read it, so the folder is keyed as it stands.
+    via_file = shared / "via-file"
+    via_file.mkdir()
+    (shared / "gitfile").write_text(f"gitdir: {plain / '.git'}\n")
+    (via_file / ".git").symlink_to(shared / "gitfile")
     case = shared / "plain" / "SRC"
     case_root = shared / "PLAIN"
     case_nogit = shared / "NO GIT HERE"
     nfd = shared / unicodedata.normalize("NFD", "a b:c\u00e9 \u65e5")
     paths = [plain, plain / "src", plain / "nested", plain / "nested" / "src", shared / "sibling", bare,
              shared / "bare-one", holder, unsafe, unsafe / "src", nogit, linked, orphan, shared / "does-not-exist"]
+    via_file_at = len(paths)
+    paths.append(via_file)
+    case_at = len(paths)
     if case_root.exists():
         paths += [case_root, case_nogit]
     if case.exists():
@@ -243,7 +281,9 @@ with tempfile.TemporaryDirectory() as tmp:
           and python_keys[7].startswith("holder-"), python_keys)
     if case_root.exists():
         check("...a repository or a plain folder spelled in another case gets the key of the folder on disk",
-              python_keys[14] == python_keys[0] and python_keys[15] == python_keys[10], python_keys)
+              python_keys[case_at] == python_keys[0] and python_keys[case_at + 1] == python_keys[10], python_keys)
+    check("...and a .git symlink to a gitdir file keys the folder itself, as Node does",
+          python_keys[via_file_at].startswith("via-file-") and python_keys[via_file_at] != python_keys[0], python_keys)
     if case.exists():
         check("...a path spelled in another case gets the key of the folder on disk", python_keys[-1 - nfd.exists()] == python_keys[0])
     else:
@@ -608,18 +648,41 @@ with tempfile.TemporaryDirectory() as tmp:
     check("...and so is append_decision_line, the repository key lookup included",
           problem == "timed out" and took < 1.5, (problem, took))
 
-    # 8 processes at once leave only whole lines.
+    # The caller's SIGALRM handler is back after a bounded call, whether
+    # the call finished or ran out of time.
+    import signal
+    mine = lambda signum, frame: None
+    previous = signal.signal(signal.SIGALRM, mine)
+    try:
+        _, quick = state_target()
+        dl.append_line(quick, "x\n")
+        after_success = signal.getsignal(signal.SIGALRM)
+        _, slow = state_target()
+        overrun = patched("mkdir", lambda real: lambda *a, **k: (time.sleep(5), real(*a, **k))[1],
+                          lambda: dl.append_line(slow, "x\n"))
+        after_overrun = signal.getsignal(signal.SIGALRM)
+    finally:
+        signal.signal(signal.SIGALRM, previous)
+    check("the caller's SIGALRM handler is back after a bounded call, on success and on overrun",
+          after_success is mine and overrun == "timed out" and after_overrun is mine, (after_success, overrun, after_overrun))
+
+    # 8 processes at once leave only whole lines. The 0.5 s bound is raised
+    # to 30 s in the children: under load a process can wait longer than
+    # 0.5 s for the CPU or the file system, and this test is about whole
+    # lines, not the bound, which the stall tests above pin.
     _, target = state_target()
     start_at = time.time() + 1.0
     writer = (
+        "dl.APPEND_LIMIT_S = 30\n"
         "target, writer, start = json.loads(sys.argv[1]), int(sys.argv[2]), float(sys.argv[3])\n"
         "while time.time() < start: pass\n"
-        "failed = 0\n"
+        "failed = []\n"
         "for n in range(40):\n"
         "    size = 1024 + (n * 7919 + writer * 104729) % 3000\n"
         "    head = json.dumps({'writer': writer, 'n': n, 'pad': ''}, separators=(',', ':'))\n"
         "    line = head[:-2] + 'x' * (size - len(head)) + '\"}\\n'\n"
-        "    if dl.append_line(target, line) is not None: failed += 1\n"
+        "    problem = dl.append_line(target, line)\n"
+        "    if problem is not None: failed.append(problem)\n"
         "print(json.dumps(failed))\n"
     )
     script = ("import importlib.util, json, sys, time\nsys.dont_write_bytecode = True\n"
@@ -644,7 +707,23 @@ with tempfile.TemporaryDirectory() as tmp:
         except (ValueError, KeyError):
             whole = False
     check("8 processes appending 40 lines of 1 to 4 KB each at once, with no levels in place, leave every line whole",
-          outputs == ["0"] * 8 and whole and len(seen) == 320, (outputs, len(lines)))
+          outputs == ["[]"] * 8 and whole and len(seen) == 320, (outputs, len(lines)))
+
+    # The same open, retried only for ENOENT: any other error fails at once.
+    _, target = state_target()
+    make_levels(target)
+    os.symlink(scratch() / "elsewhere.jsonl", target["file"])
+    opens = []
+
+    def counting(real):
+        def opening(path, flags, *args, **kwargs):
+            if str(path) == os.path.basename(target["file"]):
+                opens.append(path)
+            return real(path, flags, *args, **kwargs)
+        return opening
+    problem = patched("open", counting, lambda: dl.append_line(target, "x\n"))
+    check("only ENOENT is retried on the file's open: a symlink there fails at the first open",
+          problem == "open failed: ELOOP" and len(opens) == 1, (problem, len(opens)))
 
     # --- The line, and a dropped line's note ----------------------------------
     entry = {"v": 1, "id": "5f0c2a9e1b7d4c36", "at": "2026-12-08T10:15:02.123Z", "harness": "kiro", "tool": "Edit",
@@ -660,6 +739,23 @@ with tempfile.TemporaryDirectory() as tmp:
     check("an entry that is not a JSON object gives no line",
           dl.format_decision_line([1]) is None and dl.format_decision_line({"x": float("nan")}) is None
           and dl.format_decision_line({"x": object()}) is None)
+
+    # A line of exactly the cap is kept, and one byte more is cut, as the
+    # Node port does.
+    def at_size(size):
+        head = {"v": 1, "id": "5f0c2a9e1b7d4c36", "decision": "deny", "pad": ""}
+        return dict(head, pad="p" * (size - len(json.dumps(head, separators=(",", ":"))) - 1))
+    sized = [at_size(4096), at_size(4097)]
+    node = subprocess.run(
+        ["node", "--input-type=module", "-e",
+         f"import {{ formatDecisionLine }} from {json.dumps(_NODE_MODULE.as_uri())}\n"
+         "process.stdout.write(JSON.stringify(JSON.parse(process.argv[1]).map((e) => formatDecisionLine(e))))\n",
+         json.dumps(sized)], capture_output=True, text=True, timeout=30)
+    node_lines = json.loads(node.stdout) if node.returncode == 0 else node.stderr
+    python_lines = [dl.format_decision_line(e) for e in sized]
+    check("a line of exactly 4,096 bytes is kept and one of 4,097 is cut, each as formatDecisionLine gives it",
+          len(python_lines[0].encode()) == 4096 and "truncated" not in python_lines[0] and '"truncated":true' in python_lines[1]
+          and node_lines == python_lines, (node_lines, [len(x.encode()) for x in python_lines]))
 
     log = scratch() / "mine.jsonl"
     env = {"PROBITY_DECISION_LOG": str(log)}
