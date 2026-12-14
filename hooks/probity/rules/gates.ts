@@ -17,6 +17,7 @@ import {
 import { commitFiles } from './commit-files.js'
 import { withJudgeTask } from './judge-task.js'
 import { sessionCwd } from './shell-writes.js'
+import { JUDGE_FAILURE_REASON, PROVIDER_UNAVAILABLE, isJudgeUnavailable, isUnjudgedDeny, judgeOutput } from './trace-forms.js'
 
 /**
  * Language-neutral gate rules. These accumulated in the Kotlin preset
@@ -1315,54 +1316,9 @@ function lastSentence(text: string): string {
   return sentences[sentences.length - 1] ?? ''
 }
 
-// Reasons Probity's verdict plumbing produces when the AI judge never
-// returned a verdict at all — the validator's raw output was not JSON,
-// had the wrong shape, or the SDK stream produced no result. None of
-// these is a code-policy judgment of the pending write. The
-// "<name> judge unavailable" form comes from this package's own judges
-// (rules/kiro-judge.ts): the judge could not be started or answered
-// nothing.
-const JUDGE_FAILURE_REASON =
-  /^(?:could not parse verdict from validator output|validator returned unexpected shape|expected string result from validator|no result message received|enforceTdd: no AI agent available|\w+ judge unavailable)/
-
-// Judge failures that mean "no service": nothing to retry against this
-// judge, so a judge chain moves on to the next one.
-const JUDGE_UNAVAILABLE_REASON =
-  /^(?:\w+ judge unavailable|no result message received|expected string result from validator|enforceTdd: no AI agent available)/
-
-/**
- * Whether a verdict's reason says the judge gave no verdict because it
- * is unavailable, rather than judging the write: one of this package's
- * judges could not be started or answered nothing, the SDK stream
- * ended without a result, or the provider reports a spend limit,
- * quota, rate limit or authentication failure. Output that was simply
- * not valid JSON is not unavailability: the judge is up, and
- * `withJudgeFailureDiagnostics` asks it again.
- */
-export function isJudgeUnavailable(reason: string): boolean {
-  if (JUDGE_UNAVAILABLE_REASON.test(reason)) return true
-  return JUDGE_FAILURE_REASON.test(reason) && PROVIDER_UNAVAILABLE.test(judgeOutput(reason))
-}
-
-// The two deny texts `withJudgeFailureDiagnostics` gives a write the
-// judge did not judge. The rule name may hold brackets (a wrapped chain).
-const UNJUDGED_DENY = /^Probity's AI judge \(.*?\) (?:returned no verdict|answered twice, but not in the expected format)/
-
-/**
- * Whether a rule's deny reason says the write was not judged: the judge
- * was unavailable or gave no verdict that could be parsed, whether or
- * not `withJudgeFailureDiagnostics` rewrote the reason. A malformed
- * answer that reads as a deny is the judge's verdict, so it is not.
- * Lets a report split infrastructure failures from policy denies.
- */
-export function isUnjudgedDeny(reason: string): boolean {
-  return JUDGE_FAILURE_REASON.test(reason) || UNJUDGED_DENY.test(reason)
-}
-
-// Provider messages that mean "no service" rather than "bad output":
-// spend/credit limits, quota, rate limits, and auth failures.
-const PROVIDER_UNAVAILABLE =
-  /spend limit|usage[- ]credits|credit balance|out of credits|quota|rate[- ]limit|too many requests|overloaded|unauthori[sz]ed|authentication|invalid api key|\b(?:401|403|429|529)\b/i
+// The judge-failure forms and the two predicates live in trace-forms.ts,
+// which the hook loads on every call without this module.
+export { isJudgeUnavailable, isUnjudgedDeny }
 
 const JUDGE_OUTPUT_EXCERPT = 300
 
@@ -1375,10 +1331,6 @@ const TRANSIENT_JUDGE_FAILURE =
   /^(?:could not parse verdict from validator output|validator returned unexpected shape|expected string result from validator|no result message received)/
 
 const UNPARSED_OUTPUT = /^could not parse verdict from validator output:\s*/
-
-function judgeOutput(reason: string): string {
-  return reason.replace(JUDGE_FAILURE_REASON, '').replace(/^\s*:/, '').trim()
-}
 
 function isTransientFailure(reason: string): boolean {
   return TRANSIENT_JUDGE_FAILURE.test(reason) && !PROVIDER_UNAVAILABLE.test(judgeOutput(reason))

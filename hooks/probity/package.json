@@ -32,6 +32,7 @@
     "scripts/probity-claude.mjs",
     "scripts/probity-claude-runs.mjs",
     "scripts/decision-log.mjs",
+    "scripts/decision-log-writer.mjs",
     "kiro/kiro-agent.template.json",
     "kiro/kiro-transcript-to-claude.py",
     "kiro/probity-kiro-translate.py",
