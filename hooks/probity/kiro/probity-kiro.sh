@@ -53,9 +53,9 @@ else
 fi
 export PROBITY_HOOK_ID
 export PROBITY_HARNESS="${PROBITY_HARNESS:-kiro}"
-# When each step before Probity finishes, for the shim's log: a stall before
-# Probity starts is then traced to a step (#200). bash 5 gives microseconds;
-# macOS's bash 3.2 falls back to whole seconds.
+# When each step before Probity finishes, for the decision line's kiro.stages:
+# a stall before Probity starts is then traced to a step (#200, #267). bash 5
+# gives microseconds; macOS's bash 3.2 falls back to whole seconds.
 STAGES=""
 stage() { STAGES="${STAGES:+$STAGES }$1=${EPOCHREALTIME:-$(date +%s)}"; }
 
