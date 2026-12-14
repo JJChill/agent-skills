@@ -41,7 +41,23 @@ export type LineFacts = {
   tool: string
   file?: string
   writes?: string[]
+  /** The Kiro shim's timings, checked by the line ({@link kiroPart}). */
+  kiro?: KiroFacts
 }
+
+/** What the Kiro shim passes on: when each of its steps before Probity ended, in whole ms from the hook's start. */
+export type KiroFacts = { stages?: Record<string, number> }
+
+/** The most stages a line keeps, and the longest a stage may be from the hook's start. */
+export const MAX_KIRO_STAGES = 16
+export const MAX_KIRO_STAGE_MS = 3_600_000
+
+/**
+ * The longest line, newline included: `LINE_CAP` in
+ * `scripts/decision-log.mjs`, which this module does not import so that
+ * it stays a pure function in `rules/`.
+ */
+const LINE_BYTES = 4096
 
 export type Decision = 'allow' | 'deny' | 'timeout' | 'error'
 export type DenyClass = 'policy' | 'judge-unavailable' | 'infra' | 'rule-error' | 'config' | 'payload' | 'timeout'
@@ -217,23 +233,49 @@ function reasonFields(reason: string, options: LineOptions): Pick<DecisionLine, 
 }
 
 /**
+ * The `kiro` object as the line keeps it: at most
+ * {@link MAX_KIRO_STAGES} stages, each named in the report's `NAME` form
+ * with a whole number of milliseconds from 0 to
+ * {@link MAX_KIRO_STAGE_MS}; anything else is dropped, since the names
+ * are text from outside this process. Undefined when nothing is left.
+ */
+function kiroPart(kiro: unknown): KiroFacts | undefined {
+  if (!isObject(kiro) || !isObject(kiro.stages)) return undefined
+  const stages: Record<string, number> = {}
+  let kept = 0
+  for (const [name, ms] of Object.entries(kiro.stages)) {
+    if (kept >= MAX_KIRO_STAGES) break
+    if (!NAME.test(name) || typeof ms !== 'number' || !Number.isInteger(ms) || ms < 0 || ms > MAX_KIRO_STAGE_MS) continue
+    stages[name] = ms
+    kept++
+  }
+  return kept > 0 ? { stages } : undefined
+}
+
+/**
  * The line in schema order, with every empty key left out. `tree`,
  * `file` and `writes` are text the judged agent can choose (a worktree's
  * folder name, a tool's path), so the tree must pass the report's
  * `NAME` form and each path is cut ({@link cutPath}); a cut sets
- * `truncated`.
+ * `truncated`. `kiro` comes last and is the first thing a line over the
+ * cap loses: it goes here, before the formatter cuts anything else.
  */
 function ordered(facts: LineFacts, rest: Omit<DecisionLine, keyof LineFacts | 'v'>): DecisionLine {
   const { id, at, harness, session, agent, trees, tool, ms } = facts
   const tree = facts.tree === undefined ? undefined : named(facts.tree, NAME)
   const file = facts.file === undefined ? undefined : cutPath(facts.file)
   const writes = facts.writes?.map(cutPath)
+  const kiro = kiroPart(facts.kiro)
   const cut = file !== facts.file || writes?.some((path, i) => path !== facts.writes![i])
   const { decision, by, class: kind, reasonHash, reasonLen, reason, missing, rules } = rest
-  const line = { v: 1, id, at, harness, session, agent, tree, trees, tool, file, writes, decision, by, class: kind, reasonHash, reasonLen, reason, ms, missing, rules, truncated: cut ? true : undefined }
+  const line = { v: 1, id, at, harness, session, agent, tree, trees, tool, file, writes, decision, by, class: kind, reasonHash, reasonLen, reason, ms, missing, rules, kiro, truncated: cut ? true : undefined }
   for (const key of Object.keys(line) as (keyof typeof line)[]) {
     const value = line[key]
     if (value === undefined || (Array.isArray(value) && value.length === 0)) delete line[key]
+  }
+  if (line.kiro !== undefined && Buffer.byteLength(`${JSON.stringify(line)}\n`) > LINE_BYTES) {
+    delete line.kiro
+    line.truncated = true
   }
   return line as DecisionLine
 }

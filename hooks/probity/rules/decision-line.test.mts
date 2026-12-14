@@ -271,3 +271,34 @@ test('by comes from the last violation in the trace, not from the last step', ()
   const line = written(decisionLine({ trace }, response, FACTS))
   assert.deepEqual([line.decision, line.by, line.class], ['deny', 'enforceTdd', 'policy'])
 })
+
+// Issue #267, PR 3: the Kiro shim's stage timings ride on the wrapper's
+// line under `kiro`, last, so a cut line loses them first, and only names
+// of the NAME form with whole milliseconds are kept.
+test('kiro goes last, after rules, and keeps only stage names of the NAME form with whole milliseconds', async () => {
+  const { entry, answer } = await entryOf([{ task: 'enforceTdd' }])
+  const stages = { worktree: 12, input: 15, 'bad name': 3, [`x\n${INPUT_CANARY}`]: 4, half: 2.5, negative: -1, huge: 3_600_001, text: 'five', ['n'.repeat(81)]: 1 }
+  const line = written(decisionLine(entry, answer, { ...FACTS, kiro: { stages } as never }))
+  assert.deepEqual(Object.keys(line).slice(-2), ['rules', 'kiro'])
+  assert.deepEqual(line.kiro, { stages: { worktree: 12, input: 15 } })
+  const outcome = written(outcomeLine({ ...FACTS, kiro: { stages: { deadline: 30 } } }, { decision: 'timeout', by: 'probity-claude:timeout', class: 'timeout' }))
+  assert.deepEqual([Object.keys(outcome).at(-1), outcome.kiro], ['kiro', { stages: { deadline: 30 } }])
+})
+
+test('a kiro object with nothing usable is left out, and more than 16 stages keep the first 16', () => {
+  assert.equal('kiro' in written(decisionLine(null, '', { ...FACTS, kiro: { stages: { 'bad name': 1 } } })), false)
+  assert.equal('kiro' in written(decisionLine(null, '', { ...FACTS, kiro: 'stages' as never })), false)
+  const many = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`s${i}`, i]))
+  assert.deepEqual(Object.keys(written(decisionLine(null, '', { ...FACTS, kiro: { stages: many } })).kiro.stages), Object.keys(many).slice(0, 16))
+})
+
+test('a line over the cap loses kiro before anything else', () => {
+  const writes = Array.from({ length: 20 }, (_, i) => `src/${i}/${'w'.repeat(200)}`)
+  const facts = { ...FACTS, tool: 'Bash', file: undefined, writes, kiro: { stages: { worktree: 12, input: 15 } } }
+  const line = written(outcomeLine(facts, { decision: 'deny', by: 'probity-claude:config-guard', class: 'config' }))
+  assert.equal('kiro' in line, false)
+  assert.equal(line.truncated, true)
+  assert.deepEqual([line.decision, line.by, line.class], ['deny', 'probity-claude:config-guard', 'config'])
+  const fits = written(outcomeLine({ ...facts, writes: writes.slice(0, 2) }, { decision: 'deny', by: 'probity-claude:config-guard', class: 'config' }))
+  assert.deepEqual([fits.kiro, fits.truncated, fits.writes.length], [{ stages: { worktree: 12, input: 15 } }, undefined, 2])
+})

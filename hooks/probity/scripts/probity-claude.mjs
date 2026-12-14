@@ -730,6 +730,43 @@ export function hookId(env) {
 /** What the Kiro shim exports as `PROBITY_KIRO_HOOK_STARTED`: its start in epoch seconds (`date +%s`), whole or with a fraction. */
 const KIRO_STARTED = /^[1-9]\d{0,11}(?:\.\d{1,9})?$/
 
+/** Whether the call came through the Kiro shim: its start-time marker is in the environment and well formed. */
+function fromKiroShim(env) {
+  return typeof env.PROBITY_KIRO_HOOK_STARTED === 'string' && KIRO_STARTED.test(env.PROBITY_KIRO_HOOK_STARTED)
+}
+
+/** The most of `PROBITY_KIRO_STAGES` read, and the most stages taken from it. */
+const KIRO_STAGES_CHARS = 4096
+const KIRO_STAGES_KEPT = 16
+const KIRO_STAGE_MAX_MS = 3_600_000
+
+/**
+ * The Kiro shim's timings for the line's `kiro` object: each stage of
+ * `PROBITY_KIRO_STAGES` (`name=epoch-seconds ...`, a comma allowed as the
+ * decimal mark, as some locales give `EPOCHREALTIME`) as whole
+ * milliseconds from `PROBITY_KIRO_HOOK_STARTED`. A stage that is not a
+ * number, or falls before the start or an hour after it, is dropped;
+ * `rules/decision-line` keeps only names of the report's `NAME` form.
+ * Undefined outside the shim or with no stage left.
+ */
+export function kiroFacts(env) {
+  if (!fromKiroShim(env) || typeof env.PROBITY_KIRO_STAGES !== 'string') return undefined
+  const started = Number(env.PROBITY_KIRO_HOOK_STARTED)
+  const stages = {}
+  let kept = 0
+  for (const item of env.PROBITY_KIRO_STAGES.slice(0, KIRO_STAGES_CHARS).split(/\s+/)) {
+    if (kept >= KIRO_STAGES_KEPT) break
+    const at = item.indexOf('=')
+    if (at <= 0 || !/^\d{1,12}(?:[.,]\d{1,9})?$/.test(item.slice(at + 1))) continue
+    const ms = Math.round((Number(item.slice(at + 1).replace(',', '.')) - started) * 1000)
+    if (!(ms >= 0 && ms <= KIRO_STAGE_MAX_MS)) continue
+    const name = item.slice(0, at)
+    if (!Object.hasOwn(stages, name)) kept++
+    stages[name] = ms
+  }
+  return kept > 0 ? { stages } : undefined
+}
+
 /**
  * `PROBITY_HARNESS` when well formed; else `kiro` when the Kiro shim's
  * own marker, a well-formed `PROBITY_KIRO_HOOK_STARTED`, is in the
@@ -740,7 +777,7 @@ const KIRO_STARTED = /^[1-9]\d{0,11}(?:\.\d{1,9})?$/
 export function harnessOf(env, payload) {
   const given = env.PROBITY_HARNESS
   if (typeof given === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(given)) return given
-  if (typeof env.PROBITY_KIRO_HOOK_STARTED === 'string' && KIRO_STARTED.test(env.PROBITY_KIRO_HOOK_STARTED)) return 'kiro'
+  if (fromKiroShim(env)) return 'kiro'
   return payload && typeof payload === 'object' && 'hook_event_name' in payload ? 'claude-code' : 'unknown'
 }
 
@@ -830,12 +867,23 @@ export function writeVerdict(text, status = 0) {
   process.stdout.write(text)
 }
 
-/** The facts from the payload for a call judged in `tree`. */
-function payloadFacts(payload, tree, projectDir) {
+/**
+ * The facts from the payload for a call judged in `tree`. Under the Kiro
+ * shim, `KIRO_SESSION_ID` is the root conversation (kiro-cli 3.x) and the
+ * payload's `session_id` the event's own session, which the shim copies
+ * from the event: when both are well formed and differ, the root is
+ * `session` and the event's session `agent`, a sub-agent's.
+ */
+function payloadFacts(payload, tree, projectDir, env = process.env) {
   const facts = {}
   for (const [key, from] of [['session', 'session_id'], ['agent', 'agent_id']]) {
     const value = payload?.[from]
     if (typeof value === 'string' && SESSION_ID.test(value)) facts[key] = value
+  }
+  const root = env.KIRO_SESSION_ID
+  if (fromKiroShim(env) && typeof root === 'string' && SESSION_ID.test(root)) {
+    if (facts.session !== undefined && facts.session !== root && facts.agent === undefined) facts.agent = facts.session
+    facts.session = root
   }
   facts.tree = treeLabel(tree, projectDir)
   const name = payload?.tool_name
@@ -846,6 +894,8 @@ function payloadFacts(payload, tree, projectDir) {
     const base = typeof payload.cwd === 'string' && isAbsolute(payload.cwd) ? payload.cwd : tree
     facts.file = inTree(tree, isAbsolute(file) ? file : resolve(base, file))
   }
+  const kiro = kiroFacts(env)
+  if (kiro) facts.kiro = kiro
   return facts
 }
 
@@ -891,10 +941,10 @@ function safeCwd() {
  * is known, marked as such. The tree name and the paths are text the
  * judged agent chose, which only that module checks and cuts
  * (`cutPath`, the `NAME` form), so they are left out unless the tree
- * is `main`.
+ * is `main`. So are the Kiro shim's stage names (`kiro`).
  */
 function bareLine(facts, decision, fixed = {}) {
-  const { ms, tree, file, writes, ...rest } = facts
+  const { ms, tree, file, writes, kiro, ...rest } = facts
   return { v: 1, ...rest, ...(tree === 'main' && { tree }), decision, ...fixed, ms, missing: ['decision-line'] }
 }
 
