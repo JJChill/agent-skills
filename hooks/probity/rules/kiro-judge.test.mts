@@ -1050,6 +1050,39 @@ test('judge-chain.json is never written through a symlinked judge directory, and
   assert.deepEqual(readdirSync(behind), ['judge-chain.json'], 'nothing else made behind the link')
 })
 
+test('a judge-chain.json entry behind a symlinked or group-writable state directory is not read, so Kiro is asked (#307)', { skip: posixOnly }, async () => {
+  const plant = (dir: string) => writeFileSync(join(dir, 'judge-chain.json'), JSON.stringify({ kiro: Date.now() + 100_000 }), { mode: 0o600 })
+  const behind = cwd()
+  plant(behind)
+  const link = join(cwd(), 'probity-kiro-judge')
+  symlinkSync(behind, link)
+  const shared = cwd()
+  plant(shared)
+  chmodSync(shared, 0o770)
+  for (const [name, dir] of [['symlink', link], ['group-writable', shared]] as const) {
+    const kiro = named('kiro', { kind: 'pass', reason: 'from kiro' })
+    const claude = named('claude', { kind: 'pass', reason: 'from claude' })
+    const verdict = await judgeChain([kiro.agent, claude.agent], { stateFile: join(dir, 'judge-chain.json') }).reason('p')
+    assert.equal(kiro.calls(), 1, `${name}: Kiro is asked`)
+    assert.equal(verdict.reason, 'from kiro', name)
+    assert.equal(claude.calls(), 0, name)
+  }
+})
+
+test('a chain with a shorter skip keeps a longer chain\'s entries for judges it never asked when it writes (#307)', async () => {
+  const stateFile = join(cwd(), 'judge-chain.json')
+  const deadA = named('claude:a', { kind: 'violation', reason: 'Kiro judge unavailable: kiro-cli exited with code 1' })
+  const b = named('claude:b', { kind: 'pass', reason: '' })
+  await judgeChain([deadA.agent, b.agent], { stateFile, skipUnavailableMs: 600_000 }).reason('p')
+  assert.equal(deadA.calls(), 1)
+  const kiro = named('kiro', { kind: 'violation', reason: 'Kiro judge unavailable: kiro-cli exited with code 1' })
+  const claude = named('claude', { kind: 'pass', reason: '' })
+  await judgeChain([kiro.agent, claude.agent], { stateFile }).reason('p')
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(stateFile, 'utf8'))).sort(), ['claude:a', 'kiro'], 'the default chain kept the 10-minute entry')
+  await judgeChain([deadA.agent, b.agent], { stateFile, skipUnavailableMs: 600_000 }).reason('p')
+  assert.equal(deadA.calls(), 1, 'the 10-minute chain still skips claude:a')
+})
+
 test('directoryProblem and fileProblem refuse a directory or file another user owns (#307)', () => {
   const dir = cwd()
   const file = join(dir, 'f')
