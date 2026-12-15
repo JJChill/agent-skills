@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url'
 
 import type { Agent, Verdict } from '@nizos/probity'
 
+import { directoryProblem, fileProblem } from '../internal/file-problems.js'
 import { inConcurrentJudges, judgeCancelSignal, whenReached } from './judge-call.js'
 import { judgeTask } from './judge-task.js'
 import { isJudgeUnavailable } from './gates.js'
@@ -293,28 +294,8 @@ export function kiroJudge(options: KiroJudgeOptions = {}): NamedJudge {
 // #307: a process running as this user (a background job an agent with
 // a free-form shell started) can write in the judge's directory. Nothing
 // it plants there may be written through, become the judge's prompt, or
-// make a call wait.
-
-/**
- * What is wrong with a directory for user `uid`, or null when it is
- * fine. The same checks and words as `directoryProblem` in
- * `scripts/decision-log.mjs`, which this module cannot import.
- */
-function directoryProblem(stats: Stats, uid: number): string | null {
-  if (!stats.isDirectory()) return 'not a directory'
-  if (stats.uid !== uid) return 'owner'
-  if (stats.mode & 0o022) return 'writable by others'
-  return null
-}
-
-/** What is wrong with an opened file for user `uid`, or null; as `fileProblem` in `scripts/decision-log.mjs`. */
-function fileProblem(stats: Stats, uid: number): string | null {
-  if (!stats.isFile()) return 'not a regular file'
-  if (stats.uid !== uid) return 'owner'
-  if (stats.nlink !== 1) return 'links'
-  if (stats.mode & 0o077) return 'open to others'
-  return null
-}
+// make a call wait. The directory and file checks are in
+// `internal/file-problems.ts`.
 
 /** Flags from their names; a name the platform lacks (`O_NOFOLLOW` and `O_NONBLOCK` on Windows) adds nothing. */
 function openFlags(names: string[]): number {
@@ -373,7 +354,14 @@ function prepareJudgeAgent(cwd: string): string | null {
   const file = join(cwd, '.kiro', 'agents', `${KIRO_JUDGE_AGENT}.json`)
   if (agentFileProblem(file) === null) return null
   // Renamed into place, so a kiro-cli another process starts never reads it half written.
-  writeRenamed(file, KIRO_JUDGE_AGENT_CONFIG)
+  try {
+    writeRenamed(file, KIRO_JUDGE_AGENT_CONFIG)
+  } catch (error) {
+    // A directory planted at its name: the fixed words, not the rename's message.
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'EISDIR' || code === 'ENOTEMPTY') return 'agent file: not a regular file'
+    throw error
+  }
   const problem = agentFileProblem(file)
   return problem && `agent file: ${problem}`
 }
@@ -836,11 +824,15 @@ type UnavailableUntil = Record<string, number>
  * call to the next judge and never skips judging, since the last judge
  * is always asked. So it is read only when it is a regular file, not
  * through a symlink, without waiting on a named pipe, and at most
- * {@link JUDGE_CHAIN_STATE_LIMIT} bytes; anything else, and any entry
- * that is not a finite number, is ignored. Never throws.
+ * {@link JUDGE_CHAIN_STATE_LIMIT} bytes, and only from a directory that
+ * passes the judge directory's check; anything else, any entry that is
+ * not a finite number, and any entry later than `latest` (the chain
+ * never writes one past now plus `skipUnavailableMs`) is ignored. Never
+ * throws.
  */
-function readUnavailable(file: string): UnavailableUntil {
+function readUnavailable(file: string, latest: number): UnavailableUntil {
   const state = Object.create(null) as UnavailableUntil
+  if (!existingDirectoryFine(dirname(file))) return state
   const read = readChecked(file, undefined, JUDGE_CHAIN_STATE_LIMIT)
   if (!('text' in read)) return state
   let parsed: unknown
@@ -851,22 +843,41 @@ function readUnavailable(file: string): UnavailableUntil {
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return state
   for (const [name, until] of Object.entries(parsed)) {
-    if (typeof until === 'number' && Number.isFinite(until)) state[name] = until
+    if (typeof until === 'number' && Number.isFinite(until) && until <= latest) state[name] = until
   }
   return state
 }
 
-/** Records or clears `name`; a state file that can't be written only loses the memory. */
-function writeUnavailable(file: string, name: string, until: number | undefined): void {
+/**
+ * Whether `dir` passes {@link checkedDirectory}'s check, without making
+ * it: a missing directory holds no state. On a host with no user ids
+ * (Windows), whether it exists. Never throws.
+ */
+function existingDirectoryFine(dir: string): boolean {
   try {
-    const state = readUnavailable(file)
+    const stats = lstatSync(dir)
+    const uid = process.getuid?.()
+    return uid === undefined ? stats.isDirectory() : directoryProblem(stats, uid) === null
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Records or clears `name`; a state file that can't be written, or whose
+ * directory fails the judge directory's check, only loses the memory.
+ */
+function writeUnavailable(file: string, name: string, until: number | undefined, skipMs: number): void {
+  try {
+    const state = readUnavailable(file, Date.now() + skipMs)
     if (until === undefined) {
       if (!(name in state)) return
       delete state[name]
     } else {
       state[name] = until
     }
-    mkdirSync(dirname(file), { recursive: true, mode: PRIVATE_DIR })
+    // Made where missing, and never written through a symlink or a directory others can write.
+    if (checkedDirectory(dirname(file), [])) return
     writeRenamed(file, JSON.stringify(state))
   } catch {
     // Fall back to this run's memory.
@@ -898,7 +909,7 @@ export function judgeChain(judges: readonly NamedJudge[], options: JudgeChainOpt
       const failures: Verdict[] = []
       // Why each earlier judge didn't answer (issue #86), for the trace.
       const fallbackFrom: { judge: string; reason: string }[] = []
-      const remembered = stateFile ? readUnavailable(stateFile) : {}
+      const remembered = stateFile ? readUnavailable(stateFile, Date.now() + skipMs) : {}
       for (const [index, judge] of judges.entries()) {
         const last = index === judges.length - 1
         const name = persisted(judge)
@@ -914,7 +925,7 @@ export function judgeChain(judges: readonly NamedJudge[], options: JudgeChainOpt
         if (signal?.aborted) throw signal.reason
         if (verdict.kind === 'pass' || !isJudgeUnavailable(verdict.reason)) {
           unavailableUntil.delete(index)
-          if (name) whenReached(() => writeUnavailable(stateFile!, name, undefined))
+          if (name) whenReached(() => writeUnavailable(stateFile!, name, undefined, skipMs))
           return fallbackFrom.length ? { ...verdict, meta: { ...verdict.meta, fallbackFrom } } : verdict
         }
         fallbackFrom.push({ judge: label, reason: verdict.reason })
@@ -924,7 +935,7 @@ export function judgeChain(judges: readonly NamedJudge[], options: JudgeChainOpt
           const until = Date.now() + skipMs
           unavailableUntil.set(index, until)
           // Kept back until the engine reaches the rule, so a call it never wanted leaves no state.
-          if (name) whenReached(() => writeUnavailable(stateFile!, name, until))
+          if (name) whenReached(() => writeUnavailable(stateFile!, name, until, skipMs))
         }
         failures.push(verdict)
       }
