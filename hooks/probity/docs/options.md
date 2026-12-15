@@ -882,6 +882,7 @@ The shim makes one `id` per hook call, exports it as `PROBITY_HOOK_ID`, and pass
 | `probity-kiro:translate` | `deny` | `payload` | The call uses a Kiro tool the shim cannot express as a Write, Edit or Bash call (`edit_code`, `semantic_rename`, `smart_relocate`, `create_hook`) |
 | `probity-kiro:translate` | `error` | `infra` | The shim's translation step failed with an exception, so the call is blocked |
 | `probity-kiro:edit-missing` | `deny` | `payload` | An edit (`str_replace`, or `fs_write` with `strReplace`) whose file was still not on disk after `PROBITY_KIRO_EDIT_WAIT_S` |
+| `probity-kiro:transcript` | `error` | `infra` | The shim could not write the session transcript safely (something was at its temp file's name, or its directory or file was replaced) or within 10 s of the hook's start, so the call is blocked before Probity runs ([the session transcript](../../../docs/kiro-setup.md#the-session-transcript)). The line's `tool` is Kiro's tool name |
 | `probity-kiro:no-probity` | `allow` | `infra` | Probity is installed nowhere and the call is the package install that fixes it |
 | `probity-kiro:no-probity` | `error` | `infra` | Probity is installed nowhere, so any other call is blocked |
 | `probity-kiro:timeout` | `timeout` | `timeout` | Under kiro-cli 3.x, the shim's deadline (`PROBITY_KIRO_TIMEOUT_S`, 55 s by default) passed before Probity answered |

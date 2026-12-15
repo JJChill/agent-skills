@@ -46,9 +46,16 @@ So Kiro's `shell` must become `Bash` (or the green-gate never sees the
 
 Reads Kiro JSONL from argv[1] (or stdin) and writes Claude JSONL to stdout.
 Malformed lines are skipped, mirroring Probity's own tolerant reader.
+
+The shim does not use stdout: probity-kiro-translate.py's `transcript`
+step calls write_private, which creates the transcript itself in the
+shim's private directory (#306).
 """
+import errno
 import json
+import os
 import re
+import stat
 import sys
 
 # Kiro appends the exit code last, so the last match is Kiro's own even
@@ -234,18 +241,136 @@ def transduce_line(raw, emit, state=None):
     # Unknown top-level kinds are ignored.
 
 
-def main(argv):
-    src = open(argv[1], "r", encoding="utf-8") if len(argv) > 1 else sys.stdin
-    out = sys.stdout
-
+def transduce(src, out):
+    """Every line of the Kiro JSONL stream `src`, written to `out` as Claude JSONL."""
     def emit(obj):
         out.write(json.dumps(obj))
         out.write("\n")
 
     state = {}
+    for raw in src:
+        transduce_line(raw, emit, state)
+
+
+# --- The shim's transcript file (#306) --------------------------------------
+# The shim makes a private directory with `mktemp -d` and names it here.
+# The transcript is created in it with one exclusive open and written
+# through that descriptor, so nothing put at its name (a named pipe, a
+# symlink, a hard link) is opened, followed or waited on.
+TRANSCRIPT_NAME = "transcript.jsonl"
+
+
+class Refused(Exception):
+    """The transcript was not written, because something other than this
+    step changed the directory or the file."""
+
+
+def identity(info):
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+def _os_problem(error):
+    return errno.errorcode.get(error.errno, "error")
+
+
+def _directory_problem(info):
+    if not stat.S_ISDIR(info.st_mode):
+        return "its directory is not a directory"
+    if info.st_uid != os.getuid():
+        return "its directory belongs to another user"
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        return f"its directory is not private (mode {stat.S_IMODE(info.st_mode):o})"
+    return None
+
+
+def write_private(directory, source, report):
+    """Transduces the Kiro JSONL file `source` into TRANSCRIPT_NAME inside
+    `directory`, and calls report() with the new file's identity
+    ("dev:ino") as soon as the file exists, so it can be removed later
+    even if this step is stopped. Raises Refused when:
+
+    - `directory` is a symlink, not a directory, another user's, or open
+      to anyone else (it is opened without following a symlink and checked
+      on the descriptor);
+    - anything is already at the file's name (O_CREAT | O_EXCL: a named
+      pipe, a symlink or a file there is neither opened nor waited on);
+    - after the write, the name no longer holds the file written, or the
+      directory's path no longer leads to the directory written in, since
+      Probity reads the transcript by its path.
+
+    Reading `source` can stall (a named pipe swapped in at the session
+    file); the caller bounds this step with a deadline."""
     try:
-        for raw in src:
-            transduce_line(raw, emit, state)
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        raise Refused(f"its directory could not be opened ({_os_problem(error)})")
+    try:
+        dir_info = os.fstat(dir_fd)
+        problem = _directory_problem(dir_info)
+        if problem:
+            raise Refused(problem)
+        try:
+            fd = os.open(TRANSCRIPT_NAME, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         0o600, dir_fd=dir_fd)
+        except FileExistsError:
+            raise Refused("something was already at its name")
+        except OSError as error:
+            raise Refused(f"it could not be created ({_os_problem(error)})")
+        written = os.fstat(fd)
+        report(identity(written))
+        with os.fdopen(fd, "w", encoding="utf-8") as out, open(source, "r", encoding="utf-8") as src:
+            transduce(src, out)
+        try:
+            in_place = identity(os.lstat(TRANSCRIPT_NAME, dir_fd=dir_fd)) == identity(written)
+        except OSError:
+            in_place = False
+        if not in_place:
+            raise Refused("its file was replaced or removed after it was created")
+        try:
+            same_dir = identity(os.lstat(directory)) == identity(dir_info)
+        except OSError:
+            same_dir = False
+        if not same_dir:
+            raise Refused("its directory was replaced after it was created")
+    finally:
+        os.close(dir_fd)
+
+
+def remove_private(directory, written):
+    """Removes TRANSCRIPT_NAME from `directory` when it is still the file
+    whose identity is `written`, then the directory itself when it is
+    empty. A symlink or a file at `directory` is never followed or
+    removed, and a file this step did not create is never removed. With
+    no `written` (the step never created the file), only an empty
+    directory is removed. Never raises."""
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        dir_info = os.fstat(dir_fd)
+        if written:
+            try:
+                if identity(os.lstat(TRANSCRIPT_NAME, dir_fd=dir_fd)) == written:
+                    os.unlink(TRANSCRIPT_NAME, dir_fd=dir_fd)
+            except OSError:
+                pass
+    except OSError:
+        return
+    finally:
+        os.close(dir_fd)
+    # rmdir removes only an empty directory and never follows a symlink.
+    try:
+        if identity(os.lstat(directory)) == identity(dir_info):
+            os.rmdir(directory)
+    except OSError:
+        pass
+
+
+def main(argv):
+    src = open(argv[1], "r", encoding="utf-8") if len(argv) > 1 else sys.stdin
+    try:
+        transduce(src, sys.stdout)
     finally:
         if src is not sys.stdin:
             src.close()
