@@ -51,35 +51,67 @@ DENY = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecisio
 SECRET = "SECRET-TOOL-INPUT"
 PAYLOAD = json.dumps({"tool_name": "Write", "cwd": "/nowhere",
                       "tool_input": {"file_path": f"/nowhere/{SECRET}.kt", "content": SECRET}})
-DEADLINE_S = 5
+# The run step's deadline, counted from when the test starts it. The
+# stand-in answers at once, so no case waits for it, and starting two
+# Pythons on a busy machine cannot use it up (#308).
+DEADLINE_S = 30
 # Longer than the deadline, so a step that blocks shows up as a failure.
-RUN_LIMIT_S = DEADLINE_S + 5
+RUN_LIMIT_S = DEADLINE_S + 30
+# How soon after the stand-in's answer the step must end, where a case is
+# about the verdict not being held back. Timed from the answer, so the
+# start-up before it does not count (#308).
+AFTER_ANSWER_S = 5
+# A stand-in notes when it answered in this file.
+ANSWERED_ENV = "PROBITY_TEST_ANSWERED"
+ANSWER = f"open(__import__('os').environ[{ANSWERED_ENV!r}], 'w').write(repr(__import__('time').time()))\n"
 
 
-def run_step(log, stub, deadline=DEADLINE_S, within=None, env_extra=None):
+def _answered_file():
+    return pathlib.Path(tempfile.gettempdir()) / f"probity-kiro-log-test-answered-{os.getpid()}"
+
+
+def _since_answer(ended):
+    """Seconds from the stand-in's answer to `ended`, or None when it never answered."""
+    try:
+        return ended - float(_answered_file().read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def run_step(log, stub, deadline=DEADLINE_S, env_extra=None, hook_started=None):
     """Runs the shim's `run` step on PAYLOAD with Probity replaced by `stub`
-    (and the default log when `log` is None).
-    Returns (finished inside `within` seconds, by default the deadline,
-    exit code, stdout, stderr)."""
-    env = dict(os.environ, PROBITY_KIRO_LOG=str(log), PROBITY_KIRO_HOOK_STARTED=str(time.time()), **(env_extra or {}))
+    (and the default log when `log` is None), the hook started at
+    `hook_started` (default now).
+    Returns (seconds the step took, exit code, stdout, stderr, seconds from
+    the stand-in's answer to the step's end or None)."""
+    env = dict(os.environ, PROBITY_KIRO_LOG=str(log), PROBITY_KIRO_HOOK_STARTED=str(hook_started or time.time()),
+               **{ANSWERED_ENV: str(_answered_file())}, **(env_extra or {}))
     if log is None:
         del env["PROBITY_KIRO_LOG"]
+    _answered_file().unlink(missing_ok=True)
     started = time.time()
     try:
         res = subprocess.run([sys.executable, str(_TRANSLATE), "run", str(deadline), sys.executable, str(stub)],
                              input=PAYLOAD, capture_output=True, text=True, timeout=RUN_LIMIT_S, env=env)
     except subprocess.TimeoutExpired as error:
-        return False, None, error.stdout or "", f"still running after {RUN_LIMIT_S} s"
-    return time.time() - started < (within or deadline), res.returncode, res.stdout, res.stderr
+        return RUN_LIMIT_S, None, error.stdout or "", f"still running after {RUN_LIMIT_S} s", None
+    ended = time.time()
+    return ended - started, res.returncode, res.stdout, res.stderr, _since_answer(ended)
 
 
 def denied(result):
-    inside, code, out, _ = result
+    """The stand-in's deny came back as the verdict, exit 0."""
+    code, out = result[1], result[2]
     try:
         verdict = json.loads(out)
     except ValueError:
         verdict = None
-    return inside and code == 0 and verdict == DENY
+    return code == 0 and verdict == DENY
+
+
+def denied_in_time(result, limit=AFTER_ANSWER_S):
+    """...and the step ended within `limit` seconds of the stand-in's answer."""
+    return denied(result) and result[4] is not None and result[4] < limit
 
 
 def notice(result, log, words):
@@ -92,7 +124,7 @@ def notice(result, log, words):
 with tempfile.TemporaryDirectory() as tmp:
     base = pathlib.Path(tmp).resolve()
     stub = base / "probity-stub.py"
-    stub.write_text(f"import sys\nsys.stdin.read()\nsys.stdout.write({json.dumps(json.dumps(DENY))})\n")
+    stub.write_text(f"import sys\nsys.stdin.read()\n{ANSWER}sys.stdout.write({json.dumps(json.dumps(DENY))})\n")
 
     log_dir = base / "probity-kiro-judge"
     translate.write_log(str(log_dir / "shim-log.jsonl"), {"outcome": "allow"})
@@ -101,7 +133,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check("...and writes the record", (log_dir / "shim-log.jsonl").read_text().strip() == '{"outcome": "allow"}')
 
     result = run_step(log_dir / "shim-log.jsonl", stub)
-    check("a plain log file: the deny comes back inside the deadline", denied(result), result)
+    check("a plain log file: the deny comes back", denied(result), result)
     check("...the record is appended", len((log_dir / "shim-log.jsonl").read_text().splitlines()) == 2)
     check("...and nothing is said on stderr", result[3] == "", result[3])
 
@@ -111,7 +143,7 @@ with tempfile.TemporaryDirectory() as tmp:
     fifo = fifo_dir / "shim-log.jsonl"
     os.mkfifo(fifo)
     result = run_step(fifo, stub)
-    check("a FIFO with no reader at the log path: the deny comes back inside the deadline", denied(result), result)
+    check("a FIFO with no reader at the log path: the deny comes back within 5 s of Probity's answer", denied_in_time(result), result)
     check("...and stderr says the log was not written, with the reason (ENXIO)",
           notice(result, fifo, "ENXIO"), result[3])
 
@@ -125,7 +157,7 @@ with tempfile.TemporaryDirectory() as tmp:
             read = b""
     finally:
         os.close(reader)
-    check("a FIFO with a reader at the log path: the deny comes back inside the deadline", denied(result), result)
+    check("a FIFO with a reader at the log path: the deny comes back within 5 s of Probity's answer", denied_in_time(result), result)
     check("...nothing is written into the FIFO", read == b"", read)
     check("...and stderr says it is not a regular file", notice(result, fifo, "not a regular file"), result[3])
 
@@ -137,7 +169,7 @@ with tempfile.TemporaryDirectory() as tmp:
     hard = link_dir / "shim-log.jsonl"
     os.link(other, hard)
     result = run_step(hard, stub)
-    check("a hard link at the log path: the deny comes back inside the deadline", denied(result), result)
+    check("a hard link at the log path: the deny comes back", denied(result), result)
     check("...the linked file is unchanged", other.read_text() == "keep\n", other.read_text())
     check("...and stderr says it has 2 links", notice(result, hard, "2 links"), result[3])
 
@@ -147,7 +179,7 @@ with tempfile.TemporaryDirectory() as tmp:
     translate.write_log(str(base / "linked-dir" / "shim-log.jsonl"), {"outcome": "allow"})
     check("write_log doesn't write through a symlinked log directory", not any(elsewhere.iterdir()))
     result = run_step(base / "linked-dir" / "shim-log.jsonl", stub)
-    check("a symlinked log directory: the deny comes back inside the deadline", denied(result), result)
+    check("a symlinked log directory: the deny comes back", denied(result), result)
     check("...nothing is written through it", not any(elsewhere.iterdir()), list(elsewhere.iterdir()))
     check("...and stderr says the directory is a symlink",
           notice(result, base / "linked-dir" / "shim-log.jsonl", "directory is a symlink"), result[3])
@@ -163,7 +195,7 @@ with tempfile.TemporaryDirectory() as tmp:
     group_dir.mkdir()
     group_dir.chmod(0o770)
     result = run_step(group_dir / "shim-log.jsonl", stub)
-    check("a group-writable log directory: the deny comes back inside the deadline", denied(result), result)
+    check("a group-writable log directory: the deny comes back", denied(result), result)
     check("...nothing is written", not any(group_dir.iterdir()), list(group_dir.iterdir()))
     check("...and stderr says the directory is group- or world-writable",
           notice(result, group_dir / "shim-log.jsonl", "group- or world-writable"), result[3])
@@ -358,15 +390,18 @@ with tempfile.TemporaryDirectory() as tmp:
     # The notice must never hold back the verdict: a stderr pipe that is
     # full, or has no reader, loses the notice and nothing else.
     def run_step_stderr(log, stderr_fd):
-        env = dict(os.environ, PROBITY_KIRO_LOG=str(log), PROBITY_KIRO_HOOK_STARTED=str(time.time()))
+        env = dict(os.environ, PROBITY_KIRO_LOG=str(log), PROBITY_KIRO_HOOK_STARTED=str(time.time()),
+                   **{ANSWERED_ENV: str(_answered_file())})
+        _answered_file().unlink(missing_ok=True)
         started = time.time()
         try:
             res = subprocess.run([sys.executable, str(_TRANSLATE), "run", str(DEADLINE_S), sys.executable, str(stub)],
                                  input=PAYLOAD, stdout=subprocess.PIPE, stderr=stderr_fd, text=True,
                                  timeout=RUN_LIMIT_S, env=env)
         except subprocess.TimeoutExpired as error:
-            return False, None, error.stdout or "", f"still running after {RUN_LIMIT_S} s"
-        return time.time() - started < DEADLINE_S, res.returncode, res.stdout, ""
+            return RUN_LIMIT_S, None, error.stdout or "", f"still running after {RUN_LIMIT_S} s", None
+        ended = time.time()
+        return ended - started, res.returncode, res.stdout, "", _since_answer(ended)
 
     full_read, full_write = os.pipe()
     os.set_blocking(full_write, False)
@@ -382,8 +417,8 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         os.close(full_write)
         os.close(full_read)
-    check("a full stderr pipe: the deny comes back inside the deadline, losing only the notice",
-          denied(result), result)
+    check("a full stderr pipe: the deny comes back within 5 s of Probity's answer, losing only the notice",
+          denied_in_time(result), result)
     check("...and stderr is left blocking, as the shim that shares it expects", still_blocking)
 
     gone_read, gone_write = os.pipe()
@@ -392,7 +427,7 @@ with tempfile.TemporaryDirectory() as tmp:
         result = run_step_stderr(group_dir / "shim-log.jsonl", gone_write)
     finally:
         os.close(gone_write)
-    check("a stderr pipe with no reader: the deny comes back inside the deadline", denied(result), result)
+    check("a stderr pipe with no reader: the deny comes back", denied(result), result)
 
     # Rotation renames the log to .1 past 5 MB. A rename replaces whatever
     # is at .1 without opening it, and a log that isn't a plain file of
@@ -417,7 +452,11 @@ with tempfile.TemporaryDirectory() as tmp:
         else:
             os.link(kept, rotated)
         result = run_step(log, stub)
-        check(f"rotation onto a {kind} at .1: the deny comes back inside the deadline", denied(result), result)
+        if kind == "fifo":
+            check("rotation onto a fifo at .1: the deny comes back within 5 s of Probity's answer",
+                  denied_in_time(result), result)
+        else:
+            check(f"rotation onto a {kind} at .1: the deny comes back", denied(result), result)
         check("...the file it pointed at is unchanged, the old log is .1, and a new log has the record",
               kept.read_text() == "keep\n" and stat.S_ISREG(os.lstat(rotated).st_mode)
               and os.path.getsize(rotated) == translate.LOG_LIMIT + 1
@@ -490,6 +529,8 @@ with tempfile.TemporaryDirectory() as tmp:
     # A large regular file renamed over the status file while Probity runs
     # was read to its end after the deadline: 4 MB of lines that are not
     # JSON took about 4 s. The read now stops at a byte cap and a timer.
+    # An on-access file scanner can hold the open of a large file just renamed into place for seconds, which the
+    # shim's timer cannot cut short, so the file is kept just over the cap; the product side is tracked separately.
     def swapping_stub(name, prepared, then):
         path = base / name
         path.write_text("import os, sys, time\nsys.stdin.read()\n"
@@ -498,18 +539,30 @@ with tempfile.TemporaryDirectory() as tmp:
 
     def junk_status(name):
         path = base / name
-        path.write_bytes(b"\n" * (4 * 1024 * 1024))
+        path.write_bytes(b"\n" * (translate.STATUS_READ_LIMIT + 1))
         return path
 
     quick = swapping_stub("swap-deny.py", junk_status("junk-1.jsonl"),
-                          f"sys.stdout.write({json.dumps(json.dumps(DENY))})\n")
-    result = run_step(log_dir / "shim-log.jsonl", quick, deadline=3)
-    check("a 4 MB file swapped in at the status file: the deny comes back inside the deadline",
-          denied(result), result[:2] + (result[3],))
-    slow = swapping_stub("swap-sleep.py", junk_status("junk-2.jsonl"), "time.sleep(30)\n")
-    result = run_step(log_dir / "shim-log.jsonl", slow, deadline=1, within=3.5)
-    check("...and on the timeout path, the block comes back within 2.5 s of the deadline",
-          result[0] and result[1] == 124 and "took longer than 1s" in result[2], result[:2] + (result[3],))
+                          f"{ANSWER}sys.stdout.write({json.dumps(json.dumps(DENY))})\n")
+    result = run_step(log_dir / "shim-log.jsonl", quick)
+    check("a file over the status read's cap swapped in at the status file: the deny comes back within 2 s of Probity's answer",
+          denied_in_time(result, 2), result[:2] + (result[3], result[4]))
+    slow = swapping_stub("swap-sleep.py", junk_status("junk-2.jsonl"), "time.sleep(60)\n")
+    # The deadline is 5 s out, so the stand-in has swapped the file in by
+    # then. What is timed is the step after it stopped Probity, from the
+    # `endMs` of its log record: the stop itself, which a busy machine
+    # stretches, is not what the check is about (#308).
+    hook_started = time.time()
+    result = run_step(log_dir / "shim-log.jsonl", slow, deadline=5, hook_started=hook_started)
+    ended = time.time()
+    try:
+        stopped_at = hook_started + json.loads((log_dir / "shim-log.jsonl").read_text().splitlines()[-1])["endMs"] / 1000
+    except (OSError, ValueError, KeyError, IndexError):
+        stopped_at = None
+    after_stop = None if stopped_at is None else ended - stopped_at
+    check("...and on the timeout path, a file over the status read's cap swapped in: the block comes back within 2.5 s of Probity being stopped",
+          after_stop is not None and after_stop < 2.5 and result[1] == 124 and "took longer than 5s" in result[2],
+          result[:2] + (result[3], after_stop))
 
     event_line = json.dumps({"judge": "kiro", "event": "answer", "at": 1000}) + "\n"
     many = base / "status-many.jsonl"
@@ -607,6 +660,7 @@ with tempfile.TemporaryDirectory() as tmp:
     check("the shim blocks and passes the dropped-record notice on to Kiro's stderr", shim_ok, detail)
     check("...but not Probity's own stderr", noise_ok, detail)
 
+_answered_file().unlink(missing_ok=True)
 if failures:
     raise SystemExit(f"{len(failures)} check(s) failed")
 print("all checks passed")

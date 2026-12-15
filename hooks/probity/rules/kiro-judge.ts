@@ -178,6 +178,11 @@ export type KiroJudgeOptions = {
   cwd?: string
   /** Replaces the process runner (tests). */
   run?: KiroRun
+  /**
+   * The clock the time left before the hook's deadline is read from, in
+   * epoch ms. Default `Date.now` (tests).
+   */
+  now?: () => number
 }
 
 const DEFAULT_TIMEOUT_MS = 60_000
@@ -220,6 +225,7 @@ export function kiroJudge(options: KiroJudgeOptions = {}): NamedJudge {
   const command = options.command ?? 'kiro-cli'
   const cwd = options.cwd ?? join(tmpdir(), 'probity-kiro-judge')
   const run = options.run ?? spawnKiro
+  const now = options.now ?? Date.now
   const args = [
     'chat',
     '--no-interactive',
@@ -247,12 +253,12 @@ export function kiroJudge(options: KiroJudgeOptions = {}): NamedJudge {
         return unavailable(`cannot prepare its working directory ${cwd}: ${message(error)}`, meta())
       }
       const deadline = Number(process.env[HOOK_DEADLINE_ENV])
-      const budget = Number.isFinite(deadline) && deadline > 0 ? deadline - Date.now() - reserveMs : Infinity
+      const budget = Number.isFinite(deadline) && deadline > 0 ? deadline - now() - reserveMs : Infinity
       const limit = Math.min(timeoutMs, budget)
       const capped = budget < timeoutMs
       if (capped && limit < MIN_RUN_MS) {
         return unavailable(
-          `no time left before the hook's deadline (${Math.max(0, Math.round(deadline - Date.now()))} ms left, ${reserveMs} ms of it kept for the next judge)`,
+          `no time left before the hook's deadline (${Math.max(0, Math.round(deadline - now()))} ms left, ${reserveMs} ms of it kept for the next judge)`,
           meta({ deadlineLimited: true }),
         )
       }
