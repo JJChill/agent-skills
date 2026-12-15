@@ -826,14 +826,20 @@ test('an error inside the wrapper itself blocks the call (#289)', { skip: !POSIX
   assert.match(res.reason, /EACCES/)
 })
 
+// This test and five below (the grandchild holding stdout, a SIGTERM just after the deadline, a deadline inside the drain,
+// a child that outlives SIGTERM, a deny in time beating a timeout) need the rule to start within the 2-second deadline.
+// Start-up measured 0.24 to 0.49 s at load averages of 10 to 20; they fail once every process takes about 2.5 s to start.
+// The deadline counts from the wrapper's start by design, as the host's limit does (#308).
+const slowStart = (detail) => `${detail} (a start slower than the 2-second deadline is the likely cause)`
+
 test('a run past PROBITY_CLAUDE_TIMEOUT_S blocks within seconds, and the child is stopped (#289)', { skip: !POSIX }, async (t) => {
   const dir = ruleProject(t, 'record(process.pid); await sleep()')
   const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
   assert.equal(res.status, 0, res.stderr)
-  assert.match(res.reason ?? '', /^Probity: Probity took longer than 2 seconds in /)
+  assert.match(res.reason ?? '', /^Probity: Probity took longer than 2 seconds in /, slowStart(res.reason))
   assert.ok(res.reason.includes(dir), res.reason)
   assert.ok(res.ms < 8000, `took ${res.ms} ms`)
-  assert.equal(recorded(dir).length, 1)
+  assert.equal(recorded(dir).length, 1, slowStart(`${recorded(dir).length} pids recorded`))
   await assertGone(recorded(dir))
 })
 
@@ -844,9 +850,9 @@ test('a grandchild holding the child\'s stdout open does not keep the wrapper wa
   )
   const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
   assert.equal(res.status, 0, res.stderr)
-  assert.match(res.reason ?? '', /took longer than 2 seconds/)
+  assert.match(res.reason ?? '', /took longer than 2 seconds/, slowStart(res.reason))
   assert.ok(res.ms < 8000, `took ${res.ms} ms`)
-  assert.equal(recorded(dir).length, 2)
+  assert.equal(recorded(dir).length, 2, slowStart(`${recorded(dir).length} pids recorded`))
   await assertGone(recorded(dir))
 })
 
@@ -1290,7 +1296,7 @@ test('hookVerdict reads hundreds of KiB of unclosed response starts quickly, on 
   }
 })
 
-test('the wrapper reads hundreds of KiB of unclosed response starts well within its deadline (#289)', (t) => {
+test('the wrapper reads hundreds of KiB of unclosed response starts within 3 s of the rule\'s answer (#289)', (t) => {
   // Timed from the rule's answer, with no short deadline that a slow start could reach first (#308).
   const dir = ruleProject(t, `await new Promise((done) => process.stdout.write(${JSON.stringify(UNCLOSED)}, done)); ${ANSWERED}; return { kind: 'pass' }`)
   const res = runHook(dir)
@@ -1322,7 +1328,7 @@ test('a SIGTERM just after the deadline still stops a child that ignores SIGTERM
   const dir = ruleProject(t, STUBBORN)
   // The deadline counts from the wrapper's start, about when the rule records.
   await signalWrapper(dir, hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }), [[2300, 'SIGTERM']])
-  assert.equal(recorded(dir).length, 1)
+  assert.equal(recorded(dir).length, 1, slowStart(`${recorded(dir).length} pids recorded`))
   await assertGone(recorded(dir))
 })
 
@@ -1364,8 +1370,10 @@ test('a SIGTERM gives the child the grace period to stop a judge it started in a
 })
 
 test('a second SIGTERM after the child died cannot cut short the stop of what is left in its group (#289)', { skip: !POSIX }, async (t) => {
-  // The child dies on SIGTERM; a process it started ignores SIGTERM and holds no pipe.
-  const dir = ruleProject(t, `record(spawn(process.execPath, ['-e', ${JSON.stringify("process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)")}], { stdio: 'ignore' }).pid); await sleep()`)
+  // The child dies on SIGTERM; a process it started ignores SIGTERM and holds no pipe. That process writes `ready` once
+  // its handler is in place, and only then is its pid recorded, so the signals come after it (#308).
+  const started = "process.on('SIGTERM', () => {}); require('fs').writeFileSync(require('path').join(process.argv[1], 'ready'), ''); setInterval(() => {}, 1000)"
+  const dir = ruleProject(t, `const g = spawn(process.execPath, ['-e', ${JSON.stringify(started)}, ROOT], { stdio: 'ignore' }); while (!existsSync(join(ROOT, 'ready'))) await new Promise((done) => setTimeout(done, 10)); record(g.pid); await sleep()`)
   const { signal } = await signalAfterRule(dir, [[300, 'SIGTERM'], [200, 'SIGTERM']])
   assert.equal(signal, 'SIGTERM')
   await assertGone(recorded(dir))
@@ -1401,15 +1409,15 @@ test('a deadline that falls inside the drain keeps the exited child\'s verdict (
   )
   const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
   assert.equal(res.status, 0, res.stderr)
-  assert.equal(res.reason, 'Probity: answered just before the deadline')
+  assert.equal(res.reason, 'Probity: answered just before the deadline', slowStart(res.reason))
   await assertGone(recorded(dir))
 })
 
 test('a child that outlives SIGTERM at the deadline is killed after the grace period (#289)', { skip: !POSIX }, async (t) => {
   const dir = ruleProject(t, STUBBORN)
   const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
-  assert.match(res.reason ?? '', /took longer than 2 seconds/)
-  assert.equal(recorded(dir).length, 1)
+  assert.match(res.reason ?? '', /took longer than 2 seconds/, slowStart(res.reason))
+  assert.equal(recorded(dir).length, 1, slowStart(`${recorded(dir).length} pids recorded`))
   await assertGone(recorded(dir))
 })
 
@@ -1431,7 +1439,7 @@ test('a deny in time from one tree beats a timeout in another (#289)', { skip: !
   symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
   const res = runHook(project, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }), payload: { tool_input: { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` } } })
   assert.equal(res.status, 0, res.stderr)
-  assert.equal(res.reason, 'Probity: denied in time')
+  assert.equal(res.reason, 'Probity: denied in time', slowStart(res.reason))
 })
 
 /**
