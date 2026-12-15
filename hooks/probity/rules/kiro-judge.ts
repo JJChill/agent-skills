@@ -851,25 +851,28 @@ function readUnavailable(file: string, latest: number): UnavailableUntil {
 /**
  * Whether `dir` passes {@link checkedDirectory}'s check, without making
  * it: a missing directory holds no state. On a host with no user ids
- * (Windows), whether it exists. Never throws.
+ * (Windows), whether it is a directory, following a symlink or junction
+ * as the write there does. Never throws.
  */
 function existingDirectoryFine(dir: string): boolean {
   try {
-    const stats = lstatSync(dir)
     const uid = process.getuid?.()
-    return uid === undefined ? stats.isDirectory() : directoryProblem(stats, uid) === null
+    return uid === undefined ? statSync(dir).isDirectory() : directoryProblem(lstatSync(dir), uid) === null
   } catch {
     return false
   }
 }
 
 /**
- * Records or clears `name`; a state file that can't be written, or whose
- * directory fails the judge directory's check, only loses the memory.
+ * Records or clears `name`. The file is read with no upper bound, so an
+ * entry of a chain with a longer `skipUnavailableMs` that shares the file
+ * is kept; only the read that decides applies the bound. A state file
+ * that can't be written, or whose directory fails the judge directory's
+ * check, only loses the memory.
  */
-function writeUnavailable(file: string, name: string, until: number | undefined, skipMs: number): void {
+function writeUnavailable(file: string, name: string, until: number | undefined): void {
   try {
-    const state = readUnavailable(file, Date.now() + skipMs)
+    const state = readUnavailable(file, Infinity)
     if (until === undefined) {
       if (!(name in state)) return
       delete state[name]
@@ -925,7 +928,7 @@ export function judgeChain(judges: readonly NamedJudge[], options: JudgeChainOpt
         if (signal?.aborted) throw signal.reason
         if (verdict.kind === 'pass' || !isJudgeUnavailable(verdict.reason)) {
           unavailableUntil.delete(index)
-          if (name) whenReached(() => writeUnavailable(stateFile!, name, undefined, skipMs))
+          if (name) whenReached(() => writeUnavailable(stateFile!, name, undefined))
           return fallbackFrom.length ? { ...verdict, meta: { ...verdict.meta, fallbackFrom } } : verdict
         }
         fallbackFrom.push({ judge: label, reason: verdict.reason })
@@ -935,7 +938,7 @@ export function judgeChain(judges: readonly NamedJudge[], options: JudgeChainOpt
           const until = Date.now() + skipMs
           unavailableUntil.set(index, until)
           // Kept back until the engine reaches the rule, so a call it never wanted leaves no state.
-          if (name) whenReached(() => writeUnavailable(stateFile!, name, until, skipMs))
+          if (name) whenReached(() => writeUnavailable(stateFile!, name, until))
         }
         failures.push(verdict)
       }
