@@ -238,8 +238,17 @@ test('adjacent cased parts are read joined, inside a longer run', () => {
     'WebHookHandler',
     'webHookController',
     'parseJSONWebHook',
+    // A join longer than the longest form, read by its start.
+    'myGraphQLHTTPClient',
+    'createGraphQLJSONResponse',
+    // A join exactly as long as the longest form.
+    'myWebSockets',
   ]
   for (const text of cases) assert.equal(namesMechanism(text), true, text)
+  // Each part is joined to the next part only: alternating case after a
+  // prefix is no real identifier, and the whole-run reading does not
+  // start at the word.
+  for (const text of ['xSeRvEr', 'xHeAdEr']) assert.equal(namesMechanism(text), false, text)
   // Everyday mixed-case words, whose joined parts are no listed word.
   for (const text of ['McDonald', 'iPhone', 'eBay', 'LaTeX', 'YouTube', 'PayPal', 'MacBook', 'DeLorean']) {
     assert.equal(namesMechanism(text), false, text)
@@ -267,9 +276,11 @@ test('a run of capitals before lower case is read three ways', () => {
 })
 
 test('a run of capitals that is two listed forms joined is screened', () => {
-  for (const text of ['RESTAPI', 'JSONAPI', 'APIURL', 'DBURL', 'HTTPSURL', 'XMLHTTPRequest', 'theRESTAPIs', 'APIURLs']) {
+  for (const text of ['RESTAPI', 'JSONAPI', 'APIURL', 'DBURL', 'HTTPSURL', 'XMLHTTPRequest', 'theRESTAPIs', 'APIURLs', 'APIUI', 'RESTDB']) {
     assert.equal(namesMechanism(text), true, text)
   }
+  // 19 letters, the longest pair of forms that only the two-form join finds.
+  assert.equal(mechanismWordIn('ENDPOINTSWEBSOCKETS'), 'endpoint', 'ENDPOINTSWEBSOCKETS')
   for (const text of ['RESTORE', 'CAPITAL', 'INTERESTRATE', 'RESTS', 'GUIDE', 'BUILD']) {
     assert.equal(namesMechanism(text), false, text)
   }
@@ -350,13 +361,30 @@ test('the words added for #297 are screened', () => {
 })
 
 test('rest is screened as the protocol, not as the everyday word', () => {
-  // In capitals, inside an identifier, joined by _ - . /, or as the tag.
-  const protocol = ['REST', 'RESTful', 'the REST APIs', 'restApi', 'RestClient', 'callsRest', 'rest_api', 'rest-client', 'rest.v2', '@rest/endpoint', 'rest2', '@rest', '@Rest', '@REST']
+  // In capitals, inside an identifier, joined by a digit, by _ on either
+  // side, or by - . / : before a letter or digit, on either side.
+  const protocol = [
+    'REST', 'RESTful', 'the REST APIs', 'restApi', 'RestClient', 'callsRest',
+    'rest_api', 'rest-client', 'rest.v2', '@rest/endpoint', 'rest2',
+    'client-rest', 'v2.rest', '2rest', 'x_rest',
+    '_rest', 'rest_', '__rest__',
+    'rest:smoke', 'x:rest:y', 'scope:rest',
+  ]
   for (const text of protocol) assert.equal(mechanismWordIn(text), 'rest', text)
-  // Standing alone in prose, in lower case or capitalised.
-  for (const text of ['the rest of the order', 'Rest days are unpaid', 'at rest', 'the rest.', 'rest', 'Rest', '# the rest is baked', 'rest, then bake']) {
-    assert.equal(namesMechanism(text), false, text)
+  // After @, wherever the tag stands.
+  for (const text of ['@rest', '@Rest', '@REST', '// @rest', '# @rest', '@rest:smoke', '// @Rest', '@wip @rest']) {
+    assert.equal(mechanismWordIn(text), 'rest', text)
   }
+  // Standing alone in prose, in lower case or capitalised, beside
+  // punctuation that does not join words.
+  const prose = [
+    'the rest of the order', 'Rest days are unpaid', 'at rest', 'the rest.', 'rest', 'Rest', '# the rest is baked',
+    'rest, then bake', 'the rest: two loaves', "rest's", 'rest(s)', 'rest+recovery', '"rest"', 'rest; then bake', 'rest?', '(rest)',
+  ]
+  for (const text of prose) assert.equal(namesMechanism(text), false, text)
+  // Known false hits, each costing a judge call: - and / join words, so
+  // hyphen and slash compounds of the everyday word are screened too.
+  for (const text of ['rest-day rota', 'work/rest balance']) assert.equal(mechanismWordIn(text), 'rest', text)
 })
 
 test('hostile input: long runs, mixed scripts, no ASCII, empty text', () => {
@@ -417,10 +445,11 @@ test('the Kotlin single-test fast path passes domain words that only contain a l
   }
 })
 
-test('the no-wording pass judges an @rest tag and passes "the rest" in a comment', async (t) => {
+test('the no-wording pass judges an @rest tag, also commented out or scoped, and passes "the rest" in a comment', async (t) => {
   const feature = PLACES['the no-wording pass, a feature file']
   const spec = PLACES['the no-wording pass, a Kotlin spec']
-  for (const tag of ['@rest', '@Rest', '@REST']) assert.equal(await feature('', tag), true, tag)
+  for (const tag of ['@rest', '@Rest', '@REST', '# @rest', '@rest:smoke']) assert.equal(await feature('', tag), true, tag)
+  assert.equal(await spec(tempSpec(t), '@rest'), true, '// @rest')
   for (const text of ['# the rest of the order is baked', '# Rest days are unpaid']) {
     assert.equal(await feature('', text), false, text)
     assert.equal(await spec(tempSpec(t), text), false, text)

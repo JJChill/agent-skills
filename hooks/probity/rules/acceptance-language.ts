@@ -460,20 +460,21 @@ function joinedCapitals(text: string, start: number, end: number): string | null
 }
 
 // `rest` is also the everyday word ("the rest of the order", "at rest"):
-// it counts only in capitals, inside an identifier or as the tag `@rest`.
+// it counts only in capitals, inside an identifier, joined to a digit,
+// `_` or another word, or after `@` (a tag, also in a comment).
 function restNamesProtocol(text: string, start: number, end: number, runStart: number, runEnd: number): boolean {
   if (text.slice(start, end) === 'REST') return true
   if (start > runStart || end < runEnd) return true
-  if (runStart === 1 && runEnd === text.length && text[0] === '@') return true
+  if (text[runStart - 1] === '@') return true
   return joinsWord(text, runStart - 1, -1) || joinsWord(text, runEnd, 1)
 }
 
-/** Whether text[at] joins the letters beside it to a word: a digit, or `_ - . /` before a letter or digit. */
+/** Whether text[at] joins the letters beside it to a word: a digit, `_`, or `- . / :` before a letter or digit. */
 function joinsWord(text: string, at: number, step: number): boolean {
   if (at < 0 || at >= text.length) return false
-  if (isDigit(text.charCodeAt(at))) return true
+  if (isDigit(text.charCodeAt(at)) || text[at] === '_') return true
   const next = text.charCodeAt(at + step)
-  return '_-./'.includes(text[at]!) && (isLetter(next) || isDigit(next))
+  return '-./:'.includes(text[at]!) && (isLetter(next) || isDigit(next))
 }
 
 /**
@@ -484,10 +485,11 @@ function joinsWord(text: string, at: number, step: number): boolean {
  * each capital after a lower-case letter (`rest|Endpoint`) and before the
  * last capital of a run of capitals that lower case follows
  * (`HTTP|Server`). Each part is read on its own; joined to the next part
- * and the next two across case changes (`gRPC` in `gRPCClient`, `GraphQL`
- * in `myGraphQL`); a run of capitals before lower case also on its own
- * (`REST` in `RESTful`) and with the letters after it (`XPath`); and the
- * whole run (`WeBhOoK`). A run of capitals that is two listed forms
+ * across a case change, when the next part starts within the longest
+ * listed form's length (`gRPC` in `gRPCClient`, `GraphQL` in
+ * `myGraphQLHTTPClient`); a run of capitals before lower case also on
+ * its own (`REST` in `RESTful`) and with the letters after it (`XPath`);
+ * and the whole run (`WeBhOoK`). A run of capitals that is two listed forms
  * joined matches too (`RESTAPI`). Case does not matter. Linear in the
  * text's length, with no backtracking.
  */
@@ -538,9 +540,10 @@ function runWord(text: string, runStart: number, runEnd: number): string | null 
     let word = read(start, end, isUpper(text.charCodeAt(end - 1)))
     // A run of capitals before lower case: on its own, and with the lower case.
     if (!word && splits[k + 1]) word = read(start, end + 1, true) ?? read(start, starts[k + 2]!)
-    // Adjacent parts, joined across case changes only.
-    for (let j = k + 1; !word && j <= k + 2 && j < parts && !splits[j] && starts[j + 1]! - start <= LONGEST_FORM; j++) {
-      word = read(start, starts[j + 1]!)
+    // The part joined to the next, across a case change only, while the
+    // next part starts within the longest form.
+    if (!word && k + 1 < parts && !splits[k + 1] && starts[k + 1]! - start < LONGEST_FORM) {
+      word = read(start, starts[k + 2]!)
     }
     if (word) return word
   }
