@@ -281,6 +281,45 @@ commands already point at the scripts you copied in step 2.
 
 ---
 
+## The session transcript
+
+On each call the shim makes a private directory with `mktemp -d`
+(`$TMPDIR/probity-kiro-transcript.XXXXXX`, mode 700). The helper creates
+`transcript.jsonl` in it with one exclusive open and writes the transduced
+session through that descriptor, so nothing another process puts at the
+name is opened, followed or waited on. Probity reads the file by its path,
+and the shim removes it and the directory when the hook ends, also on
+`SIGTERM`, `SIGINT` and `SIGHUP`. It removes the file only if it is still
+the one it created and the directory only if it is empty, and never
+follows a symlink at the directory's name.
+
+The shim blocks the call, before Probity runs, when:
+
+- **the directory** is a symlink, not a directory, belongs to another
+  user, or can be opened by anyone else;
+- **something is already at the file's name** (a named pipe, a symlink,
+  a hard link to another file);
+- **the file or the directory was replaced** while the transcript was
+  written, since Probity would then read something else;
+- **the step is still running 10 s after the hook started**, for example
+  because the session file is a named pipe. Probity's deadline (55 s by
+  default) is counted from the same start, so the block still lands well
+  inside kiro-cli 3.x's 60 s.
+
+The agent sees one line on stderr that says which of these happened and
+asks it to retry. The line names neither the call's input nor a path. The
+decision log records the block with `by` `probity-kiro:transcript`. Only
+another process changing the shim's temp files, or holding the session
+file, causes these blocks. They are the same racing processes that
+[the shim's old log](#the-shims-old-log) section describes.
+
+No session file, or a transducer that fails on one, gives no transcript,
+as before. Probity then judges the call without history, so the history
+rules have nothing to allow a call with: the commit green-gate and the
+characterization check block (see [Limitations](#limitations)).
+
+---
+
 ## The shim's old log
 
 `PROBITY_KIRO_LOG` is deprecated. The
@@ -397,8 +436,10 @@ the shim.
 - **History rules need a session transcript.** When the shim finds no session
   file (no `session_id` in the event or `KIRO_SESSION_ID`, or the file is
   missing), it omits `transcript_path`, and Probity's
-  history-based rules (green-gate, TDD) fail *open* — exactly as Probity does
-  for Claude Code without a transcript. The deterministic rules (sleeps,
+  history-based rules see no history, exactly as Probity does for Claude
+  Code without a transcript. The commit green-gate and the
+  characterization check then block (they find no run to allow the call
+  with), and the TDD judge sees no failing test. The deterministic rules (sleeps,
   UI-mechanics location, spec-backed test, glossary/parity gates) are
   unaffected.
 - **Tool-name coverage is scoped to the mutating tools.** The `write` and

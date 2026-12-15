@@ -26,6 +26,20 @@ piped payload on stdin, silently producing empty output = allow):
           ~/.kiro/sessions/cli/<id>.jsonl, or 3.x's
           ~/.kiro/sessions/<workspace>/sess_<id>/messages.jsonl (#176).
 
+  transcript DIR
+          Read a Kiro preToolUse event JSON on stdin and transduce its
+          session file into DIR/transcript.jsonl, DIR being the shim's
+          private `mktemp -d` directory (#306). The file is created with
+          O_CREAT | O_EXCL and written through that descriptor, in a
+          forked child the step stops 10 s after the hook's start. Exit 0
+          written, 1 none (no session file, or the transducer failed), 3
+          refused and 124 too slow; the shim blocks on 3 and 124, with the
+          reason this step writes to stderr. Stdout holds the file's
+          identity, for:
+
+  transcript-clean DIR [IDENTITY]
+          Remove the file `transcript` created, if it is still that file,
+          and DIR when it is empty, never following a symlink at DIR.
   deadline
           Read a Kiro preToolUse event JSON on stdin and write how many
           seconds Probity may take, or nothing for no limit. kiro-cli 3.x
@@ -78,6 +92,7 @@ import json
 import math
 import os
 import re
+import select
 import signal
 import stat
 import subprocess
@@ -313,11 +328,8 @@ def cmd_reason():
 SESSION_ID = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
-def cmd_transcript_path():
-    try:
-        event = json.load(sys.stdin)
-    except Exception:
-        event = {}
+def _transcript_source(event):
+    """The Kiro session file for `event`, or None."""
     # The event's own session first: under kiro-cli 3.x KIRO_SESSION_ID is
     # the root conversation, so a subagent would otherwise get its parent's
     # history.
@@ -332,8 +344,7 @@ def cmd_transcript_path():
             continue
         v2 = os.path.join(sessions, "cli", session + ".jsonl")
         if os.path.isfile(v2):
-            sys.stdout.write(v2)
-            return 0
+            return v2
         names = {session, session if session.startswith("sess_") else "sess_" + session}
         found = [
             path
@@ -341,8 +352,155 @@ def cmd_transcript_path():
             for path in glob.glob(os.path.join(glob.escape(sessions), "*", name, "messages.jsonl"))
         ]
         if found:
-            sys.stdout.write(max(found, key=os.path.getmtime))
-            return 0
+            return max(found, key=os.path.getmtime)
+    return None
+
+
+def cmd_transcript_path():
+    try:
+        event = json.load(sys.stdin)
+    except Exception:
+        event = {}
+    source = _transcript_source(event)
+    if source:
+        sys.stdout.write(source)
+    return 0
+
+
+# The transcript step's deadline, from the hook's start. A 100 MiB session
+# (the most Probity reads) transduces in well under a second; a stall is
+# a named pipe or a held file, which never ends. 10 s leaves Probity at
+# least 45 s of the default 55 s deadline, which is also counted from the
+# hook's start, so the whole hook still ends inside kiro-cli 3.x's 60 s.
+TRANSCRIPT_LIMIT_S = 10
+TRANSCRIPT_WRITTEN, TRANSCRIPT_NONE, TRANSCRIPT_REFUSED, TRANSCRIPT_OVERRUN = 0, 1, 3, 124
+IDENTITY = re.compile(r"[0-9]{1,20}:[0-9]{1,20}")
+
+
+def _transducer():
+    """kiro-transcript-to-claude.py from this file's folder, or None."""
+    try:
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kiro-transcript-to-claude.py")
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("kiro_transcript_to_claude", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module if hasattr(module, "write_private") else None
+    except Exception:
+        return None
+
+
+def _transcribe(directory, source, module, ends):
+    """Runs module.write_private in a forked child, and waits for it until
+    `ends` (epoch seconds). Each identity the child reports is written to
+    stdout at once, so the shim can remove the file even when this step is
+    stopped. Returns (exit code, refusal or None)."""
+    for stream in (sys.stdout, sys.stderr):
+        stream.flush()
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        code = TRANSCRIPT_NONE
+        try:
+            os.close(read_fd)
+            # The child holds none of the hook's output, so a child stalled
+            # past the deadline can't hold the verdict.
+            null = os.open(os.devnull, os.O_RDWR)
+            for fd in (0, 1, 2):
+                os.dup2(null, fd)
+            try:
+                module.write_private(directory, source, lambda ident: os.write(write_fd, f"{ident}\n".encode()))
+                code = TRANSCRIPT_WRITTEN
+            except module.Refused as refused:
+                os.write(write_fd, f"refused {str(refused)[:200]}\n".encode("utf-8", "replace"))
+                code = TRANSCRIPT_REFUSED
+        except BaseException:
+            pass
+        finally:
+            os._exit(code)
+    os.close(write_fd)
+    refusal, pending, ended = None, b"", False
+    try:
+        while not ended:
+            left = ends - time.time()
+            if left <= 0 or not select.select([read_fd], [], [], left)[0]:
+                break
+            chunk = os.read(read_fd, 4096)
+            ended = not chunk
+            pending += chunk
+            *lines, pending = pending.split(b"\n")
+            for line in lines:
+                text = line.decode("utf-8", "replace")
+                if IDENTITY.fullmatch(text):
+                    sys.stdout.write(text + "\n")
+                    sys.stdout.flush()
+                elif text.startswith("refused "):
+                    refusal = text[len("refused "):]
+    finally:
+        os.close(read_fd)
+    if not ended:
+        try:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, os.WNOHANG)
+        except OSError:
+            pass
+        return TRANSCRIPT_OVERRUN, None
+    _, status = os.waitpid(pid, 0)
+    code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else TRANSCRIPT_NONE
+    return code, refusal
+
+
+def cmd_transcript(argv):
+    """`transcript DIR`, the Kiro event on stdin: writes the call's session
+    transcript into the shim's private directory DIR (#306). Exit 0 when it
+    is written, 1 when there is none (no session file, or the transducer
+    failed: Probity then judges without history, as before), 3 when it was
+    refused (something changed DIR or the file: blocked) and 124 when it
+    did not finish TRANSCRIPT_LIMIT_S after the hook started (blocked). On
+    a block the reason is on stderr; stdout holds the file's identity for
+    `transcript-clean`."""
+    try:
+        directory = argv[0]
+        try:
+            event = json.load(sys.stdin)
+        except ValueError:
+            event = {}
+        source = _transcript_source(event)
+        if not source:
+            return TRANSCRIPT_NONE
+        module = _transducer()
+        if module is None:
+            return TRANSCRIPT_NONE
+        started = _hook_started()
+        ends = (started if started is not None else time.time()) + TRANSCRIPT_LIMIT_S
+        code, refusal = _transcribe(directory, source, module, ends)
+    except Exception:
+        return TRANSCRIPT_NONE
+    # Never the call's input or a path: the reason reaches the model.
+    if code == TRANSCRIPT_OVERRUN:
+        _say(f"Probity: the Kiro shim could not read this session's history within {TRANSCRIPT_LIMIT_S} s of "
+             "the hook's start, so it blocks this call. Something may be holding the session file or the "
+             "shim's temp folder; retry it.\n")
+    elif code == TRANSCRIPT_REFUSED:
+        _say(f"Probity: the Kiro shim did not write this session's history for Probity ({refusal or 'refused'}), "
+             "so it blocks this call. Another process changed the shim's temp files while the hook ran; "
+             "retry it.\n")
+    elif code != TRANSCRIPT_WRITTEN:
+        code = TRANSCRIPT_NONE
+    return code
+
+
+def cmd_transcript_clean(argv):
+    """`transcript-clean DIR [IDENTITY]`: removes the transcript `transcript`
+    wrote and the private directory DIR (see remove_private)."""
+    try:
+        module = _transducer()
+        written = argv[1] if len(argv) > 1 and IDENTITY.fullmatch(argv[1]) else None
+        if module is not None and argv:
+            module.remove_private(argv[0], written)
+    except Exception:
+        pass
     return 0
 
 
@@ -1089,11 +1247,15 @@ def main(argv):
         return cmd_install()
     if mode == "transcript-path":
         return cmd_transcript_path()
+    if mode == "transcript":
+        return cmd_transcript(argv[2:])
+    if mode == "transcript-clean":
+        return cmd_transcript_clean(argv[2:])
     if mode == "deadline":
         return cmd_deadline()
     if mode == "run":
         return cmd_run(argv[2:])
-    sys.stderr.write("usage: probity-kiro-translate.py {event|reason|transcript-path|deadline|run|install|note}\n")
+    sys.stderr.write("usage: probity-kiro-translate.py {event|reason|transcript-path|transcript|transcript-clean|deadline|run|install|note}\n")
     return 64
 
 

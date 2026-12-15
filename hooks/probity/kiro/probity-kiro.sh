@@ -92,30 +92,44 @@ cd "$ROOT" 2>/dev/null || true
 # --- Transcript: transduce Kiro's session JSONL to the Anthropic shape ----
 # kiro-cli 2.x keeps it at ~/.kiro/sessions/cli/$KIRO_SESSION_ID.jsonl;
 # 3.x at ~/.kiro/sessions/<workspace>/sess_<id>/messages.jsonl, named by
-# the event's session_id (#176). The helper finds either.
+# the event's session_id (#176). The helper finds either, and writes the
+# transcript into a private directory: it creates the file there itself,
+# with one exclusive open, so nothing another process puts at a temp name
+# is opened, followed or waited on (#306). It stops 10 s after the hook's
+# start; that, or anything changing the directory or the file, blocks the
+# call. No session file, or a transducer that fails, gives no transcript,
+# as before. The trap is set first, so a signal at any point after
+# mktemp still removes what this step made, and only that.
+TRANSCRIPT_DIR=""
+TRANSCRIPT_ID=""
 TRANSCRIPT_TMP=""
-KIRO_JSONL=""
+cleanup() {
+  [ -n "$TRANSCRIPT_DIR" ] && python3 "$TRANSLATE" transcript-clean "$TRANSCRIPT_DIR" "$TRANSCRIPT_ID" </dev/null >/dev/null 2>&1
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 if command -v python3 >/dev/null 2>&1; then
-  KIRO_JSONL="$(printf '%s' "$EVENT" | python3 "$TRANSLATE" transcript-path 2>/dev/null)"
+  # Trailing X's only: BSD/macOS mktemp substitutes a run of X's solely when
+  # it ends the template. mktemp -d makes the directory with mode 0700.
+  TRANSCRIPT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/probity-kiro-transcript.XXXXXX" 2>/dev/null)" || TRANSCRIPT_DIR=""
 fi
-if [ -n "$KIRO_JSONL" ]; then
-  if [ -f "$KIRO_JSONL" ]; then
-    # Trailing X's only: BSD/macOS mktemp substitutes a run of X's solely when
-    # it ends the template. A `.jsonl` suffix here would be taken literally,
-    # colliding on every second invocation. Probity reads the path, not the
-    # extension, so no suffix is needed.
-    TRANSCRIPT_TMP="$(mktemp "${TMPDIR:-/tmp}/probity-kiro-transcript.XXXXXX")"
-    if ! python3 "$TRANSDUCER" "$KIRO_JSONL" >"$TRANSCRIPT_TMP" 2>/dev/null; then
-      rm -f "$TRANSCRIPT_TMP"
-      TRANSCRIPT_TMP=""
-    fi
+if [ -n "$TRANSCRIPT_DIR" ]; then
+  TRANSCRIPT_ID="$(printf '%s' "$EVENT" | python3 "$TRANSLATE" transcript "$TRANSCRIPT_DIR")"
+  TRANSCRIBED=$?
+  TRANSCRIPT_ID="${TRANSCRIPT_ID%%[!0-9:]*}"
+  if [ "$TRANSCRIBED" -eq 0 ]; then
+    TRANSCRIPT_TMP="$TRANSCRIPT_DIR/transcript.jsonl"
+  elif [ "$TRANSCRIBED" -eq 3 ] || [ "$TRANSCRIBED" -eq 124 ]; then
+    # The step said why on stderr. Probity never ran, so the shim's own
+    # decision line records the block, after the verdict.
+    { printf '%s' "$EVENT" | PROBITY_KIRO_STAGES="$STAGES" python3 "$TRANSLATE" note error probity-kiro:transcript infra; } </dev/null >/dev/null 2>&1 &
+    exit 2
   fi
 fi
 export TRANSCRIPT_TMP
 stage transcript
-
-cleanup() { [ -n "$TRANSCRIPT_TMP" ] && rm -f "$TRANSCRIPT_TMP"; }
-trap cleanup EXIT
 
 # --- Translate the Kiro event to a claude-code payload --------------------
 # Empty stdout == non-mutating tool (or unparseable) -> allow, skip probity.
