@@ -26,6 +26,22 @@ piped payload on stdin, silently producing empty output = allow):
           ~/.kiro/sessions/cli/<id>.jsonl, or 3.x's
           ~/.kiro/sessions/<workspace>/sess_<id>/messages.jsonl (#176).
 
+  transcript DIR
+          Read a Kiro preToolUse event JSON on stdin and transduce its
+          session file into DIR/transcript.jsonl, DIR being the shim's
+          private `mktemp -d` directory (#306). The file is created with
+          O_CREAT | O_EXCL and written through that descriptor, in a
+          forked child the step stops 10 s after the hook's start. Exit 0
+          written, 1 none (no session file, one that can't be opened or is
+          not a regular file, or a transducer without write_private), 3
+          refused or failed once started, 124 too slow, and 128 + the
+          signal when a signal stops the step (its child is stopped too);
+          the shim blocks on every exit but 0 and 1, with the reason this
+          step writes to stderr. Stdout holds the file's identity, for:
+
+  transcript-clean DIR [IDENTITY]
+          Remove the file `transcript` created, if it is still that file,
+          and DIR when it is empty, never following a symlink at DIR.
   deadline
           Read a Kiro preToolUse event JSON on stdin and write how many
           seconds Probity may take, or nothing for no limit. kiro-cli 3.x
@@ -78,6 +94,7 @@ import json
 import math
 import os
 import re
+import select
 import signal
 import stat
 import subprocess
@@ -313,11 +330,8 @@ def cmd_reason():
 SESSION_ID = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
-def cmd_transcript_path():
-    try:
-        event = json.load(sys.stdin)
-    except Exception:
-        event = {}
+def _transcript_source(event):
+    """The Kiro session file for `event`, or None."""
     # The event's own session first: under kiro-cli 3.x KIRO_SESSION_ID is
     # the root conversation, so a subagent would otherwise get its parent's
     # history.
@@ -332,8 +346,7 @@ def cmd_transcript_path():
             continue
         v2 = os.path.join(sessions, "cli", session + ".jsonl")
         if os.path.isfile(v2):
-            sys.stdout.write(v2)
-            return 0
+            return v2
         names = {session, session if session.startswith("sess_") else "sess_" + session}
         found = [
             path
@@ -341,8 +354,243 @@ def cmd_transcript_path():
             for path in glob.glob(os.path.join(glob.escape(sessions), "*", name, "messages.jsonl"))
         ]
         if found:
-            sys.stdout.write(max(found, key=os.path.getmtime))
-            return 0
+            return max(found, key=os.path.getmtime)
+    return None
+
+
+def cmd_transcript_path():
+    try:
+        event = json.load(sys.stdin)
+    except Exception:
+        event = {}
+    source = _transcript_source(event)
+    if source:
+        sys.stdout.write(source)
+    return 0
+
+
+# The transcript step's deadline, from the hook's start. The step alone
+# took about 2.2 s on a 50 MB session on a loaded machine (load average
+# about 7), so a session over roughly 200 MB can pass 10 s, which blocks
+# the call with the deadline's reason. A stall is a named pipe or a held
+# file, which never ends. 10 s leaves Probity at least 45 s of the default
+# 55 s deadline, which is also counted from the hook's start, so the whole
+# hook still ends inside kiro-cli 3.x's 60 s.
+TRANSCRIPT_LIMIT_S = 10
+TRANSCRIPT_WRITTEN, TRANSCRIPT_NONE, TRANSCRIPT_REFUSED, TRANSCRIPT_OVERRUN = 0, 1, 3, 124
+IDENTITY = re.compile(r"[0-9]{1,20}:[0-9]{1,20}")
+# The signals that stop the transcript step; its parent stops its child
+# on each (#306).
+STOPPING = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+
+
+def _transducer():
+    """kiro-transcript-to-claude.py from this file's folder, or None."""
+    try:
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kiro-transcript-to-claude.py")
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("kiro_transcript_to_claude", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module if hasattr(module, "write_private") else None
+    except Exception:
+        return None
+
+
+def _problem(error):
+    """A short name for `error`, with no path: its errno name, or its type."""
+    if isinstance(error, OSError) and error.errno:
+        return errno.errorcode.get(error.errno, "OSError")
+    return type(error).__name__
+
+
+def _stop_child(pid):
+    """SIGKILL to the transcript step's child; reaped when it has already
+    ended, never waited for, since a child in an uninterruptible wait can't
+    hold the hook."""
+    try:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, os.WNOHANG)
+    except OSError:
+        pass
+
+
+def _transcribe_child(directory, source, module, read_fd, write_fd):
+    """The forked child: runs module.write_private and exits 0 (written),
+    1 (no transcript: NoSource before the file exists) or 3, after
+    writing `refused <why>` or `failed <why>` to the parent. Anything that
+    goes wrong once the file exists is `failed`, so the call is blocked
+    instead of judged without the history it was to have (#306)."""
+    code = TRANSCRIPT_REFUSED
+    try:
+        for signum in STOPPING:
+            signal.signal(signum, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, STOPPING)
+        os.close(read_fd)
+        # The child holds none of the hook's output, so a child stalled
+        # past the deadline can't hold the verdict.
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        reported = []
+
+        def report(ident):
+            os.write(write_fd, f"{ident}\n".encode())
+            reported.append(ident)
+
+        def say(kind, why):
+            os.write(write_fd, f"{kind} {str(why)[:200]}\n".encode("utf-8", "replace"))
+        try:
+            module.write_private(directory, source, report)
+            code = TRANSCRIPT_WRITTEN
+        except module.Refused as refused:
+            say("refused", refused)
+        except BaseException as error:
+            if isinstance(error, getattr(module, "NoSource", ())) and not reported:
+                code = TRANSCRIPT_NONE
+            else:
+                say("failed", _problem(error))
+    except BaseException:
+        pass
+    finally:
+        os._exit(code)
+
+
+def _transcribe(directory, source, module, ends):
+    """Runs module.write_private in a forked child, and waits for it until
+    `ends` (epoch seconds). Each identity the child reports is written to
+    stdout at once, so the shim can remove the file even when this step is
+    stopped. Past `ends`, or on SIGTERM, SIGHUP or SIGINT to this step, the
+    child is killed; a signal then raises _Signalled. The child stays in
+    the hook's process group, so a signal the host sends the group reaches
+    it as well. Returns (exit code, "refused" or "failed" or None, why)."""
+    for stream in (sys.stdout, sys.stderr):
+        stream.flush()
+    child = []
+
+    def stop(signum, frame):
+        if child:
+            _stop_child(child[0])
+        raise _Signalled(signum)
+    read_fd, write_fd = os.pipe()
+    previous = {}
+    # The signals wait until the child's pid is known, so the handler can
+    # always stop it.
+    signal.pthread_sigmask(signal.SIG_BLOCK, STOPPING)
+    try:
+        try:
+            for signum in STOPPING:
+                previous[signum] = signal.signal(signum, stop)
+            pid = os.fork()
+            if pid == 0:
+                _transcribe_child(directory, source, module, read_fd, write_fd)
+            child.append(pid)
+        finally:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, STOPPING)
+        os.close(write_fd)
+        kind, why, pending, ended = None, None, b"", False
+        try:
+            while not ended:
+                left = ends - time.time()
+                if left <= 0 or not select.select([read_fd], [], [], left)[0]:
+                    break
+                chunk = os.read(read_fd, 4096)
+                ended = not chunk
+                pending += chunk
+                *lines, pending = pending.split(b"\n")
+                for line in lines:
+                    text = line.decode("utf-8", "replace")
+                    if IDENTITY.fullmatch(text):
+                        sys.stdout.write(text + "\n")
+                        sys.stdout.flush()
+                    elif text.startswith(("refused ", "failed ")):
+                        kind, _, why = text.partition(" ")
+        finally:
+            os.close(read_fd)
+        if not ended:
+            _stop_child(pid)
+            return TRANSCRIPT_OVERRUN, None, None
+        _, status = os.waitpid(pid, 0)
+        if os.WIFEXITED(status) and os.WEXITSTATUS(status) in (TRANSCRIPT_WRITTEN, TRANSCRIPT_NONE,
+                                                                TRANSCRIPT_REFUSED):
+            return os.WEXITSTATUS(status), kind, why
+        return TRANSCRIPT_REFUSED, "failed", "its step ended without a result"
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler if handler is not None else signal.SIG_DFL)
+
+
+def cmd_transcript(argv):
+    """`transcript DIR`, the Kiro event on stdin: writes the call's session
+    transcript into the shim's private directory DIR (#306). Exit 0 when it
+    is written; 1 when there is none (no session file, one that can't be
+    opened or is not a regular file, or a transducer without
+    write_private: Probity then judges without history, as before); 3 when
+    it was refused (something changed DIR or the file) or failed once
+    started; 124 when it did not finish TRANSCRIPT_LIMIT_S after the hook
+    started. The shim blocks on 3 and 124, with the reason on stderr.
+    Stdout holds the file's identity for `transcript-clean`. A signal
+    raises _Signalled, after the child is stopped."""
+    try:
+        directory = argv[0]
+        try:
+            event = json.load(sys.stdin)
+        except ValueError:
+            event = {}
+        source = _transcript_source(event)
+        if not source:
+            return TRANSCRIPT_NONE
+        module = _transducer()
+        if module is None:
+            return TRANSCRIPT_NONE
+        started = _hook_started()
+        ends = (started if started is not None else time.time()) + TRANSCRIPT_LIMIT_S
+    except Exception:
+        return TRANSCRIPT_NONE
+    try:
+        code, kind, why = _transcribe(directory, source, module, ends)
+    except Exception as error:
+        code, kind, why = TRANSCRIPT_REFUSED, "failed", f"its step could not start: {_problem(error)}"
+    reason = transcript_reason(code, kind, why)
+    if reason:
+        _say(reason)
+    return code
+
+
+# The errors that mean the temp volume is full or at its limit.
+FULL_VOLUME = ("ENOSPC", "EDQUOT", "EFBIG")
+
+
+def transcript_reason(code, kind, why):
+    """The transcript step's block reason for `code`, or None. Never the
+    call's input or a path: the reason reaches the model."""
+    if code == TRANSCRIPT_OVERRUN:
+        return (f"Probity: the Kiro shim could not read this session's history within {TRANSCRIPT_LIMIT_S} s of "
+                "the hook's start, so it blocks this call. Something may be holding the session file or the "
+                "shim's temp folder; retry it.\n")
+    if code == TRANSCRIPT_REFUSED and kind == "failed":
+        advice = ("The temp folder may be full; free space there before retrying." if why in FULL_VOLUME
+                  else "Retry it.")
+        return (f"Probity: the Kiro shim could not write this session's history for Probity ({why}), so it "
+                f"blocks this call. {advice}\n")
+    if code == TRANSCRIPT_REFUSED:
+        return (f"Probity: the Kiro shim did not write this session's history for Probity ({why or 'refused'}), "
+                "so it blocks this call. Another process changed the shim's temp files while the hook ran; "
+                "retry it once that process has stopped.\n")
+    return None
+
+
+def cmd_transcript_clean(argv):
+    """`transcript-clean DIR [IDENTITY]`: removes the transcript `transcript`
+    wrote and the private directory DIR (see remove_private)."""
+    try:
+        module = _transducer()
+        written = argv[1] if len(argv) > 1 and IDENTITY.fullmatch(argv[1]) else None
+        if module is not None and argv:
+            module.remove_private(argv[0], written)
+    except Exception:
+        pass
     return 0
 
 
@@ -351,8 +599,10 @@ DEFAULT_TIMEOUT_S = 55
 # deadline the shim still sends SIGTERM, waits up to 1 s, sends SIGKILL,
 # then reads the judge events (at most 0.5 s), writes the deprecated log
 # when it is set (at most 0.5 s) and the block reason, and hands the
-# decision line to a child it does not wait for (a fork, a few ms), so the
-# block can land a second or two after the deadline.
+# decision line to a child it does not wait for (a fork, a few ms); the
+# shim's clean-up then starts one more Python process to remove the
+# transcript (about 0.1 s, not bounded). So the block can land a second
+# or two after the deadline.
 # 57 keeps that inside 60 s with a little margin for a loaded machine.
 MAX_TIMEOUT_S = 57
 
@@ -394,6 +644,20 @@ LOG_WRITE_LIMIT_S = 0.5
 # message, and anything able to replace the status file chooses it, so an
 # event with any other name is dropped (#268).
 JUDGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,99}|judge [0-9]{1,4}")
+# The names the timeout reason shows. rules/kiro-judge.ts writes ask and
+# answer events, the only ones the reason reads, as "kiro", "claude" or
+# "claude:<model>" (judgeChain's names reach only skip events). Anything
+# able to write the status file chooses the name, and the reason reaches
+# the model, so no text of the name is shown: "claude:<anything>" is shown
+# as "claude", and any other name as "unknown".
+SHOWN_JUDGE = {"kiro": "kiro", "claude": "claude"}
+
+
+def shown_judge(name):
+    """The word the timeout reason shows for the judge `name`, or None."""
+    if isinstance(name, str) and name.startswith("claude:"):
+        return "claude"
+    return SHOWN_JUDGE.get(name)
 # How much of the log path a notice shows.
 SHOWN_PATH_LIMIT = 300
 
@@ -425,23 +689,22 @@ def _bounded(seconds, fn, *args):
         signal.signal(signal.SIGALRM, previous if previous is not None else signal.SIG_DFL)
 
 
-def _read_status(path, limit):
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return []
-        chunks, size = [], 0
-        while size < limit:
-            try:
-                chunk = os.read(fd, min(65536, limit - size))
-            except BlockingIOError:
-                break
-            if not chunk:
-                break
-            chunks.append(chunk)
-            size += len(chunk)
-    finally:
-        os.close(fd)
+def _read_status_fd(fd, limit):
+    """The judge events in the open file `fd`, read from its start, at most
+    `limit` bytes; none unless it is a regular file."""
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        return []
+    os.lseek(fd, 0, os.SEEK_SET)
+    chunks, size = [], 0
+    while size < limit:
+        try:
+            chunk = os.read(fd, min(65536, limit - size))
+        except BlockingIOError:
+            break
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
     lines = b"".join(chunks).split(b"\n")
     if size >= limit:
         lines.pop()  # The cap may have cut through it.
@@ -464,16 +727,39 @@ def _read_status(path, limit):
     return events
 
 
+def _read_status(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        return _read_status_fd(fd, limit)
+    finally:
+        os.close(fd)
+
+
 def read_events(path, limit=STATUS_READ_LIMIT):
-    """The judge events Probity appended to $PROBITY_JUDGE_STATUS (JSONL).
-    Read after Probity's deadline, so a named pipe swapped in at the path
-    is opened without blocking and, like anything but a plain file, not
-    read; at most `limit` bytes are read, within 0.5 s, so a large file
-    swapped in can't hold back the verdict either (#268). A file that
-    can't be read in time reads as no events. An event whose judge name
-    isn't one of the short names Probity writes (JUDGE_NAME) is dropped."""
+    """The judge events in the status file at `path` (JSONL), for a caller
+    that has only a path; the run step reads through its descriptor
+    (read_status_events). A named pipe at the path is opened without
+    blocking and, like anything but a plain file, not read; at most `limit`
+    bytes are read, within 0.5 s (#268). A file that can't be read in time
+    reads as no events. An event whose judge name isn't one of the short
+    names Probity writes (JUDGE_NAME) is dropped. The open itself can be
+    held past the timer, by an on-access scanner for one (#316)."""
     try:
         return _bounded(STATUS_READ_LIMIT_S, _read_status, path, limit)
+    except (OSError, _Overrun):
+        return []
+
+
+def read_status_events(fd, limit=STATUS_READ_LIMIT):
+    """The judge events Probity appended to $PROBITY_JUDGE_STATUS, read
+    through the descriptor the run step created the file with (#316).
+    The shim opens nothing put at the path: a file renamed over it, a
+    symlink or a named pipe. Probity's own append still opens the path by
+    name. Events Probity wrote after such a swap went to the new file, so
+    they are lost. Probity, or anything it started, can still
+    grow the real file, so at most `limit` bytes are read, within 0.5 s."""
+    try:
+        return _bounded(STATUS_READ_LIMIT_S, _read_status_fd, fd, limit)
     except (OSError, _Overrun):
         return []
 
@@ -496,11 +782,14 @@ def timeout_message(seconds, events, started, now, log_path=None):
     answers = [e for e in events if e.get("event") == "answer"]
     if pending:
         event = max(pending, key=lambda e: e["at"])
-        parts.append(f"It was waiting on the {event['judge']} judge, asked {into(event)} s into the call "
+        shown = shown_judge(event["judge"])
+        waiting = f"the {shown} judge" if shown else "an unknown judge"
+        parts.append(f"It was waiting on {waiting}, asked {into(event)} s into the call "
                      f"({max(0, round(now - event['at'] / 1000))} s before the block).")
     elif answers:
         event = answers[-1]
-        parts.append(f"Its last judge ({event['judge']}) answered {into(event)} s into the call; "
+        last = shown_judge(event["judge"]) or "unknown"
+        parts.append(f"Its last judge ({last}) answered {into(event)} s into the call; "
                      "the rest went to Probity's rules.")
     else:
         parts.append("No kiroJudge or claudeJudge had been asked yet: the time went to Probity's "
@@ -969,11 +1258,6 @@ def _run(argv):
         payload = {}
     payload = payload if isinstance(payload, dict) else {}
     tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
-    fd, status_path = tempfile.mkstemp(prefix="probity-judge-status.")
-    os.close(fd)
-    env = dict(os.environ, PROBITY_JUDGE_STATUS=status_path)
-    if seconds > 0:
-        env["PROBITY_HOOK_DEADLINE_MS"] = str(int((started + seconds) * 1000))
     log = log_path()
     record = {
         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
@@ -993,6 +1277,18 @@ def _run(argv):
             continue
     if stages:
         record["stages"] = stages
+    # A signal (the host stopping the hook) ends the step through its
+    # finally, so Probity is stopped and the status file removed.
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(signum, _signalled)
+    # The descriptor is kept, and the events are read through it after
+    # Probity ends, so nothing put at the path is opened (#316). Probity
+    # appends through the path; it does not inherit the descriptor
+    # (mkstemp's is not inheritable, and Popen closes the rest).
+    status_fd, status_path = tempfile.mkstemp(prefix="probity-judge-status.")
+    env = dict(os.environ, PROBITY_JUDGE_STATUS=status_path)
+    if seconds > 0:
+        env["PROBITY_HOOK_DEADLINE_MS"] = str(int((started + seconds) * 1000))
     process = None
     try:
         record["probityStartMs"] = ms(time.time())
@@ -1018,7 +1314,7 @@ def _run(argv):
                     continue
             process.wait()
             now = time.time()
-            events = read_events(status_path)
+            events = read_status_events(status_fd)
             message = timeout_message(seconds, events, started, now, log)
             record.update(outcome="timeout", endMs=ms(now), reason=message[:LOG_REASON_LIMIT],
                           judges=[dict(e, atMs=ms(e["at"] / 1000)) for e in events])
@@ -1031,7 +1327,7 @@ def _run(argv):
         reason = deny_reason(text)
         outcome = "deny" if reason else ("allow" if process.returncode == 0 else "error")
         record.update(outcome=outcome, exit=process.returncode, endMs=ms(time.time()),
-                      judges=[dict(e, atMs=ms(e["at"] / 1000)) for e in read_events(status_path)])
+                      judges=[dict(e, atMs=ms(e["at"] / 1000)) for e in read_status_events(status_fd)])
         if reason:
             record["reason"] = reason[:LOG_REASON_LIMIT]
         write_log(log, record)
@@ -1060,6 +1356,20 @@ def _run(argv):
             os.unlink(status_path)
         except OSError:
             pass
+        os.close(status_fd)
+
+
+class _Signalled(BaseException):
+    """A signal that ends the run step; BaseException, so cmd_run's
+    handler for the shim's own errors lets it through."""
+
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _signalled(signum, frame):
+    raise _Signalled(signum)
 
 
 def cmd_install():
@@ -1089,11 +1399,21 @@ def main(argv):
         return cmd_install()
     if mode == "transcript-path":
         return cmd_transcript_path()
+    if mode == "transcript":
+        try:
+            return cmd_transcript(argv[2:])
+        except _Signalled as signalled:
+            return 128 + signalled.signum
+    if mode == "transcript-clean":
+        return cmd_transcript_clean(argv[2:])
     if mode == "deadline":
         return cmd_deadline()
     if mode == "run":
-        return cmd_run(argv[2:])
-    sys.stderr.write("usage: probity-kiro-translate.py {event|reason|transcript-path|deadline|run|install|note}\n")
+        try:
+            return cmd_run(argv[2:])
+        except _Signalled as signalled:
+            return 128 + signalled.signum
+    sys.stderr.write("usage: probity-kiro-translate.py {event|reason|transcript-path|transcript|transcript-clean|deadline|run|install|note}\n")
     return 64
 
 
