@@ -116,6 +116,19 @@ def survivors(marker):
     return found
 
 
+def still_running(marker, limit=CHILD_LIMIT_S):
+    """The processes `survivors` finds once none is left or `limit` has
+    passed. A process that has finished its work (the shim's background
+    decision note, a child just killed) still shows in `ps` until it has
+    exited, so one reading of `ps` can find it."""
+    ends = time.time() + limit
+    while True:
+        left = survivors(marker)
+        if not left or time.time() >= ends:
+            return left
+        time.sleep(0.05)
+
+
 def closed(fd, limit=CHILD_LIMIT_S):
     """True once every holder of the pipe's write end `fd` reads from has
     closed it (a process holding it has ended); False after `limit`."""
@@ -577,7 +590,7 @@ with tempfile.TemporaryDirectory() as tmp, stopping_what_it_started(tmp):
     check("...after creating the file, whose identity it printed, so the shim can remove it",
           result[1].strip() == transducer.identity((directory / transducer.TRANSCRIPT_NAME).lstat()), result)
     gone = closed(life_r)
-    left = survivors(str(directory))
+    left = still_running(str(directory)) if gone else survivors(str(directory))
     check("...and once the step has returned on its deadline, its child is gone: no process with the step's "
           "directory in its arguments remains", gone and left == [], (gone, left))
     end_stall(process, directory, hold_w, life_r)
@@ -598,7 +611,7 @@ with tempfile.TemporaryDirectory() as tmp, stopping_what_it_started(tmp):
         pass
     code = process.returncode
     gone = closed(life_r)
-    left = survivors(str(directory))
+    left = still_running(str(directory)) if gone else survivors(str(directory))
     check("SIGTERM to the step's parent alone: it exits 143, and its child is gone: no process with the step's "
           "directory in its arguments remains", code == 143 and gone and left == [], (ready, code, gone, left))
     end_stall(process, directory, hold_w, life_r)
@@ -965,10 +978,8 @@ with tempfile.TemporaryDirectory() as tmp, stopping_what_it_started(tmp):
           line.get("by") == "probity-kiro:transcript" and line.get("decision") == "error"
           and line.get("class") == "infra" and SECRET not in json.dumps(line), line)
 
-    left = survivors(str(base))
+    left = still_running(str(base))
     check("nothing the checks started is still running", left == [], left)
-    for pid in left:
-        os.kill(pid, signal.SIGTERM)
 
 if failures:
     raise SystemExit(f"{len(failures)} check(s) failed")
