@@ -341,12 +341,214 @@ function buildPrompt(
   return sections.join('\n\n')
 }
 
-// Deterministic screen used by the fast-path: mechanism words that
-// domain-language test steps should never contain. Deliberately
-// broad — a false hit just falls through to the AI validator.
-const MECHANISM_SCREEN =
-  /\b(?:backend|server|gateway|database|sql|endpoint|https?|url|api|queue|json|xml|payload|click|button|css|xpath|selector|cookie|header|mock)\b/i
+// Deterministic screen used by the fast paths: implementation words that
+// domain-language test steps should never contain. Deliberately broad: a
+// false hit only sends the write to the AI validator.
+//
+// A reading of the text ({@link mechanismWordIn}) matches a listed word
+// exactly or as its English plural (`apis`, `queues`). `rest` takes no
+// plural: REST has none, and "the balance rests" is a verb. `api`,
+// `rest`, `db` and `ui` match exactly only, so `apiary`, `restore`,
+// `dbl` and `suite` pass.
+const MECHANISM_WORDS = [
+  'backend',
+  'server',
+  'gateway',
+  'database',
+  'db',
+  'sql',
+  'endpoint',
+  'http',
+  'https',
+  'url',
+  'api',
+  'rest',
+  'grpc',
+  'graphql',
+  'webhook',
+  'websocket',
+  'queue',
+  'json',
+  'xml',
+  'html',
+  'payload',
+  'ui',
+  'gui',
+  'button',
+  'click',
+  'css',
+  'xpath',
+  'selector',
+  'cookie',
+  'header',
+  'mock',
+]
+// Listed words that also match as the start of a reading. The stems,
+// because their inflections are implementation words too (`clickable`,
+// `mocked`, `queued`, `serverless`); and words written joined to the
+// next one in lower case (`httpclient`, `urlencoded`), which almost no
+// English word starts with. `server` matches at the start only, so
+// `observer` passes.
+const MATCHES_AS_START = [
+  'click',
+  'mock',
+  'queue',
+  'server',
+  'http',
+  'json',
+  'xml',
+  'html',
+  'sql',
+  'grpc',
+  'graphql',
+  'webhook',
+  'websocket',
+  'xpath',
+  'url',
+]
+// Listed words that also match as the end of a reading (`mysql`, `onclick`).
+const MATCHES_AS_END = ['sql', 'click']
+const WITHOUT_PLURAL = new Set(['rest'])
 
+function plural(word: string): string {
+  if (/(?:s|x|z|ch|sh)$/.test(word)) return `${word}es`
+  if (/[^aeiou]y$/.test(word)) return `${word.slice(0, -1)}ies`
+  return `${word}s`
+}
+
+// Each accepted form, mapped to the listed word it is a form of.
+const MECHANISM_FORMS = new Map(
+  MECHANISM_WORDS.flatMap((word) =>
+    (WITHOUT_PLURAL.has(word) ? [word] : [word, plural(word)]).map((form) => [form, word] as const),
+  ),
+)
+const LONGEST_FORM = Math.max(...[...MECHANISM_FORMS.keys()].map((form) => form.length))
+const SHORTEST_FORM = Math.min(...[...MECHANISM_FORMS.keys()].map((form) => form.length))
+const LONGEST_END = Math.max(...MATCHES_AS_END.map((form) => form.length))
+
+// Only ASCII is read: no listed form holds another character, so every
+// other character ends a word, `中api` and `cafébutton` included.
+const isUpper = (code: number) => code >= 65 && code <= 90
+const isLower = (code: number) => code >= 97 && code <= 122
+const isLetter = (code: number) => isUpper(code) || isLower(code)
+const isDigit = (code: number) => code >= 48 && code <= 57
+
+/** The listed word that the reading text[start, end) is a form of, or null. */
+function mechanismWord(text: string, start: number, end: number): string | null {
+  const length = end - start
+  if (length < SHORTEST_FORM) return null
+  // Bounded by the reading's end: a start is never read into the next part.
+  const head = text.slice(start, Math.min(end, start + LONGEST_FORM)).toLowerCase()
+  const word = length <= LONGEST_FORM ? MECHANISM_FORMS.get(head) : undefined
+  if (word) return word
+  const first = MATCHES_AS_START.find((form) => head.startsWith(form))
+  if (first) return first
+  const tail = text.slice(Math.max(start, end - LONGEST_END), end).toLowerCase()
+  return MATCHES_AS_END.find((form) => tail.endsWith(form)) ?? null
+}
+
+/** The first of two listed forms that a run of capitals joins (`RESTAPI`, `DBURL`), or null. */
+function joinedCapitals(text: string, start: number, end: number): string | null {
+  const length = end - start
+  if (length < 2 * SHORTEST_FORM || length > 2 * LONGEST_FORM) return null
+  const lower = text.slice(start, end).toLowerCase()
+  for (let cut = SHORTEST_FORM; cut <= length - SHORTEST_FORM; cut++) {
+    const word = MECHANISM_FORMS.get(lower.slice(0, cut))
+    if (word && MECHANISM_FORMS.has(lower.slice(cut))) return word
+  }
+  return null
+}
+
+// `rest` is also the everyday word ("the rest of the order", "at rest"):
+// it counts only in capitals, inside an identifier, joined to a digit,
+// `_` or another word, or after `@` (a tag, also in a comment).
+function restNamesProtocol(text: string, start: number, end: number, runStart: number, runEnd: number): boolean {
+  if (text.slice(start, end) === 'REST') return true
+  if (start > runStart || end < runEnd) return true
+  if (text[runStart - 1] === '@') return true
+  return joinsWord(text, runStart - 1, -1) || joinsWord(text, runEnd, 1)
+}
+
+/** Whether text[at] joins the letters beside it to a word: a digit, `_`, or `- . / :` before a letter or digit. */
+function joinsWord(text: string, at: number, step: number): boolean {
+  if (at < 0 || at >= text.length) return false
+  if (isDigit(text.charCodeAt(at)) || text[at] === '_') return true
+  const next = text.charCodeAt(at + step)
+  return '-./:'.includes(text[at]!) && (isLetter(next) || isDigit(next))
+}
+
+/**
+ * Whether `text` names an implementation mechanism, by the screen above.
+ * Words are runs of ASCII letters: every other character ends one,
+ * digits and non-ASCII letters included, so `api_v2`, `v2api` and
+ * `用户通过api查询订单` all hold `api`. A run is cut into cased parts at
+ * each capital after a lower-case letter (`rest|Endpoint`) and before the
+ * last capital of a run of capitals that lower case follows
+ * (`HTTP|Server`). Each part is read on its own; joined to the next part
+ * across a case change, when the next part starts within the longest
+ * listed form's length (`gRPC` in `gRPCClient`, `GraphQL` in
+ * `myGraphQLHTTPClient`); a run of capitals before lower case also on
+ * its own (`REST` in `RESTful`) and with the letters after it (`XPath`);
+ * and the whole run (`WeBhOoK`). A run of capitals that is two listed forms
+ * joined matches too (`RESTAPI`). Case does not matter. Linear in the
+ * text's length, with no backtracking.
+ */
+export function namesMechanism(text: string): boolean {
+  return mechanismWordIn(text) !== null
+}
+
+/** The first listed word that `text` names ({@link namesMechanism}), or null. */
+export function mechanismWordIn(text: string): string | null {
+  for (let i = 0; i < text.length; ) {
+    if (!isLetter(text.charCodeAt(i))) {
+      i++
+      continue
+    }
+    const start = i
+    while (isLetter(text.charCodeAt(i))) i++
+    const word = runWord(text, start, i)
+    if (word) return word
+  }
+  return null
+}
+
+/** The first listed word that a reading of the letter run text[runStart, runEnd) names, or null. */
+function runWord(text: string, runStart: number, runEnd: number): string | null {
+  // Where each cased part starts, and whether it starts inside a run of capitals.
+  const starts = [runStart]
+  const splits = [false]
+  for (let i = runStart + 1; i < runEnd; i++) {
+    if (!isUpper(text.charCodeAt(i))) continue
+    if (!isUpper(text.charCodeAt(i - 1))) {
+      starts.push(i)
+      splits.push(false)
+    } else if (i + 1 < runEnd && isLower(text.charCodeAt(i + 1))) {
+      starts.push(i)
+      splits.push(true)
+    }
+  }
+  starts.push(runEnd)
+  const parts = starts.length - 1
+  const read = (start: number, end: number, capitals = false): string | null => {
+    const word = mechanismWord(text, start, end)
+    if (word === 'rest' && !restNamesProtocol(text, start, end, runStart, runEnd)) return null
+    return word ?? (capitals ? joinedCapitals(text, start, end) : null)
+  }
+  for (let k = 0; k < parts; k++) {
+    const start = starts[k]!
+    const end = starts[k + 1]!
+    let word = read(start, end, isUpper(text.charCodeAt(end - 1)))
+    // A run of capitals before lower case: on its own, and with the lower case.
+    if (!word && splits[k + 1]) word = read(start, end + 1, true) ?? read(start, starts[k + 2]!)
+    // The part joined to the next, across a case change only, while the
+    // next part starts within the longest form.
+    if (!word && k + 1 < parts && !splits[k + 1] && starts[k + 1]! - start < LONGEST_FORM) {
+      word = read(start, starts[k + 2]!)
+    }
+    if (word) return word
+  }
+  return parts > 1 ? read(runStart, runEnd) : null
+}
 const KOTLIN_CALL_KEYWORDS = new Set([
   'fun',
   'if',
@@ -380,9 +582,9 @@ function declaredNames(content: string, out: Set<string>): void {
  * through to the wrapped AI rule (it can only skip work, never
  * block):
  *   1. the write must add exactly one `@Test`;
- *   2. no added line may contain mechanism vocabulary
- *      (backend/server/database/url/click/... — the deterministic
- *      screen errs broad);
+ *   2. no added line may name a mechanism ({@link namesMechanism}:
+ *      api, server, database, click, ... in joined, plural and
+ *      camel-case forms; the screen errs broad);
  *   3. every identifier the added lines call must already be declared
  *      in this file or a sibling `.kt` file in the same directory —
  *      a brand-new DSL step name is exactly what the validator should
@@ -414,7 +616,7 @@ export function withAcceptanceLanguageFastPath(rule: Rule): Rule {
       .split('\n')
       .map((line) => line.trim())
       .filter((line) => line.length > 0 && !beforeLines.has(line))
-    if (added.some((line) => MECHANISM_SCREEN.test(line))) {
+    if (added.some(namesMechanism)) {
       return rule(action, ctx)
     }
     const known = new Set<string>()
@@ -495,7 +697,7 @@ function addsNoWording(path: string, before: string, after: string): boolean {
     return (
       facts !== null &&
       facts.wordingUnchanged &&
-      ![...facts.tagsAdded, ...facts.commentsAdded].some((text) => MECHANISM_SCREEN.test(text))
+      ![...facts.tagsAdded, ...facts.commentsAdded].some((text) => namesMechanism(text))
     )
   }
   const facts = kotlinEditFacts(before, after)
@@ -506,7 +708,7 @@ function addsNoWording(path: string, before: string, after: string): boolean {
   return !after
     .split('\n')
     .map((line) => line.trim())
-    .some((line) => !beforeLines.has(line) && MECHANISM_SCREEN.test(line))
+    .some((line) => !beforeLines.has(line) && namesMechanism(line))
 }
 
 /**
