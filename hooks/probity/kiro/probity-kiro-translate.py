@@ -644,13 +644,20 @@ LOG_WRITE_LIMIT_S = 0.5
 # message, and anything able to replace the status file chooses it, so an
 # event with any other name is dropped (#268).
 JUDGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,99}|judge [0-9]{1,4}")
-# The names the timeout reason shows: the forms rules/kiro-judge.ts writes
-# ("kiro", "claude", "claude:<model>" and judgeChain's "judge <n>"). A
-# model name is free text in the config, so it is held to the characters
-# of a model id. Any other name, a judgeChain name chosen in the config
-# included, is shown as "unknown": anything able to write the status file
-# chooses it, and the reason reaches the model.
-SHOWN_JUDGE = re.compile(r"kiro|claude|claude:[A-Za-z0-9][A-Za-z0-9._@\[\]-]{0,63}|judge [0-9]{1,4}")
+# The names the timeout reason shows. rules/kiro-judge.ts writes ask and
+# answer events, the only ones the reason reads, as "kiro", "claude" or
+# "claude:<model>" (judgeChain's names reach only skip events). Anything
+# able to write the status file chooses the name, and the reason reaches
+# the model, so no text of the name is shown: "claude:<anything>" is shown
+# as "claude", and any other name as "unknown".
+SHOWN_JUDGE = {"kiro": "kiro", "claude": "claude"}
+
+
+def shown_judge(name):
+    """The word the timeout reason shows for the judge `name`, or None."""
+    if isinstance(name, str) and name.startswith("claude:"):
+        return "claude"
+    return SHOWN_JUDGE.get(name)
 # How much of the log path a notice shows.
 SHOWN_PATH_LIMIT = 300
 
@@ -775,12 +782,13 @@ def timeout_message(seconds, events, started, now, log_path=None):
     answers = [e for e in events if e.get("event") == "answer"]
     if pending:
         event = max(pending, key=lambda e: e["at"])
-        waiting = f"the {event['judge']} judge" if SHOWN_JUDGE.fullmatch(event["judge"]) else "an unknown judge"
+        shown = shown_judge(event["judge"])
+        waiting = f"the {shown} judge" if shown else "an unknown judge"
         parts.append(f"It was waiting on {waiting}, asked {into(event)} s into the call "
                      f"({max(0, round(now - event['at'] / 1000))} s before the block).")
     elif answers:
         event = answers[-1]
-        last = event["judge"] if SHOWN_JUDGE.fullmatch(event["judge"]) else "unknown"
+        last = shown_judge(event["judge"]) or "unknown"
         parts.append(f"Its last judge ({last}) answered {into(event)} s into the call; "
                      "the rest went to Probity's rules.")
     else:
