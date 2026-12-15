@@ -9,8 +9,8 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
-import { errorsFileFor, logFileName, repositoryKey } from './decision-log.mjs'
-import { KEY_NAME, MAX_INPUT_BYTES, checkLog } from './decision-log-writer.mjs'
+import { decisionLogTarget, errorsFileFor, logFileName, repositoryKey } from './decision-log.mjs'
+import { KEY_NAME, KEY_SETTLE_TRIES, MAX_INPUT_BYTES, checkLog, pathKey } from './decision-log-writer.mjs'
 
 const WRITER = join(dirname(fileURLToPath(import.meta.url)), 'decision-log-writer.mjs')
 const LINE = { v: 1, id: '0123456789abcdef', at: '2026-01-05T10:00:00.000Z', harness: 'claude-code', tool: 'Write', file: 'src/Secret/Main.kt', decision: 'allow', ms: 3 }
@@ -307,6 +307,60 @@ test('--check on a host with no user ids says the log is not supported there, an
   } finally {
     process.getuid = saved
   }
+})
+
+// A writer links its finished key into place and removes its private
+// name a moment later. Between the two the key has two links, which the
+// read refuses, so a second writer in that moment used to write its line
+// with `missing: ["paths"]`.
+function keyWithTwoLinks(t) {
+  const log = join(temp(t), 'log')
+  const target = decisionLogTarget({ env: { PROBITY_DECISION_LOG: log }, projectDir: log })
+  const key = pathKey(target)
+  assert.equal(key?.length, 32)
+  const scratch = join(log, `${KEY_NAME}.99999999.abcdef012345`)
+  linkSync(join(log, KEY_NAME), scratch)
+  return { target, key, scratch }
+}
+
+test("a key another writer has just linked into place is waited for until that writer's private name is gone", { skip: process.platform === 'win32' }, (t) => {
+  const { target, key, scratch } = keyWithTwoLinks(t)
+  let pauses = 0
+  const read = pathKey(target, {
+    pause: () => {
+      pauses += 1
+      if (pauses === 2) rmSync(scratch)
+    },
+  })
+  assert.deepEqual(read, key)
+  assert.equal(pauses, 2)
+})
+
+test('the wait for a just-linked key ends, and the paths are then left out', { skip: process.platform === 'win32' }, (t) => {
+  const { target } = keyWithTwoLinks(t)
+  let pauses = 0
+  assert.equal(pathKey(target, { pause: () => (pauses += 1) }), null)
+  assert.equal(pauses, KEY_SETTLE_TRIES)
+})
+
+test('a key left with two links by a writer that was stopped is refused without waiting', { skip: process.platform === 'win32' }, (t) => {
+  const { target } = keyWithTwoLinks(t)
+  // Three seconds either way is outside the two-second window: a clock that stepped back ends the wait too.
+  for (const shift of [3_000, -3_000]) {
+    let pauses = 0
+    assert.equal(pathKey(target, { pause: () => (pauses += 1), now: () => Date.now() + shift }), null, String(shift))
+    assert.equal(pauses, 0, String(shift))
+  }
+})
+
+test('a key refused for another reason is not waited for, however lately it changed', { skip: process.platform === 'win32' }, (t) => {
+  const log = join(temp(t), 'log')
+  const target = decisionLogTarget({ env: { PROBITY_DECISION_LOG: log }, projectDir: log })
+  assert.equal(pathKey(target)?.length, 32)
+  chmodSync(join(log, KEY_NAME), 0o644)
+  let pauses = 0
+  assert.equal(pathKey(target, { pause: () => (pauses += 1) }), null)
+  assert.equal(pauses, 0)
 })
 
 // Review O6: two writers on first use must end with one key, so both
