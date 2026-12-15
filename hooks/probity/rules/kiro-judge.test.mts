@@ -620,6 +620,14 @@ test("under a hook deadline, the Kiro run keeps the fallback reserve free, and g
     kiroJudge({ run: stalled.run, cwd: cwd(), now: clock }).reason('p'),
   )
   assert.match(timedOut.reason, /no answer within 20000 ms, the time left before the hook's deadline less 20000 ms kept for the next judge/)
+
+  // With no `now`, the real clock: the call is in-process, and the 10 s margin only separates 20,000 from the 40,000 or 60,000 a broken default gives.
+  const real = fakeRun(ok('{"kind":"pass","reason":"ok"}'))
+  await withEnv({ PROBITY_HOOK_DEADLINE_MS: String(Date.now() + 40_000) }, () =>
+    kiroJudge({ run: real.run, cwd: cwd() }).reason('p'),
+  )
+  const realTimeout = real.calls[0]!.timeoutMs
+  assert.ok(realTimeout > 10_000 && realTimeout <= 20_000, `timeoutMs ${realTimeout}`)
 })
 
 test('a chain under a hook deadline falls back to the next judge within the same hook run', async () => {
