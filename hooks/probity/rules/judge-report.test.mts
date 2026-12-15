@@ -39,7 +39,42 @@ const A = 'enforceAcceptanceLanguage'
 const F = 'enforceScenarioFidelity'
 const P = 'enforcePortsBoundary'
 const EXTRACTION = EXTRACTION_UNDER_GREEN_TASK
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+// The fake judges wait on a clock of the test's own, and the engine reads
+// it as `performance.now` while a trace is made, so every duration in a
+// trace is exactly what its case says, however busy the machine (#308).
+// The clock moves only once every call that can run is waiting on it: past
+// the judges' first use (below), nothing in a trace waits on I/O or a timer.
+let clock = 0
+const sleepers: { at: number; wake: () => void }[] = []
+let moving = false
+const sleep = (ms: number) =>
+  new Promise<void>((wake) => {
+    sleepers.push({ at: clock + ms, wake })
+    if (!moving) {
+      moving = true
+      setImmediate(advance)
+    }
+  })
+function advance() {
+  // Stable: calls due at one time wake in the order they began to wait.
+  sleepers.sort((a, b) => a.at - b.at)
+  const next = sleepers.shift()!
+  clock = next.at
+  next.wake()
+  if (sleepers.length > 0) setImmediate(advance)
+  else moving = false
+}
+async function onTestClock<T>(body: () => Promise<T>): Promise<T> {
+  const real = Object.getOwnPropertyDescriptor(performance, 'now')
+  performance.now = () => clock
+  try {
+    return await body()
+  } finally {
+    if (real) Object.defineProperty(performance, 'now', real)
+    else delete (performance as { now?: unknown }).now
+  }
+}
 
 // Every judge here reads its prompt as `<judge> <ms> <pass|deny>`, waits that long and answers.
 const answer = (prompt: string) => {
@@ -76,6 +111,8 @@ const JUDGES: Record<string, Agent> = {
   fallbackCustom: judgeChain([kiroJudge({ run: kiroRun(true), cwd: dir }), { name: 'mine', reason: custom.reason }], { stateFile: false }),
 }
 const judges: Agent = { reason: (prompt) => JUDGES[prompt.split(' ')[0]!]!.reason(prompt) }
+// First use loads Probity's Claude judge from disk; done here, so no trace waits on that load.
+for (const name of ['claude', 'fallback']) await JUDGES[name]!.reason(`${name} 0 pass`)
 
 /**
  * `second`: the rule first asks that question under its own task, as the extraction check does, and decides on its answer;
@@ -117,7 +154,7 @@ async function engineTrace(specs: Spec[], together: boolean, { tasks = CONCURREN
   const collector = createAgentCallCollector(judges)
   const labelled = withJudgeTasks(specs.map((spec) => ({ files: ['src/**'], rules: [asRule(spec)] })))
   const entries = together ? concurrentJudges(labelled, { tasks, root: ROOT, ...(limit && { limit }) }) : labelled
-  const out = await evaluate(WRITE, anchorEntries(entries, ROOT), { agent: collector.agent } as RuleContext, collector.hooks)
+  const out = await onTestClock(() => evaluate(WRITE, anchorEntries(entries, ROOT), { agent: collector.agent } as RuleContext, collector.hooks))
   return collector.enrichTrace(out.trace) as Step[]
 }
 
@@ -198,7 +235,7 @@ function both(name: string, fn: (mode: Mode) => unknown) {
     })
   }
 }
-const near = (actual: number, expected: number, what: string) => assert.ok(Math.abs(actual - expected) < 45, `${what}: ${actual} is not near ${expected}`)
+const exact = (actual: number, expected: number, what: string) => assert.equal(actual, expected, `${what}: ${actual}, not ${expected}`)
 const taskRow = (summary: JudgeReport, task: string) => summary.tasks.find((row) => row.task === task)
 
 test('every verdict in the debug trace names its judge and the task that asked, with the option off and on', async () => {
@@ -239,19 +276,19 @@ both('option on, the first rule denies: its own time only, and the others are ca
   const summary = summaryOf(trace)
   const tdd = taskRow(summary, T)!
   assert.deepEqual([tdd.evaluations, tdd.policyDenies, tdd.judgeCalls], [1, 1, 1])
-  near(tdd.judgeMs, 300, 'TDD time')
+  exact(tdd.judgeMs, 300, 'TDD time')
   for (const [task, ms] of [[A, 100], [F, 200]] as const) {
     const row = taskRow(summary, task)!
     assert.deepEqual([row.evaluations, row.judgedPasses, row.judgeCalls], [0, 0, 1], task)
-    near(row.judgeMs, ms, task)
+    exact(row.judgeMs, ms, task)
   }
   assert.equal(summary.unreachedCalls, 2)
   assert.equal(summary.multiJudge.serial, null)
   const together = summary.multiJudge.together!
   assert.deepEqual([together.hookCalls, together.byJudges], [1, { 3: 1 }])
-  near(together.judgeMs, 600, 'summed')
-  near(together.longestMs, 300, 'longest')
-  near(together.waitedMs!, 300, 'waited')
+  exact(together.judgeMs, 600, 'summed')
+  exact(together.longestMs, 300, 'longest')
+  exact(together.waitedMs!, 300, 'waited')
 })
 
 both('option on, a rule started early denies after the first rule: read as together, each with its own time (case C2)', async () => {
@@ -260,13 +297,13 @@ both('option on, a rule started early denies after the first rule: read as toget
   assert.equal(summary.multiJudge.serial, null)
   const together = summary.multiJudge.together!
   assert.deepEqual([together.hookCalls, together.byJudges], [1, { 2: 1 }])
-  near(together.judgeMs, 400, 'summed')
-  near(together.longestMs, 300, 'longest')
-  near(together.waitedMs!, 300, 'waited')
-  near(taskRow(summary, T)!.judgeMs, 100, 'TDD time')
+  exact(together.judgeMs, 400, 'summed')
+  exact(together.longestMs, 300, 'longest')
+  exact(together.waitedMs!, 300, 'waited')
+  exact(taskRow(summary, T)!.judgeMs, 100, 'TDD time')
   const acceptance = taskRow(summary, A)!
   assert.deepEqual([acceptance.policyDenies, acceptance.judgeCalls], [1, 1])
-  near(acceptance.judgeMs, 300, 'acceptance time')
+  exact(acceptance.judgeMs, 300, 'acceptance time')
 })
 
 both('option on, rules started early that asked no judge are not judged (case G)', async () => {
@@ -285,12 +322,12 @@ both('option off, a retried judge before a deterministic deny reads as serial (c
   assert.equal(summary.multiJudge.together, null)
   const serial = summary.multiJudge.serial!
   assert.deepEqual([serial.hookCalls, serial.byJudges], [1, { 2: 1 }])
-  near(serial.judgeMs, 250, 'summed')
-  near(serial.longestMs, 200, 'longest')
+  exact(serial.judgeMs, 250, 'summed')
+  exact(serial.longestMs, 200, 'longest')
   const tdd = taskRow(summary, T)!
   assert.deepEqual([tdd.judgedPasses, tdd.judgeCalls], [1, 2])
-  near(tdd.judgeMs, 200, 'TDD time')
-  near(taskRow(summary, A)!.judgeMs, 50, 'acceptance time')
+  exact(tdd.judgeMs, 200, 'TDD time')
+  exact(taskRow(summary, A)!.judgeMs, 50, 'acceptance time')
   const fidelity = taskRow(summary, F)
   assert.equal(fidelity, undefined, 'a deterministic deny of a task that asked no judge is left out of the task table')
   // ...and counted in the table of denies with no judge call instead (#266).
@@ -444,7 +481,7 @@ both('the extraction check passing a TDD write is a judged pass of the TDD task,
     assert.deepEqual([tdd.evaluations, tdd.judgedPasses, tdd.skipped, tdd.judgeCalls], [1, 1, 0, 0], on)
     const extraction = taskRow(summary, EXTRACTION)!
     assert.deepEqual([extraction.evaluations, extraction.judgeCalls], [0, 1], on)
-    near(extraction.judgeMs, 100, `extraction time, ${on}`)
+    exact(extraction.judgeMs, 100, `extraction time, ${on}`)
     assert.deepEqual(summary.notes.map((note) => [note.kind, note.task, note.skipped, note.judged]), [['extraction-under-green', T, 0, 1]], on)
     assert.deepEqual(summary.weeks.map((week) => [week.skips, week.judgedEvaluations]), [[0, 2]], on)
     assert.equal(summary.unreachedCalls, 0, on)
@@ -469,17 +506,17 @@ both("option on, a judge that names no task: each call read on its own, the unna
   const summary = summaryOf(trace)
   const tdd = taskRow(summary, T)!
   assert.deepEqual([tdd.judgedPasses, tdd.judgeCalls], [1, 2])
-  near(tdd.judgeMs, 400, 'TDD time: its own 300 ms and the unnamed 100 ms filed under it')
+  exact(tdd.judgeMs, 400, 'TDD time: its own 300 ms and the unnamed 100 ms filed under it')
   assert.equal(taskRow(summary, A), undefined, 'no call names it and none is filed under it')
   const fidelity = taskRow(summary, F)!
   assert.deepEqual([fidelity.judgedPasses, fidelity.judgeCalls], [1, 1])
-  near(fidelity.judgeMs, 200, 'fidelity time')
+  exact(fidelity.judgeMs, 200, 'fidelity time')
   assert.equal(summary.multiJudge.serial, null)
   const together = summary.multiJudge.together!
   assert.deepEqual([together.hookCalls, together.byJudges], [1, { 2: 1 }])
-  near(together.judgeMs, 600, 'summed')
-  near(together.longestMs, 400, 'longest')
-  near(together.waitedMs!, 300, 'waited')
+  exact(together.judgeMs, 600, 'summed')
+  exact(together.longestMs, 400, 'longest')
+  exact(together.waitedMs!, 300, 'waited')
   assert.deepEqual([summary.untaggedTogether, summary.unreachedCalls], [1, 0])
   assert.ok(judgeReportLines(summary).includes(`  1 hook call ${NO_TASK_LINE}: those calls' time is counted under the rule that waited`))
 })
@@ -488,12 +525,12 @@ both('option on, a judge that names no task and the first rule denies: read as t
   const summary = summaryOf(await traceOf([{ task: T, ms: 300, deny: true }, { task: A, ms: 100, judge: 'custom' }, { task: F, ms: 200 }], true))
   const tdd = taskRow(summary, T)!
   assert.deepEqual([tdd.policyDenies, tdd.judgeCalls], [1, 2])
-  near(tdd.judgeMs, 400, 'TDD time')
+  exact(tdd.judgeMs, 400, 'TDD time')
   const fidelity = taskRow(summary, F)!
   assert.deepEqual([fidelity.evaluations, fidelity.judgeCalls], [0, 1])
-  near(fidelity.judgeMs, 200, 'fidelity time')
+  exact(fidelity.judgeMs, 200, 'fidelity time')
   assert.equal(summary.multiJudge.serial, null)
-  near(summary.multiJudge.together!.waitedMs!, 300, 'waited')
+  exact(summary.multiJudge.together!.waitedMs!, 300, 'waited')
   assert.deepEqual([summary.untaggedTogether, summary.unreachedCalls], [1, 1])
 })
 
@@ -504,13 +541,13 @@ both('option on, Kiro down and a fallback to a judge that names no task: the unn
   assert.equal(unnamed.length, 1, 'the fallback call is filed under the first rule')
   let summary = summaryOf(early)
   assert.deepEqual([taskRow(summary, T)!.judgedPasses, taskRow(summary, T)!.judgeCalls], [1, 2])
-  near(taskRow(summary, T)!.judgeMs, 300 + unnamed[0]!.durationMs, 'TDD time')
+  exact(taskRow(summary, T)!.judgeMs, 300 + unnamed[0]!.durationMs, 'TDD time')
   assert.equal(summary.untaggedTogether, 1)
   assert.ok(judgeReportLines(summary).some((line) => line.includes(NO_TASK_LINE)))
   // The fallback ends after the first rule, so it is filed under its own rule and the first keeps its own time.
   summary = summaryOf(await traceOf([{ task: T, ms: 100 }, { task: A, ms: 300, judge: 'fallbackCustom' }], true))
   assert.deepEqual([taskRow(summary, T)!.judgedPasses, taskRow(summary, T)!.judgeCalls], [1, 1])
-  near(taskRow(summary, T)!.judgeMs, 100, 'TDD keeps its own time')
+  exact(taskRow(summary, T)!.judgeMs, 100, 'TDD keeps its own time')
   assert.deepEqual([taskRow(summary, A)!.judgedPasses, taskRow(summary, A)!.judgeCalls], [1, 1])
   assert.equal(summary.untaggedTogether, 1)
 })
@@ -521,9 +558,9 @@ both("option on with a project's own tasks list, the first rule denies: read as 
   assert.equal(summary.multiJudge.serial, null)
   const together = summary.multiJudge.together!
   assert.equal(together.hookCalls, 1)
-  near(together.judgeMs, 400, 'summed')
-  near(together.waitedMs!, 300, 'waited')
-  near(taskRow(summary, X)!.judgeMs, 300, 'first rule time')
+  exact(together.judgeMs, 400, 'summed')
+  exact(together.waitedMs!, 300, 'waited')
+  exact(taskRow(summary, X)!.judgeMs, 300, 'first rule time')
   assert.deepEqual([summary.taggedTogether, summary.unreachedCalls], [1, 1])
 })
 
@@ -549,8 +586,8 @@ both("option off, a project rule's second question under its own task reads as s
   assert.equal(summary.taggedTogether, 0)
   const serial = summary.multiJudge.serial!
   assert.deepEqual([serial.hookCalls, serial.byJudges], [1, { 2: 1 }])
-  near(serial.judgeMs, 130, 'summed')
-  near(serial.longestMs, 80, 'longest')
+  exact(serial.judgeMs, 130, 'summed')
+  exact(serial.longestMs, 80, 'longest')
   assert.equal(summary.unreachedCalls, 1)
   assert.ok(judgeReportLines(summary).some((line) => line.includes('no rule of its hook call ran under') && line.includes("a second question of a project's own rule")))
 })
@@ -560,8 +597,8 @@ both('option off, a rule asking its judge two questions at once reads as serial 
   assert.equal(summary.multiJudge.together, null)
   assert.equal(summary.taggedTogether, 0)
   const serial = summary.multiJudge.serial!
-  near(serial.judgeMs, 250, 'summed')
-  near(serial.longestMs, 200, 'longest')
+  exact(serial.judgeMs, 250, 'summed')
+  exact(serial.longestMs, 200, 'longest')
 })
 
 both('option on with a limit of 1, the middle rule denies: read as together (case 1e)', async () => {
@@ -569,9 +606,9 @@ both('option on with a limit of 1, the middle rule denies: read as together (cas
   assert.equal(summary.multiJudge.serial, null)
   const together = summary.multiJudge.together!
   assert.deepEqual([together.hookCalls, together.byJudges], [1, { 2: 1 }])
-  near(together.judgeMs, 400, 'summed')
-  near(together.longestMs, 300, 'longest')
-  near(together.waitedMs!, 400, 'waited')
+  exact(together.judgeMs, 400, 'summed')
+  exact(together.longestMs, 300, 'longest')
+  exact(together.waitedMs!, 400, 'waited')
   assert.deepEqual([summary.taggedTogether, summary.unreachedCalls], [1, 0])
 })
 
@@ -587,14 +624,14 @@ both('a TDD rule asking the extraction judge and then the TDD judge is one judge
   const tdd: Spec = { task: T, ms: 100, second: EXTRACTION, secondMs: 60 }
   let summary = summaryOf(await traceOf([tdd], false))
   assert.deepEqual([summary.multiJudge.serial, summary.multiJudge.together], [null, null], 'case 4e is not a multi-judge hook call')
-  near(taskRow(summary, EXTRACTION)!.judgeMs, 60, 'the extraction row keeps its time')
-  near(taskRow(summary, T)!.judgeMs, 100, 'TDD time')
+  exact(taskRow(summary, EXTRACTION)!.judgeMs, 60, 'the extraction row keeps its time')
+  exact(taskRow(summary, T)!.judgeMs, 100, 'TDD time')
   summary = summaryOf(await traceOf([tdd, { task: A, ms: 50 }], false))
   assert.equal(summary.multiJudge.together, null)
   const serial = summary.multiJudge.serial!
   assert.deepEqual([serial.hookCalls, serial.byJudges], [1, { 2: 1 }])
-  near(serial.judgeMs, 210, 'summed')
-  near(serial.longestMs, 160, 'longest')
+  exact(serial.judgeMs, 210, 'summed')
+  exact(serial.longestMs, 160, 'longest')
   assert.ok(taskRow(summary, EXTRACTION), 'the task table keeps the extraction row')
 })
 
