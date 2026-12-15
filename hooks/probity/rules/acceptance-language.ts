@@ -341,12 +341,163 @@ function buildPrompt(
   return sections.join('\n\n')
 }
 
-// Deterministic screen used by the fast-path: mechanism words that
-// domain-language test steps should never contain. Deliberately
-// broad — a false hit just falls through to the AI validator.
-const MECHANISM_SCREEN =
-  /\b(?:backend|server|gateway|database|sql|endpoint|https?|url|api|queue|json|xml|payload|click|button|css|xpath|selector|cookie|header|mock)\b/i
+// Deterministic screen used by the fast paths: implementation words that
+// domain-language test steps should never contain. Deliberately broad: a
+// false hit only sends the write to the AI validator.
+//
+// A word matches a listed word exactly or as its English plural (`apis`,
+// `queues`). `rest` takes no plural: REST has none, and "the balance
+// rests" is a verb. The stems match as the start of a word, because their
+// inflections are implementation words too (`clickable`, `mocked`,
+// `mockito`); no other listed word is a prefix, so `restore`, `capital`
+// and `apiary` pass.
+const MECHANISM_WORDS = [
+  'backend',
+  'server',
+  'gateway',
+  'database',
+  'db',
+  'sql',
+  'endpoint',
+  'http',
+  'https',
+  'url',
+  'api',
+  'rest',
+  'grpc',
+  'graphql',
+  'webhook',
+  'websocket',
+  'queue',
+  'json',
+  'xml',
+  'html',
+  'payload',
+  'ui',
+  'button',
+  'css',
+  'xpath',
+  'selector',
+  'cookie',
+  'header',
+]
+const MECHANISM_STEMS = ['click', 'mock']
+const WITHOUT_PLURAL = new Set(['rest'])
 
+function plural(word: string): string {
+  if (/(?:s|x|z|ch|sh)$/.test(word)) return `${word}es`
+  if (/[^aeiou]y$/.test(word)) return `${word.slice(0, -1)}ies`
+  return `${word}s`
+}
+
+// Each accepted form, mapped to the listed word it is a form of.
+const MECHANISM_FORMS = new Map(
+  MECHANISM_WORDS.flatMap((word) =>
+    (WITHOUT_PLURAL.has(word) ? [word] : [word, plural(word)]).map((form) => [form, word] as const),
+  ),
+)
+const LONGEST_FORM = Math.max(...[...MECHANISM_FORMS.keys()].map((form) => form.length))
+const SHORTEST_FORM = Math.min(
+  ...[...MECHANISM_FORMS.keys(), ...MECHANISM_STEMS].map((form) => form.length),
+)
+const LONGEST_STEM = Math.max(...MECHANISM_STEMS.map((stem) => stem.length))
+
+const SEPARATOR = 0
+const UPPER = 1
+// Any other letter, or a combining mark, which stays inside its word.
+const LOWER = 2
+const DIGIT = 3
+
+function classOf(codePoint: number, char: string): number {
+  if (codePoint < 128) {
+    if (codePoint >= 97 && codePoint <= 122) return LOWER
+    if (codePoint >= 65 && codePoint <= 90) return UPPER
+    if (codePoint >= 48 && codePoint <= 57) return DIGIT
+    return SEPARATOR
+  }
+  if (/\p{Lu}/u.test(char)) return UPPER
+  if (/[\p{L}\p{M}]/u.test(char)) return LOWER
+  if (/\p{N}/u.test(char)) return DIGIT
+  return SEPARATOR
+}
+
+/** One class per UTF-16 unit; both halves of a surrogate pair share one. */
+function classify(text: string): Uint8Array {
+  const classes = new Uint8Array(text.length)
+  for (let i = 0; i < text.length; i++) {
+    const codePoint = text.codePointAt(i)!
+    if (codePoint > 0xffff) {
+      classes[i] = classes[i + 1] = classOf(codePoint, String.fromCodePoint(codePoint))
+      i++
+    } else {
+      classes[i] = classOf(codePoint, text[i]!)
+    }
+  }
+  return classes
+}
+
+/** The listed word or stem that text[start, end) is a form of, or null. */
+function mechanismWord(text: string, start: number, end: number): string | null {
+  const length = end - start
+  if (length < SHORTEST_FORM) return null
+  const head = text.slice(start, start + LONGEST_STEM).toLowerCase()
+  const stem = MECHANISM_STEMS.find((candidate) => head.startsWith(candidate))
+  if (stem) return stem
+  if (length > LONGEST_FORM) return null
+  return MECHANISM_FORMS.get(text.slice(start, end).toLowerCase()) ?? null
+}
+
+/**
+ * Whether `text` names an implementation mechanism, by the screen above.
+ * The text is broken into words on every character that is not a letter
+ * or digit, between letters and digits, and at case changes: `apiV2`,
+ * `restEndpoint`, `api_v2` and `v2api` all hold `api`. Each letter run is
+ * also read whole, so `gRPC` and `WebHook` match. A run of capitals
+ * before lower-case letters is read three ways: without its last capital,
+ * which starts the next word (`HTTP|Server`, `JSON|Payload`); on its own
+ * (`REST` in `RESTful`); and with the lower-case letters (`APIs`, `URLs`).
+ * Case does not matter. One pass over the text, with no backtracking.
+ */
+export function namesMechanism(text: string): boolean {
+  return mechanismWordIn(text) !== null
+}
+
+/** The first listed word or stem that `text` names ({@link namesMechanism}), or null. */
+export function mechanismWordIn(text: string): string | null {
+  const classes = classify(text)
+  const n = text.length
+  let i = 0
+  while (i < n) {
+    const kind = classes[i]!
+    if (kind !== UPPER && kind !== LOWER) {
+      i++
+      continue
+    }
+    const runStart = i
+    let segments = 0
+    while (i < n && (classes[i] === UPPER || classes[i] === LOWER)) {
+      const upperStart = i
+      while (i < n && classes[i] === UPPER) i++
+      const upperEnd = i
+      while (i < n && classes[i] === LOWER) i++
+      const end = i
+      segments++
+      const word =
+        upperEnd - upperStart >= 2 && end > upperEnd
+          ? (mechanismWord(text, upperStart, upperEnd - 1) ??
+            mechanismWord(text, upperEnd - 1, end) ??
+            mechanismWord(text, upperStart, upperEnd) ??
+            mechanismWord(text, upperStart, end))
+          : mechanismWord(text, upperStart, end)
+      if (word) return word
+    }
+    if (segments > 1) {
+      const word = mechanismWord(text, runStart, i)
+      if (word) return word
+    }
+  }
+  return null
+}
 const KOTLIN_CALL_KEYWORDS = new Set([
   'fun',
   'if',
@@ -380,9 +531,9 @@ function declaredNames(content: string, out: Set<string>): void {
  * through to the wrapped AI rule (it can only skip work, never
  * block):
  *   1. the write must add exactly one `@Test`;
- *   2. no added line may contain mechanism vocabulary
- *      (backend/server/database/url/click/... — the deterministic
- *      screen errs broad);
+ *   2. no added line may name a mechanism ({@link namesMechanism}:
+ *      api, server, database, click, ... in any joined, plural or
+ *      camel-case form; the screen errs broad);
  *   3. every identifier the added lines call must already be declared
  *      in this file or a sibling `.kt` file in the same directory —
  *      a brand-new DSL step name is exactly what the validator should
@@ -414,7 +565,7 @@ export function withAcceptanceLanguageFastPath(rule: Rule): Rule {
       .split('\n')
       .map((line) => line.trim())
       .filter((line) => line.length > 0 && !beforeLines.has(line))
-    if (added.some((line) => MECHANISM_SCREEN.test(line))) {
+    if (added.some(namesMechanism)) {
       return rule(action, ctx)
     }
     const known = new Set<string>()
@@ -495,7 +646,7 @@ function addsNoWording(path: string, before: string, after: string): boolean {
     return (
       facts !== null &&
       facts.wordingUnchanged &&
-      ![...facts.tagsAdded, ...facts.commentsAdded].some((text) => MECHANISM_SCREEN.test(text))
+      ![...facts.tagsAdded, ...facts.commentsAdded].some((text) => namesMechanism(text))
     )
   }
   const facts = kotlinEditFacts(before, after)
@@ -506,7 +657,7 @@ function addsNoWording(path: string, before: string, after: string): boolean {
   return !after
     .split('\n')
     .map((line) => line.trim())
-    .some((line) => !beforeLines.has(line) && MECHANISM_SCREEN.test(line))
+    .some((line) => !beforeLines.has(line) && namesMechanism(line))
 }
 
 /**
