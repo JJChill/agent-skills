@@ -24,6 +24,7 @@ point the test controls, by test code only:
 
 Nothing in the shim reads an environment variable for the tests.
 """
+import contextlib
 import glob
 import importlib.util
 import json
@@ -127,7 +128,37 @@ def closed(fd, limit=CHILD_LIMIT_S):
             return True
 
 
-with tempfile.TemporaryDirectory() as tmp:
+class Stopped(BaseException):
+    """SIGTERM to this test: raised so the clean-up below runs."""
+
+
+def stopped(signum, frame):
+    raise Stopped()
+
+
+signal.signal(signal.SIGTERM, stopped)
+
+
+@contextlib.contextmanager
+def stopping_what_it_started(tmp):
+    """On the way out, however the checks ended, stops every process with
+    the test's folder in its arguments, before that folder is removed."""
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        marker = str(pathlib.Path(tmp).resolve())
+        for pid in survivors(marker):
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        ends = time.time() + CHILD_LIMIT_S
+        while survivors(marker) and time.time() < ends:
+            time.sleep(0.05)
+
+
+with tempfile.TemporaryDirectory() as tmp, stopping_what_it_started(tmp):
     base = pathlib.Path(tmp).resolve()
     home = base / "home"
     session_dir = home / ".kiro" / "sessions" / "workspace" / SESSION
@@ -275,25 +306,64 @@ with tempfile.TemporaryDirectory() as tmp:
           (result, len(text_of(directory / transducer.TRANSCRIPT_NAME) or "")))
     del long_line
 
-    # A transcript past what Probity reads is cut one byte past it, which
-    # Probity refuses exactly as it refuses the whole file.
-    honest_session()
-    directory = private("capped")
-    cap = getattr(transducer, "TRANSCRIPT_LIMIT", None)
-    transducer.TRANSCRIPT_LIMIT = 100
-    try:
-        transducer.write_private(str(directory), str(session_file), lambda ident: None)
-        capped_error = None
-    except Exception as error:  # noqa: BLE001 - reported by the check
-        capped_error = error
-    finally:
-        transducer.TRANSCRIPT_LIMIT = cap
-    capped = text_of(directory / transducer.TRANSCRIPT_NAME)
-    check("the transcript written stops at its byte limit, with no error",
-          capped_error is None and capped is not None and len(capped) == 100, (capped_error, len(capped or "")))
-    check("...which is one byte past the 100 MiB Probity reads",
-          cap == getattr(transducer, "PROBITY_READ_LIMIT", None) + 1 == 100 * 1024 * 1024 + 1
-          if getattr(transducer, "PROBITY_READ_LIMIT", None) else False, cap)
+    # The transcript holds the whole session, however long: probity-claude
+    # gives Probity the newest part of a long transcript, so a cut would
+    # leave the newest events out (#306).
+    newest = {"id": "newest", "payload": {"type": "user", "content": "NEWEST-EVENT-OF-THE-SESSION"}}
+    filler = "".join(json.dumps({"id": f"f{n}", "payload": {"type": "user", "content": f"filler {n} " + "y" * 200}})
+                     + "\n" for n in range(1500))
+    long_session = SESSION_TEXT + filler + json.dumps(newest) + "\n"
+    honest_session(long_session)
+    directory = private("long-session")
+    result = step(directory)
+    whole = text_of(directory / transducer.TRANSCRIPT_NAME) or ""
+    last = whole.splitlines()[-1] if whole else ""
+    check("a session of a few hundred KB is transcribed whole: the transcript's last line is the session's "
+          "newest event", result[0] == 0 and len(whole) > 256 * 1024 and whole == expected_transcript(long_session)
+          and json.loads(last or "{}").get("message", {}).get("content", [{}])[0].get("text")
+          == "NEWEST-EVENT-OF-THE-SESSION", (result, len(whole), last[:200]))
+
+    # A line the transducer can't read is skipped as malformed, like a line
+    # that is not JSON: it must not block every later call of the session.
+    UNREADABLE = [
+        ("100,000 nested arrays", "[" * 100000 + "]" * 100000),
+        ("a list toolCallId", json.dumps({"id": "b1", "payload": {"type": "tool_call", "toolCallId": ["x"],
+                                                                   "toolName": "execute_bash",
+                                                                   "args": {"command": "ls"}}})),
+        ("delete_file with a list targetFile", json.dumps({"id": "b2", "payload": {
+            "type": "tool_call", "toolCallId": "b2", "toolName": "delete_file", "args": {"targetFile": ["a"]}}})),
+        ("a 2.x Prompt with numeric content", json.dumps({"kind": "Prompt", "data": {"content": 5}})),
+    ]
+
+    def with_unreadable(line):
+        return (json.dumps(LINES[0]) + "\n" + json.dumps(LINES[1]) + "\n" + line + "\n"
+                + json.dumps(LINES[2]) + "\n")
+    for label, bad in UNREADABLE:
+        honest_session(with_unreadable(bad))
+        directory = private("unreadable-" + str(UNREADABLE.index((label, bad))))
+        result = step(directory)
+        check(f"a session line with {label}, in the middle of the session: skipped (exit 0), and the transcript "
+              "holds the events before and after it", result[0] == 0
+              and text_of(directory / transducer.TRANSCRIPT_NAME) == EXPECTED, result)
+
+    # A line that is not UTF-8 is skipped, and the lines around it are
+    # kept: with the bad byte in the middle of the line, and in a line
+    # that runs across the reader's 64 KiB chunk boundary.
+    first, rest = (json.dumps(LINES[0]) + "\n").encode(), "".join(json.dumps(l) + "\n" for l in LINES[1:]).encode()
+    bad_line = b'{"id": "u", "payload": {"type": "user", "content": "bad \xff byte"}}\n'
+    chunk = getattr(transducer, "READ_CHUNK", 64 * 1024)
+    pad = b" " * (chunk - len(first) - 10 - 1) + b"\n"
+    across = b'{"id": "v", "payload": {"type": "user", "content": "' + b"z" * 20 + b'\xff"}}\n'
+    for label, data in (("in the middle of a line", first + bad_line + rest),
+                        (f"in a line across the {chunk}-byte chunk boundary", first + pad + across + rest)):
+        clear_session()
+        session_file.write_bytes(data)
+        directory = private("not-utf8-" + str(len(data)))
+        result = step(directory)
+        check(f"a session line that is not UTF-8 ({label}) is skipped, and the lines around it are kept",
+              result[0] == 0 and text_of(directory / transducer.TRANSCRIPT_NAME) == EXPECTED, result)
+    check("...the second starts before the boundary, and its bad byte is after it",
+          len(first + pad) < chunk <= (first + pad + across).index(b"\xff"))
 
     # A write that fails once the file exists (a full temp volume, here a
     # file-size limit on the step alone) blocks: the file is no transcript
@@ -304,6 +374,47 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a write that fails after the file is created blocks (exit 3), with a reason and no tool input",
           result[0] == 3 and "could not write this session's history" in result[2] and "EFBIG" in result[2]
           and "blocks this call" in result[2] and SECRET not in result[2], result)
+    check("...and, since the error is EFBIG, the reason says the temp folder may be full",
+          "The temp folder may be full; free space there before retrying." in result[2], result)
+
+    # Any other failure once the file exists, and a child that ends with
+    # no result: the reason names what failed, and does not send the user
+    # to free space. The step runs through a wrapper (test code) that
+    # makes the transducer raise EIO, or the child exit 5.
+    failing = base / "failing.py"
+    failing.write_text(
+        "import errno, importlib.util, os, sys\n"
+        "translate_path, mode = sys.argv[1], sys.argv[2]\n"
+        "spec = importlib.util.spec_from_file_location('probity_kiro_translate_failing', translate_path)\n"
+        "translate = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(translate)\n"
+        "module = translate._transducer()\n"
+        "def transduce(src, out):\n"
+        "    if mode == 'eio':\n"
+        "        raise OSError(errno.EIO, 'input/output error')\n"
+        "    os._exit(5)\n"
+        "module.transduce = transduce\n"
+        "translate._transducer = lambda: module\n"
+        "sys.exit(translate.main([translate_path] + sys.argv[3:]))\n")
+    for mode, words in (("eio", "(EIO)"), ("exit", "(its step ended without a result)")):
+        honest_session()
+        directory = private("failing-" + mode)
+        process = subprocess.run([sys.executable, str(failing), str(_TRANSLATE), mode, "transcript", str(directory)],
+                                 input=json.dumps(event()), capture_output=True, text=True, timeout=RUN_LIMIT_S,
+                                 env=dict(os.environ, HOME=str(home), PROBITY_KIRO_HOOK_STARTED=str(time.time())))
+        err = process.stderr
+        check(f"a failure once the file exists other than a full volume {words}: exit 3, a reason that names it "
+              "and says the call is blocked, and no advice to free space", process.returncode == 3
+              and words in err and "blocks this call" in err and "Retry it." in err and "free space" not in err
+              and "may be full" not in err and SECRET not in err, (process.returncode, err))
+    _tspec = importlib.util.spec_from_file_location("probity_kiro_translate_reason", _TRANSLATE)
+    translate_module = importlib.util.module_from_spec(_tspec)
+    _tspec.loader.exec_module(translate_module)
+    reason_of = getattr(translate_module, "transcript_reason", lambda *args: "")
+    check("ENOSPC and EDQUOT are full-volume errors as well: their reason says to free space",
+          all("The temp folder may be full; free space there before retrying." in reason_of(3, "failed", name)
+              and f"({name})" in reason_of(3, "failed", name) for name in ("ENOSPC", "EDQUOT", "EFBIG")),
+          [reason_of(3, "failed", name) for name in ("ENOSPC", "EDQUOT")])
 
     # --- Swaps after the file is created, before the write ends ----------
     # write_private writes through its own descriptor, then checks that
@@ -680,10 +791,11 @@ with tempfile.TemporaryDirectory() as tmp:
               result[0] == 0 and not (probe / "ran").exists() and leftovers() == [], (result, leftovers()))
 
     # Any exit of the transcript step but 0 (written) and 1 (none) blocks:
-    # an older probity-kiro-translate.py without the step (64), or the step
-    # killed by a signal (137, 143).
+    # an older probity-kiro-translate.py without the step (64), a python3
+    # that can't be run (126, 127), the step killed by a signal (137,
+    # 143), or anything else (2, 255). The reason points the right way.
     honest_session()
-    for code in (64, 137, 143):
+    for code in (2, 64, 126, 127, 137, 143, 255):
         set_seam("exit-transcript", f"{code}\n")
         reset_probe()
         result = finish(start_shim())
@@ -691,7 +803,31 @@ with tempfile.TemporaryDirectory() as tmp:
               result[0] == 2 and f"exit {code}" in result[2] and "blocks this call" in result[2]
               and SECRET not in result[2] and not (probe / "ran").exists() and leftovers() == [],
               (result, leftovers()))
+        err = result[2]
+        if code == 64:
+            right = "older than it: run /probity-update" in err
+        elif code in (126, 127):
+            right = "could not run python3" in err and "/probity-update" not in err and "older" not in err
+        else:
+            right = ("ended without a result" in err and "Retry it; if it happens again, run /probity-update." in err
+                     and "older" not in err)
+        check(f"...and its reason for exit {code} says what happened", right, err)
     set_seam()
+
+    # A session line the transducer can't read, in the middle of the
+    # session, is skipped: a write is judged with the lines around it, and
+    # a read is allowed, not blocked.
+    for label, bad in UNREADABLE:
+        honest_session(with_unreadable(bad))
+        reset_probe()
+        result = finish(start_shim())
+        check(f"a session line with {label}, on a write: judged with the transcript of the lines around it",
+              result[0] == 0 and (probe / "ran").exists() and text_of(probe / "transcript.seen") == EXPECTED
+              and leftovers() == [], (result, leftovers()))
+        reset_probe()
+        result = finish(start_shim(tool="fs_read"))
+        check(f"a session line with {label}, on a read: allowed", result[0] == 0 and leftovers() == [],
+              (result, leftovers()))
 
     # Held in the transcript step, after the transcript exists.
     def held_case(swap, **env_extra):
