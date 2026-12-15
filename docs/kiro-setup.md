@@ -296,9 +296,13 @@ The helper opens the session file without blocking and uses it only when
 it is a regular file, as the old shim's `[ -f ]` check did: a named pipe,
 a device or a directory there gives no transcript, at once. A session line
 over 16 MiB is skipped as malformed, so the step never holds more than that
-of one line. Probity reads at most 100 MiB of a transcript and refuses a
-larger one whole, so the helper stops one byte past 100 MiB, which Probity
-refuses the same way; the temp folder never holds more than that.
+of one line. So is a line the helper can't read (nested too deeply, or a
+field of an unexpected type): it is left out, and the lines around it are
+kept. The transcript is not cut: it holds the whole transduced session, as
+before. A long session is handled as before too: with `probity-claude`,
+Probity is given the newest 32 MiB of whole lines, and with the bare
+`probity` bin a transcript over 100 MiB is refused with the "start a new
+session" block.
 
 The shim blocks the call, before Probity runs, when:
 
@@ -315,18 +319,23 @@ The shim blocks the call, before Probity runs, when:
 - **the step is still running 10 s after the hook started**, for example
   because something holds the session file. Probity's deadline (55 s by
   default) is counted from the same start, so the block still lands well
-  inside kiro-cli 3.x's 60 s;
-- **the step ended any other way**: killed by a signal, or an older
-  `probity-kiro-translate.py` beside the shim that has no transcript step
-  (run `/probity-update`).
+  inside kiro-cli 3.x's 60 s. On a long session the deadline is what
+  bounds the step: it took about 2.2 s on a 50 MB session on a loaded
+  machine, so a session over roughly 200 MB can pass 10 s, which blocks
+  the call with this reason;
+- **the step ended any other way**: killed by a signal, a `python3` that
+  can't be run, or an older `probity-kiro-translate.py` beside the shim
+  that has no transcript step (run `/probity-update`).
 
 The agent sees one line on stderr that says which of these happened. The
 line names neither the call's input nor a path. The decision log records
 the block with `by` `probity-kiro:transcript`. Only another process
-changing the shim's temp files, holding the session file or filling the
-temp volume, or mismatched helper files, causes these blocks. The racing
-processes are the same ones that [the shim's old log](#the-shims-old-log)
-section describes.
+changing the shim's temp files or holding the session file, a write error
+on the temp volume or the step dying without a result, a session too large
+to transduce in 10 s, a signal, a `python3` that can't be run, or
+mismatched helper files causes these blocks; a session line the helper
+can't read is skipped, not blocked on. The racing processes are the same
+ones that [the shim's old log](#the-shims-old-log) section describes.
 
 A `SIGHUP`, `SIGINT` or `SIGTERM` to the shim blocks the call too: the
 shim exits 2 once the step it is running returns, and the clean-up runs

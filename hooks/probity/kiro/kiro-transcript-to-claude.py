@@ -45,7 +45,8 @@ So Kiro's `shell` must become `Bash` (or the green-gate never sees the
 `xcodebuild ... test` output), and Kiro's `write` becomes `Write`/`Edit`.
 
 Reads Kiro JSONL from argv[1] (or stdin) and writes Claude JSONL to stdout.
-Malformed lines are skipped, mirroring Probity's own tolerant reader.
+Malformed lines, and lines the transducer can't read, are skipped,
+mirroring Probity's own tolerant reader.
 
 The shim does not use stdout: probity-kiro-translate.py's `transcript`
 step calls write_private, which creates the transcript itself in the
@@ -242,14 +243,20 @@ def transduce_line(raw, emit, state=None):
 
 
 def transduce(src, out):
-    """Every line of the Kiro JSONL stream `src`, written to `out` as Claude JSONL."""
-    def emit(obj):
-        out.write(json.dumps(obj))
-        out.write("\n")
-
+    """Every line of the Kiro JSONL stream `src`, written to `out` as Claude
+    JSONL. A line the transducer raises on (nested past the recursion
+    limit, or a field of an unexpected type) is skipped as malformed, like
+    a line that is not JSON, so one such line can't cost the session its
+    history. Errors from writing to `out` are raised."""
     state = {}
     for raw in src:
-        transduce_line(raw, emit, state)
+        emitted = []
+        try:
+            transduce_line(raw, emitted.append, state)
+            text = "".join(json.dumps(obj) + "\n" for obj in emitted)
+        except Exception:
+            continue
+        out.write(text)
 
 
 # --- The shim's transcript file (#306) --------------------------------------
@@ -258,14 +265,12 @@ def transduce(src, out):
 # through that descriptor, so nothing put at its name (a named pipe, a
 # symlink, a hard link) is opened, followed or waited on.
 TRANSCRIPT_NAME = "transcript.jsonl"
-# Probity's claude-code reader (readJsonl in @nizos/probity) reads at most
-# 100 MiB of a transcript: it reads one byte more, and when that byte is
-# there it refuses the whole file, so the rules get no history from it.
-# The transcript is cut one byte past that limit, which Probity refuses
-# the same way, so the temp folder never holds more than TRANSCRIPT_LIMIT
-# bytes however large the session file is.
-PROBITY_READ_LIMIT = 100 * 1024 * 1024
-TRANSCRIPT_LIMIT = PROBITY_READ_LIMIT + 1
+# The transcript holds the whole transduced session, however long, as it
+# did before #306. Probity is handed a long one as before: probity-claude
+# gives it the newest 32 MiB of whole lines, and the bare `probity` bin
+# refuses a transcript over 100 MiB with its "start a new session" block.
+# What bounds this step is its 10 s deadline (TRANSCRIPT_LIMIT_S in
+# probity-kiro-translate.py).
 # A session line longer than this is skipped as malformed, and never held
 # whole, so the step holds at most this much of the session at once.
 # Parsing and re-encoding a line takes a few times its size: a line just
@@ -286,27 +291,6 @@ class Refused(Exception):
 class NoSource(Exception):
     """The session file could not be opened, or is not a regular file:
     there is no transcript, as when there is no session file."""
-
-
-class _Full(Exception):
-    """The transcript reached TRANSCRIPT_LIMIT."""
-
-
-class _Capped:
-    """Text written to the binary file `out`, at most `limit` bytes; the
-    write that passes the limit writes up to it and raises _Full."""
-
-    def __init__(self, out, limit):
-        self.out, self.room = out, limit
-
-    def write(self, text):
-        data = text.encode("utf-8")
-        if len(data) > self.room:
-            self.out.write(data[:self.room])
-            self.room = 0
-            raise _Full()
-        self.out.write(data)
-        self.room -= len(data)
 
 
 def _decoded(line):
@@ -387,8 +371,8 @@ def write_private(directory, source, report):
     named pipe there is not waited on) and checked on the descriptor, as
     the old shim's `[ -f ]` check did. Reading a regular file can still
     stall (a held file); the caller bounds this step with a deadline. The
-    transcript is at most TRANSCRIPT_LIMIT bytes, and a session line over
-    LINE_LIMIT bytes is skipped."""
+    transcript holds the whole session; a session line over LINE_LIMIT
+    bytes, or one the transducer can't read, is skipped."""
     try:
         dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as error:
@@ -418,11 +402,8 @@ def write_private(directory, source, report):
                 raise Refused(f"it could not be created ({_os_problem(error)})")
             written = os.fstat(fd)
             report(identity(written))
-            with os.fdopen(fd, "wb") as out:
-                try:
-                    transduce(_lines(src_fd, LINE_LIMIT), _Capped(out, TRANSCRIPT_LIMIT))
-                except _Full:
-                    pass
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                transduce(_lines(src_fd, LINE_LIMIT), out)
         finally:
             os.close(src_fd)
         try:

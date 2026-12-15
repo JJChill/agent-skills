@@ -369,11 +369,13 @@ def cmd_transcript_path():
     return 0
 
 
-# The transcript step's deadline, from the hook's start. A 100 MiB session
-# (the most Probity reads) transduces in well under a second; a stall is
-# a named pipe or a held file, which never ends. 10 s leaves Probity at
-# least 45 s of the default 55 s deadline, which is also counted from the
-# hook's start, so the whole hook still ends inside kiro-cli 3.x's 60 s.
+# The transcript step's deadline, from the hook's start. The step alone
+# took about 2.2 s on a 50 MB session on a loaded machine (load average
+# about 7), so a session over roughly 200 MB can pass 10 s, which blocks
+# the call with the deadline's reason. A stall is a named pipe or a held
+# file, which never ends. 10 s leaves Probity at least 45 s of the default
+# 55 s deadline, which is also counted from the hook's start, so the whole
+# hook still ends inside kiro-cli 3.x's 60 s.
 TRANSCRIPT_LIMIT_S = 10
 TRANSCRIPT_WRITTEN, TRANSCRIPT_NONE, TRANSCRIPT_REFUSED, TRANSCRIPT_OVERRUN = 0, 1, 3, 124
 IDENTITY = re.compile(r"[0-9]{1,20}:[0-9]{1,20}")
@@ -550,19 +552,33 @@ def cmd_transcript(argv):
         code, kind, why = _transcribe(directory, source, module, ends)
     except Exception as error:
         code, kind, why = TRANSCRIPT_REFUSED, "failed", f"its step could not start: {_problem(error)}"
-    # Never the call's input or a path: the reason reaches the model.
-    if code == TRANSCRIPT_OVERRUN:
-        _say(f"Probity: the Kiro shim could not read this session's history within {TRANSCRIPT_LIMIT_S} s of "
-             "the hook's start, so it blocks this call. Something may be holding the session file or the "
-             "shim's temp folder; retry it.\n")
-    elif code == TRANSCRIPT_REFUSED and kind == "failed":
-        _say(f"Probity: the Kiro shim could not write this session's history for Probity ({why}), so it "
-             "blocks this call. The temp folder may be full; free space there before retrying.\n")
-    elif code == TRANSCRIPT_REFUSED:
-        _say(f"Probity: the Kiro shim did not write this session's history for Probity ({why or 'refused'}), "
-             "so it blocks this call. Another process changed the shim's temp files while the hook ran; "
-             "retry it once that process has stopped.\n")
+    reason = transcript_reason(code, kind, why)
+    if reason:
+        _say(reason)
     return code
+
+
+# The errors that mean the temp volume is full or at its limit.
+FULL_VOLUME = ("ENOSPC", "EDQUOT", "EFBIG")
+
+
+def transcript_reason(code, kind, why):
+    """The transcript step's block reason for `code`, or None. Never the
+    call's input or a path: the reason reaches the model."""
+    if code == TRANSCRIPT_OVERRUN:
+        return (f"Probity: the Kiro shim could not read this session's history within {TRANSCRIPT_LIMIT_S} s of "
+                "the hook's start, so it blocks this call. Something may be holding the session file or the "
+                "shim's temp folder; retry it.\n")
+    if code == TRANSCRIPT_REFUSED and kind == "failed":
+        advice = ("The temp folder may be full; free space there before retrying." if why in FULL_VOLUME
+                  else "Retry it.")
+        return (f"Probity: the Kiro shim could not write this session's history for Probity ({why}), so it "
+                f"blocks this call. {advice}\n")
+    if code == TRANSCRIPT_REFUSED:
+        return (f"Probity: the Kiro shim did not write this session's history for Probity ({why or 'refused'}), "
+                "so it blocks this call. Another process changed the shim's temp files while the hook ran; "
+                "retry it once that process has stopped.\n")
+    return None
 
 
 def cmd_transcript_clean(argv):

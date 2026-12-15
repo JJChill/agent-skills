@@ -101,8 +101,9 @@ cd "$ROOT" 2>/dev/null || true
 # start. No session file, or one that can't be opened or is not a regular
 # file, gives no transcript, as before (exit 1); every other exit of the
 # step blocks the call: a refusal or a failure once the file exists (3),
-# the deadline (124), a signal (128 + its number) or an older helper
-# without the step (64). The traps are set first, so a signal at any point
+# the deadline (124), a signal (128 + its number), an older helper
+# without the step (64), a python3 that can't be run (126, 127) or any
+# other exit. The traps are set first, so a signal at any point
 # after mktemp still removes what this step made, and only that. Kiro
 # blocks a call only on exit 2, so a signal to the shim exits 2, and the
 # clean-up ignores the signals, so one during it can't change that.
@@ -128,9 +129,12 @@ if [ -n "$TRANSCRIPT_DIR" ]; then
     TRANSCRIPT_TMP="$TRANSCRIPT_DIR/transcript.jsonl"
   elif [ "$TRANSCRIBED" -ne 1 ]; then
     # On 3 and 124 the step said why on stderr.
-    if [ "$TRANSCRIBED" -ne 3 ] && [ "$TRANSCRIBED" -ne 124 ]; then
-      echo "Probity: the Kiro shim's transcript step ended with exit $TRANSCRIBED and wrote no session history for Probity, so it blocks this call. If every call is blocked this way, the helpers beside the shim are older than it: run /probity-update." >&2
-    fi
+    case "$TRANSCRIBED" in
+      3|124) ;;
+      64) echo "Probity: the Kiro shim's transcript step ended with exit 64 and wrote no session history for Probity, so it blocks this call. The helpers beside the shim are older than it: run /probity-update." >&2 ;;
+      126|127) echo "Probity: the Kiro shim could not run python3 for its transcript step (exit $TRANSCRIBED), so it blocks this call." >&2 ;;
+      *) echo "Probity: the Kiro shim's transcript step ended without a result (exit $TRANSCRIBED), so it blocks this call. Retry it; if it happens again, run /probity-update." >&2 ;;
+    esac
     # Probity never ran, so the shim's own decision line records the
     # block, after the verdict.
     { printf '%s' "$EVENT" | PROBITY_KIRO_STAGES="$STAGES" python3 "$TRANSLATE" note error probity-kiro:transcript infra; } </dev/null >/dev/null 2>&1 &
