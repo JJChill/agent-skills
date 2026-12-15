@@ -839,7 +839,7 @@ Set these in the environment of the hook command, for example as a prefix: `cd "
 |---|---|---|
 | `PROBITY_DECISION_LOG` | `off`, `0`, `false`, `no` or `none` (any case) turns the log off. A path ending in `.jsonl` is the log file. Any other path is a folder of monthly files. The path must be absolute or start with `~/`. A relative value writes nothing, and `--check` reports it. A file named `errors.jsonl`, or with a name ending in `.errors.jsonl`, is refused in the same way, because those names are kept for notes about lines that could not be written; `--check` says so and suggests another name | Unset: the default location |
 | `PROBITY_DECISION_LOG_REASONS` | A whole number of characters of the deny reason to keep as `reason`, at most 500. `0` keeps none. A call from the Kiro shim is labelled `kiro`, so under Kiro a line keeps the first 500 characters of a deny reason unless the hook commands set `PROBITY_DECISION_LOG_REASONS=0` | `0`, or `500` when the harness is `kiro` |
-| `PROBITY_DECISION_LOG_PATHS` | `hash` writes `file` and each `writes` entry as an HMAC-SHA-256 of the path, cut to 16 hex digits. The key is 32 random bytes in `.path-hash-key` (mode `0600`), made on first use in `~/.local/state/probity/decisions/`, or beside a log you named. One path hashes the same in every month and repository under one key. A path over 256 code points is hashed as cut. When the key cannot be made or read, the paths are left out and the line has `missing: ["paths"]`. Paths are never written in plain once hashing is asked for | Unset: paths in plain |
+| `PROBITY_DECISION_LOG_PATHS` | `hash` writes `file` and each `writes` entry as an HMAC-SHA-256 of the path, cut to 16 hex digits. The key is 32 random bytes in `.path-hash-key` (mode `0600`), made on first use in `~/.local/state/probity/decisions/`, or beside a log you named. One path hashes the same in every month and repository under one key. The marker `(outside)`, for a path outside every tree, is written as it is. A path over 256 code points is hashed as cut. When the key cannot be made or read, the paths are left out and the line has `missing: ["paths"]`. Paths are never written in plain once hashing is asked for | Unset: paths in plain |
 | `PROBITY_HOOK_ID` | 16 lowercase hex digits to use as the line's `id` | A random id |
 | `PROBITY_HARNESS` | The `harness` label, a lowercase name such as `kiro`. Under Kiro it is not needed: the wrapper labels a call from the shim `kiro` itself | Read from the environment and the payload (see the table above) |
 
@@ -946,6 +946,7 @@ What it prints:
 - **Hook calls with two or more judged tasks:** their summed judge time (the wait one after another), the longest task per hook call summed (the wait all at once), the difference, and how many had two, three or more tasks that asked a judge. A second question counts with its rule's task here, since the rule asks the two one after the other: a TDD write the extraction judge and then the TDD judge looked at is one judged task, while the task table keeps the `extractionUnderGreen` row. Hook calls that ran together get their own row, with what the engine waited (the sum of the rules' `durationMs`). A row with no hook calls is not printed.
 - **Judges,** by the label in each verdict's `meta`: `kiro:<model>(<effort>)` for `kiroJudge`, `claude` or `claude:<model>` for `claudeJudge`, `claude` for a verdict logged before `claudeJudge` named itself (it carries Probity's `models` telemetry), `(after fallback)` for a fallback answer with no label, and `(unlabelled)` otherwise. Per label: calls, hours, median and 90th percentile seconds, and how many were unavailable, answered after a fallback, or cut short by the hook deadline. A call's time is the whole chain's, so a fallback answer's time includes the failed judge's attempt.
 - **By ISO week** (in UTC): judge hours, judged evaluations, skips and `denies no judge` (the denies counted in the table above, all its rules together), to compare the weeks before and after a change, such as a new wording of a deny or a notice that states a rule up front. Because a rule's table is chosen for the whole period read, a week's `denies no judge` figure can change with `--since` or `--until` for a judging task that has a deterministic deny path: in a period where it made no judge call and noted no skip, its denies count here, and otherwise they stay in the task table. A rule that never judges, such as the shell-write screen, counts the same in every period.
+- **Denials by rule and ISO week, judged writes, repeat denials and the next write to a denied file,** in that order at the end: see [Denials, repeats and next writes](#denials-repeats-and-next-writes).
 
 **What it never prints.** The debug log holds source, file paths, judge reasons and fallback messages, and anyone running as you can append to the decision log, the agent being judged included. The report prints counts, durations, percentages, dates and a few kinds of name. Note kinds and decline reasons print only when this package defines them. Judging tasks print when they match `^[A-Za-z][\w.:()-]{0,79}$`, and a rule name is reduced to its task only when it is a wrapper chain of word characters and brackets. A judge label prints when each part (judge, model, effort) is one word. From a decision line, a `harness` prints only in the form the hook writes it, `^[a-z][a-z0-9-]{0,31}$`, and a decision, a class and a shim step only when they are one of the values the hook writes. Anything else is printed as `(other)` and counted. It never prints a line's `session`, `agent`, `tool`, `file`, `writes`, `reasonHash`, `reason` or `id`, a file or folder name it read, or the repository key; a message on stderr carries an error's code and at most a path you typed. So a custom rule's name, a judge model named in the project's config and the `meta.task` a custom judge sets are printed, one word each: check them before pasting the report somewhere public. There is no option that prints a log entry. A planted line can still cost time: with paths given, a long line that does not start like a decision line is parsed, as a debug entry of any size would be, so a folder anyone can write to is safer read with no path, which skips every line over the cap unparsed.
 
@@ -974,9 +975,29 @@ For one hook call, the figures from its debug entry and from its decision line a
 
 Nothing in a debug entry ties it to its decision line, so a debug log and the decision log of the same period count each hook call twice. The report then says so in one line.
 
+### Denials, repeats and next writes
+
+Four sections end the report ([#267](https://github.com/JJChill/agent-skills/issues/267)). Each is left out when it has nothing to show, and `--json` always has its key: `denialWeeks`, `judgedWrites`, `repeatDenials` and `nextWrites`. Rules are named by task, as in the task table. The first section comes from both kinds of log. The other three need each call's session and files, which only a decision line holds, so a debug log alone leaves them empty, and when any debug entry was read a line says they come from decision lines only.
+
+A **write** is a call by a write tool (`Write`, `Edit`, `MultiEdit` or `NotebookEdit`) that has a `file`, or a `Bash` call whose `writes` holds the paths the shell-write screen found. A read that has a `file` is no write. Under Kiro a delete reaches Probity as a shell command (`rm`), whose paths the shell-write screen does not read, so a deletion is no write in these figures: it is not a next write, and a denied deletion is counted under the next-write table.
+
+- **Denials by rule and ISO week** (both kinds of log). A row is one ISO week and the task of the rule that denied. `denies` counts the hook calls that rule denied. A call a step denied (such as `probity:payload`) or a Kiro shim line decided is no rule's denial. The columns split the denials by how the denying rule ended: `no judge` (it asked no judge), `policy` and `infra` (a judged deny, split by the line's `class` as the task table splits it), and `rule error` (the rule failed). A line under the table counts the denials in no class column, whose lines give no class for the denying rule, as when a cut line lost its result.
+- **Judged writes** (decision lines). The rows are write-tool writes, shell-command writes and the total. `judged` counts the writes for which some rule asked a judge. `denied` counts those that were denied, by any rule or step, including a rule that asked no judge, such as the shell-write screen denying a write another task judged and passed. `deny rate` is `denied` over `judged`. A call a Kiro shim line decided, such as its timeout, is counted under `shim decided` and never as denied. In the table by task, a row's `judged` counts the writes that task asked a judge about, and its `denied` only that task's own denies, so the rows need not sum to the total.
+- **Repeat denials** (decision lines). A row is a task. A repeat is a denial by the same task with the same reason hash as an earlier denial for one harness, session and agent (a missing agent is the root conversation). `denials` counts the denials that carry a session and a hash, `repeats` how many of them repeat an earlier one (three equal denials are two repeats), and `sessions with a repeat` how many of those actors had at least one. Denials without a session or a hash are counted in a line under the table. The report reads nothing outside the period, so a repeat whose first denial falls before `--since` is not counted.
+- **The next write to a denied file** (decision lines). A row is a task, and each of its denials counts once, in one column. The denied files are the denial's `file` and its `writes`, less `(outside)`. The next write is the earliest later write to any of them, by time and then by id, in the same harness, root session and tree, by any agent, so a sub-agent's retry counts. Reads are passed over. The columns are `tool` (allowed, by a write tool), `shell` (allowed, by a shell command), `same rule` (denied by the same task, however its rule is wrapped), `other rule` (denied by another rule), `other` (any other decision: a timeout, an error, a step's deny) and `none` (no later write in the period). The comparison uses the task the line names, before it is checked for printing, so two rules that both print as `(other)` are told apart when the line holds their names; a rule name the hook could not write is `(other)` in the line itself, and all such names count as one rule. A line under the table counts the denials that name no file or have no session. A denied shell command can be followed only when the screen found its paths, and is counted under the table otherwise. A denial near the end of the period shows `none` when its next write falls after `--until`, so widen the period to see it. A command that writes into several trees keeps each path relative to its own tree, so its next write can be missed. With `PROBITY_DECISION_LOG_PATHS=hash`, files match by their hash, which gives the same counts. A line written when the key could not be made has no paths (`missing: ["paths"]`), so its denial is counted under the table.
+
+**The weekly denials against the task and week tables.** The weekly denials table counts hook calls, by the rule that denied each. The task table and the week table count rule results. So their figures can differ in four ways:
+
+- (a) The week table's `denies no judge` counts only the rules in the table of denies with no judge call. The weekly table's `no judge` counts every deny by a rule that asked no judge, including a judging task's deny that needed no judge.
+- (b) From a decision line, the task table counts a rule's violation even when a Kiro shim timeout overruled the call, or when the wrapper lifted the deny to an allow. The weekly table counts neither, since the call was not denied by that rule. A debug log records Probity's own answer, so from a debug log both tables count such a call.
+- (c) The weekly table counts a rule error that denied the call under `rule error`. The task table has no deny for it.
+- (d) When several rules of one hook call found a violation, the task table counts each of them, and the weekly table counts only the one that denied, the last.
+
+**Planted lines.** These figures count what the log holds. The agent being judged can append lines to the decision log, so a planted line can add its own weight to a count. Nothing from a line is printed except names that pass the checks in [What it never prints](#judge-time-report-probity-judge-report).
+
 ### An example
 
-From seven generated lines and an errors file in one folder: a line read twice, a wrapper line and the timeout line of the same call, a translate line alone, a line written without the line module, and a line of version 2.
+The sections before the four above, from seven generated lines and an errors file in one folder: a line read twice, a wrapper line and the timeout line of the same call, a translate line alone, a line written without the line module, and a line of version 2.
 
 ```text
 Probity judge report
@@ -1005,4 +1026,43 @@ Judges (by the label in each verdict):
 By ISO week:
   week      judge hours  judged evals  skips  denies no judge
   2026-W02         0.01             2      0                0
+```
+
+The four sections at the end of a report, from nine generated lines in two files: two sessions, one with a sub-agent, judged and unjudged denials, a shell command's writes, a timeout, and a denial with no session.
+
+```text
+Denials by rule and ISO week (hook calls each rule denied, by the class the call ended with):
+  week      task                       denies  no judge  policy  infra  rule error
+  2026-W02  enforceAcceptanceLanguage       1         0       1      0           0
+  2026-W02  enforceTdd                      2         0       2      0           0
+  2026-W02  shellWriteScreen                1         1       0      0           0
+  2026-W03  enforceTdd                      2         0       1      1           0
+
+Judged writes (write calls that asked a judge; denied: by a rule or a step, not a Kiro shim line):
+  writes         judged  denied  deny rate  shim decided
+  write tool          6       5      83.3%             0
+  shell command       1       0       0.0%             0
+  total               7       5      71.4%             0
+
+Judged writes by task (writes the task asked a judge about; denied: by that task):
+  task                       judged  denied  deny rate
+  enforceTdd                      7       4      57.1%
+  enforceAcceptanceLanguage       1       1     100.0%
+
+Repeat denials (the same rule and reason hash again, for one harness, session and agent):
+  task                       denials  repeats  sessions with a repeat
+  enforceTdd                       3        2                       1
+  enforceAcceptanceLanguage        1        0                       0
+  shellWriteScreen                 1        0                       0
+  1 denial had no session or no reason hash and is not counted here
+
+The next write to a denied file (same harness, session and tree, any agent; by time, then id):
+  task                       denials  tool  shell  same rule  other rule  other  none
+  enforceTdd                       3     0      0          1           1      1     0
+  enforceAcceptanceLanguage        1     0      1          0           0      0     0
+  shellWriteScreen                 1     1      0          0           0      0     0
+  tool, shell: an allowed write, made by a write tool or by a shell command
+  same rule: denied by the same task, however wrapped; other rule: denied by another
+  other: another decision; none: no later write in the period
+  1 denial named no file or had no session and is not counted here
 ```

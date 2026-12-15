@@ -125,7 +125,7 @@ import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { decisionLogOff, formatDecisionLine } from './decision-log.mjs'
+import { OUTSIDE, decisionLogOff, formatDecisionLine } from './decision-log.mjs'
 import { forwardedSignal, runDeadline, runUntil, startProbity, timeoutWarning, timerDelay } from './probity-claude-runs.mjs'
 
 /** The sub-agent transcript for a payload, or null to keep the original. */
@@ -794,8 +794,6 @@ export function reasonChars(env, harness) {
 
 const SESSION_ID = /^[\w.:-]{1,128}$/
 const TOOL_NAME = /^[A-Za-z][\w.:-]{0,63}$/
-/** What a path outside every tree is written as, so no absolute path reaches the line. */
-const OUTSIDE = '(outside)'
 
 /** `path` relative to `tree`, or {@link OUTSIDE} when it is not inside it. A name such as `..foo` is inside. */
 function inTree(tree, path) {

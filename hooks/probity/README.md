@@ -113,8 +113,10 @@ classic Kotlin preset has only the write-time `Covers:` gate.
   — sums Probity's `--debug` log or the decision log (this repository's,
   when no path is given) into judge calls and hours per judging
   task, skips per note kind, the wait of writes with several judges, per
-  judge and per ISO week, and denies by rules that ask no judge, printing
-  no source, paths or reasons
+  judge and per ISO week, and denies by rules that ask no judge; from
+  either log denials per rule per week, and from the decision log the
+  deny rate of judged writes, repeat denials, and the next write to a
+  denied file; printing no source, paths or reasons
   ([options](docs/options.md#judge-time-report-probity-judge-report)).
 
 ## Updating

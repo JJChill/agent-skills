@@ -699,3 +699,75 @@ test('with no path, a line over the cap that does not begin like a decision line
   const summary = json(run(['--json'], { env: { HOME: home, XDG_STATE_HOME: undefined, PROBITY_DECISION_LOG: undefined }, cwd: project }))
   assert.deepEqual([summary.hookCalls, summary.skippedLines, summary.decisionLines], [1, 1, 1])
 })
+
+// ---- The new figures (#267, fifth slice) ----
+
+const NEW_HEADINGS = [
+  'Judged writes (write calls that asked a judge; denied: by a rule or a step, not a Kiro shim line):',
+  'Judged writes by task (writes the task asked a judge about; denied: by that task):',
+  'Repeat denials (the same rule and reason hash again, for one harness, session and agent):',
+  'The next write to a denied file (same harness, session and tree, any agent; by time, then id):',
+]
+const WEEK_HEADING = 'Denials by rule and ISO week (hook calls each rule denied, by the class the call ended with):'
+const DECISION_LINES_ONLY = 'Judged writes, repeat denials and next writes come from decision lines only, not from debug entries'
+
+test('the four new figures print from decision lines in two files, the same in either order, as text and JSON', (t) => {
+  const dir = temp(t, 'judge-report-figures-')
+  const one = join(dir, '2026-01.jsonl')
+  const two = join(dir, '2026-02.jsonl')
+  writeFileSync(one, `${denyLine('2026-01-05T10:01:00.000Z', ids(2))}\n${denyLine('2026-01-12T10:00:00.000Z', ids(4))}\n`)
+  writeFileSync(two, `${allowLine('2026-01-05T10:02:00.000Z', ids(3), { tool: 'Bash', file: undefined, writes: ['src/A.kt'] })}\n${denyLine('2026-01-05T10:00:00.000Z', ids(1))}\n`)
+  const res = run([one, two])
+  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.stderr, '')
+  assert.equal(run([two, one]).stdout, res.stdout, 'the order of files changes no byte')
+  assert.equal(run([dir]).stdout, res.stdout)
+  const text = res.stdout.split('\n')
+  for (const heading of [WEEK_HEADING, ...NEW_HEADINGS]) assert.ok(text.includes(heading), heading)
+  assert.ok(!text.includes(DECISION_LINES_ONLY))
+  const rows = (heading, n) => text.slice(text.indexOf(heading) + 2, text.indexOf(heading) + 2 + n).map((line) => line.trim().split(/\s{2,}/))
+  assert.deepEqual(rows(WEEK_HEADING, 2), [['2026-W02', 'enforceTdd', '2', '0', '2', '0', '0'], ['2026-W03', 'enforceTdd', '1', '0', '1', '0', '0']])
+  assert.deepEqual(rows(NEW_HEADINGS[0], 3), [['write tool', '3', '3', '100.0%', '0'], ['shell command', '1', '0', '0.0%', '0'], ['total', '4', '3', '75.0%', '0']])
+  assert.deepEqual(rows(NEW_HEADINGS[1], 1), [['enforceTdd', '4', '3', '75.0%']])
+  assert.deepEqual(rows(NEW_HEADINGS[2], 1), [['enforceTdd', '3', '2', '1']])
+  assert.deepEqual(rows(NEW_HEADINGS[3], 1), [['enforceTdd', '3', '0', '1', '1', '0', '0', '1']])
+  for (const line of text.slice(text.indexOf(WEEK_HEADING))) assert.ok(line.length <= 100, line)
+  const summary = json(run([two, one, '--json']))
+  assert.deepEqual(summary.denialWeeks.map((w) => [w.week, w.task, w.denies, w.policy]), [['2026-W02', 'enforceTdd', 2, 2], ['2026-W03', 'enforceTdd', 1, 1]])
+  assert.deepEqual(summary.judgedWrites.total, { judged: 4, denied: 3, shimDecided: 0, rate: 0.75 })
+  assert.deepEqual(summary.repeatDenials, { tasks: [{ task: 'enforceTdd', denials: 3, repeats: 2, sessions: 1 }], unplaced: 0 })
+  assert.deepEqual(summary.nextWrites, { tasks: [{ task: 'enforceTdd', denials: 3, allowedWriteTool: 0, allowedShell: 1, sameRule: 1, otherRule: 0, otherDecision: 0, none: 1 }], unplaced: 0 })
+  assert.doesNotMatch(res.stdout + JSON.stringify(summary), /sess-q7|src\/A\.kt|abcdefabcdef|1111111111111111/)
+})
+
+test('a debug log alone: the decision-line sections are absent, one line says why, and the JSON keys are empty', (t) => {
+  const res = report(t, LOG)
+  assert.equal(res.status, 0, res.stderr)
+  const text = res.stdout.split('\n')
+  assert.ok(text.includes(DECISION_LINES_ONLY))
+  assert.ok(text.includes(WEEK_HEADING), 'denials per week come from debug entries too')
+  for (const heading of NEW_HEADINGS) assert.ok(!text.includes(heading), heading)
+  const summary = JSON.parse(report(t, LOG, ['--json']).stdout)
+  const zero = { judged: 0, denied: 0, shimDecided: 0, rate: null }
+  assert.deepEqual(summary.judgedWrites, { writeTool: zero, shellCommand: zero, total: zero, tasks: [] })
+  assert.deepEqual([summary.repeatDenials, summary.nextWrites], [{ tasks: [], unplaced: 0 }, { tasks: [], unplaced: 0 }])
+  assert.deepEqual(summary.denialWeeks.map((w) => [w.week, w.task, w.denies]), [['2026-W03', 'enforceAcceptanceLanguage', 1], ['2026-W03', 'enforceTdd', 2]])
+})
+
+test('planted sessions, files, hashes and rule names in the decision log reach neither stdout nor stderr', (t) => {
+  const dir = temp(t, 'judge-report-planted-')
+  const planted = (id, at, over) => allowLine(at, id, { session: 'CANARY-s', file: 'CANARY/f.kt', ...over })
+  const denied = { decision: 'deny', by: 'x(9CANARYrule)', class: 'policy', reasonHash: 'cafe0123cafe', rules: [{ rule: 'x(9CANARYrule)', kind: 'violation', ms: 1 }] }
+  writeFileSync(join(dir, '2026-01.jsonl'), [
+    planted(ids(1), '2026-01-05T10:00:00.000Z', denied),
+    planted(ids(2), '2026-01-05T10:01:00.000Z', denied),
+    planted(ids(3), '2026-01-05T10:02:00.000Z', { agent: 'CANARY-agent', tree: 'CANARYtree', tool: 'Bash', file: undefined, writes: ['CANARY/f.kt', 'CANARY/2'] }),
+  ].join('\n') + '\n')
+  for (const args of [[dir], [dir, '--json']]) {
+    const res = run(args)
+    assert.equal(res.status, 0, res.stderr)
+    assert.equal(res.stderr, '')
+    assert.doesNotMatch(res.stdout, /CANARY|cafe0123cafe/i)
+    assert.match(res.stdout, /\(other\)/)
+  }
+})
