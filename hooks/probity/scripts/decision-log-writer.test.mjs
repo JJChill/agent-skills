@@ -3,7 +3,7 @@
 // the line on stdin, always under a temp HOME or log directory.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
@@ -334,35 +334,39 @@ function keyWithTwoLinks(t) {
   assert.equal(key?.length, 32)
   const scratch = join(log, `${KEY_NAME}.99999999.abcdef012345`)
   linkSync(join(log, KEY_NAME), scratch)
-  return { target, key, scratch }
+  // A clock tied to the key's change time, so the two-second window is
+  // read from the link and not from how long a busy machine took since (#308).
+  const changed = lstatSync(join(log, KEY_NAME)).ctimeMs
+  return { target, key, scratch, at: (ms) => () => changed + ms }
 }
 
 test("a key another writer has just linked into place is waited for until that writer's private name is gone", { skip: process.platform === 'win32' }, (t) => {
-  const { target, key, scratch } = keyWithTwoLinks(t)
+  const { target, key, scratch, at } = keyWithTwoLinks(t)
   let pauses = 0
   const read = pathKey(target, {
     pause: () => {
       pauses += 1
       if (pauses === 2) rmSync(scratch)
     },
+    now: at(10),
   })
   assert.deepEqual(read, key)
   assert.equal(pauses, 2)
 })
 
 test('the wait for a just-linked key ends, and the paths are then left out', { skip: process.platform === 'win32' }, (t) => {
-  const { target } = keyWithTwoLinks(t)
+  const { target, at } = keyWithTwoLinks(t)
   let pauses = 0
-  assert.equal(pathKey(target, { pause: () => (pauses += 1) }), null)
+  assert.equal(pathKey(target, { pause: () => (pauses += 1), now: at(10) }), null)
   assert.equal(pauses, KEY_SETTLE_TRIES)
 })
 
 test('a key left with two links by a writer that was stopped is refused without waiting', { skip: process.platform === 'win32' }, (t) => {
-  const { target } = keyWithTwoLinks(t)
+  const { target, at } = keyWithTwoLinks(t)
   // Three seconds either way is outside the two-second window: a clock that stepped back ends the wait too.
   for (const shift of [3_000, -3_000]) {
     let pauses = 0
-    assert.equal(pathKey(target, { pause: () => (pauses += 1), now: () => Date.now() + shift }), null, String(shift))
+    assert.equal(pathKey(target, { pause: () => (pauses += 1), now: at(shift) }), null, String(shift))
     assert.equal(pauses, 0, String(shift))
   }
 })
@@ -372,8 +376,9 @@ test('a key refused for another reason is not waited for, however lately it chan
   const target = decisionLogTarget({ env: { PROBITY_DECISION_LOG: log }, projectDir: log })
   assert.equal(pathKey(target)?.length, 32)
   chmodSync(join(log, KEY_NAME), 0o644)
+  const changed = lstatSync(join(log, KEY_NAME)).ctimeMs
   let pauses = 0
-  assert.equal(pathKey(target, { pause: () => (pauses += 1) }), null)
+  assert.equal(pathKey(target, { pause: () => (pauses += 1), now: () => changed + 10 }), null)
   assert.equal(pauses, 0)
 })
 
