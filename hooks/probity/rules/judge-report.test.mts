@@ -21,6 +21,7 @@ import { claudeJudge, judgeChain, kiroJudge, type KiroRun } from './kiro-judge.t
 import { anchorEntries } from './scoping.ts'
 import { judgeReportLines } from '../scripts/judge-format.ts'
 import { formatDecisionLine } from '../scripts/decision-log.mjs'
+import { withHashedPaths } from '../scripts/decision-log-writer.mjs'
 
 const base = pathToFileURL(createRequire(import.meta.url).resolve('@nizos/probity'))
 type EvaluateHooks = unknown
@@ -157,8 +158,8 @@ function rounded(entry: Entry): Entry {
   }
   return { ...entry, trace: entry.trace.map(round) }
 }
-/** The counts that say what was read, which differ between the two runs by design. */
-const SOURCE_KEYS = ['debugEntries', 'decisionLines', 'harnesses', 'decisions'] as const
+/** The counts that say what was read, and the figures only decision lines give, which differ between the two runs by design. */
+const SOURCE_KEYS = ['debugEntries', 'decisionLines', 'harnesses', 'decisions', 'judgedWrites', 'repeatDenials', 'nextWrites'] as const
 const comparable = (summary: JudgeReport) => {
   const copy: Record<string, unknown> = { ...summary }
   for (const key of SOURCE_KEYS) delete copy[key]
@@ -1053,4 +1054,341 @@ test("calls() keeps tree and agent only in the forms the wrapper writes", () => 
   report.add(bareLine(hexId(1), { tree: 'ok-tree', agent: 'sub.agent:1' }))
   report.add(bareLine(hexId(2), { tree: 'bad tree', agent: 'bad agent' }))
   assert.deepEqual([...report.calls()].map((call) => [call.tree, call.agent]), [['ok-tree', 'sub.agent:1'], [undefined, undefined]])
+})
+
+// ---- The new figures (#267, fifth slice) ----
+
+const S = 'shellWriteScreen'
+const HASH = 'aaaaaaaaaaaa'
+const minute = (n: number) => new Date(Date.parse(AT) + n * 60_000).toISOString()
+/** A wrapper line for the figures: a write to src/A.kt in session s1 of the main tree, allowed, at AT plus `n` minutes, unless `over` says otherwise. */
+const figure = (n: number, over: Record<string, unknown> = {}) =>
+  JSON.stringify({ v: 1, id: hexId(0x1000 + n), at: minute(n), harness: 'claude-code', session: 's1', tree: 'main', tool: 'Write', file: 'src/A.kt', decision: 'allow', ms: 1, ...over })
+const judgedRule = (rule: string, kind: 'pass' | 'violation' = 'pass') => ({ rule, kind, ms: 1, calls: [{ judge: 'kiro', task: rule, kind, ms: 1 }] })
+/** What a line says when `rule` denied: judged unless `judge` is false, with a class and a reason hash. */
+const deniedBy = (rule: string, { hash = HASH, kind = 'policy', judge = true }: { hash?: string; kind?: string; judge?: boolean } = {}) => ({
+  decision: 'deny',
+  by: rule,
+  class: kind,
+  reasonHash: hash,
+  reasonLen: 5,
+  rules: [judge ? judgedRule(rule, 'violation') : { rule, kind: kind === 'rule-error' ? 'error' : 'violation', ms: 1 }],
+})
+const allowedJudged = (...rules: string[]) => ({ rules: rules.map((rule) => judgedRule(rule)) })
+const weekRow = (week: string, task: string, counts: { denies: number; noJudge?: number; policy?: number; infra?: number; ruleError?: number; unsplit?: number }) =>
+  ({ week, task, noJudge: 0, policy: 0, infra: 0, ruleError: 0, unsplit: 0, ...counts })
+
+test('denials per rule per ISO week: one row per week and task, split by the class the call ended with, the week turning on Monday 00:00 UTC', () => {
+  const lines = [
+    figure(0, { at: '2026-01-11T23:59:59.999Z', ...deniedBy(T) }),
+    figure(1, { at: '2026-01-05T10:00:00.000Z', ...deniedBy(`kotlinFastPath(${T})`, { kind: 'judge-unavailable' }) }),
+    figure(2, { at: '2026-01-12T00:00:00.000Z', ...deniedBy(T, { kind: 'infra' }) }),
+    figure(3, { at: '2026-01-12T01:00:00.000Z', ...deniedBy(F, { judge: false }) }),
+    figure(4, { at: '2026-01-12T02:00:00.000Z', ...deniedBy(F, { kind: 'rule-error', judge: false }) }),
+    figure(5, { at: '2026-01-12T03:00:00.000Z', ...allowedJudged(T) }),
+  ]
+  const expected = [
+    weekRow('2026-W02', T, { denies: 2, policy: 1, infra: 1 }),
+    weekRow('2026-W03', F, { denies: 2, noJudge: 1, ruleError: 1 }),
+    weekRow('2026-W03', T, { denies: 1, infra: 1 }),
+  ]
+  assert.deepEqual(reportOf(...lines).denialWeeks, expected)
+  assert.deepEqual(reportOf(...[...lines].reverse()).denialWeeks, expected)
+  // A call the shim's timeout overruled and a deny by Probity's payload step are no rule's denial.
+  const none = reportOf(figure(0, deniedBy(T)), shimLine('probity-kiro:timeout', 'timeout', 'timeout', { id: hexId(0x1000), at: minute(0) }), figure(1, { decision: 'deny', by: 'probity:payload', class: 'payload' }))
+  assert.deepEqual(none.denialWeeks, [])
+  // A denying rule the cut line lost from its rules has no class column.
+  assert.deepEqual(reportOf(figure(0, { ...deniedBy(T), rules: [], truncated: true })).denialWeeks, [weekRow('2026-W02', T, { denies: 1, unsplit: 1 })])
+})
+
+test('denials per rule per ISO week are the same from debug entries as from their decision lines', () => {
+  const unjudged = "Probity's AI judge (enforceTdd) returned no verdict, so this write was NOT judged."
+  const deny = (reason: string) => ({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `Probity: ${reason}` } })
+  const judgedDeny = (reason: string) => step(T, { kind: 'violation', reason }, 5, [judged(T, 5, 'violation', reason)])
+  const entries = [
+    entryOf([judgedDeny('Adds two tests.')], '2026-01-11T23:59:59.999Z', deny('Adds two tests.')),
+    entryOf([judgedDeny(unjudged)], '2026-01-12T00:00:00.000Z', deny(unjudged)),
+    entryOf([step(S, { kind: 'pass' }, 0), step(F, { kind: 'violation', reason: 'Drifts.' }, 0)], '2026-01-12T01:00:00.000Z', deny('Drifts.')),
+    entryOf([{ kind: 'rule-failed', rule: F, reason: 'boom', durationMs: 1 }], '2026-01-12T02:00:00.000Z', deny('boom')),
+    // Probity's payload step denied: no rule's denial, in either log.
+    entryOf([judgedDeny('Adds two tests.'), { kind: 'parse-failed' }], '2026-01-12T03:00:00.000Z', DENY_RESPONSE),
+    // An allow is no denial, whatever the trace holds.
+    entryOf([judgedDeny('Adds two tests.')], '2026-01-12T04:00:00.000Z', {}),
+  ]
+  const expected = [
+    weekRow('2026-W02', T, { denies: 1, policy: 1 }),
+    weekRow('2026-W03', F, { denies: 2, noJudge: 1, ruleError: 1 }),
+    weekRow('2026-W03', T, { denies: 1, infra: 1 }),
+  ]
+  assert.deepEqual(summaryIn('debug', entries).denialWeeks, expected)
+  assert.deepEqual(summaryIn('decision', entries).denialWeeks, expected)
+})
+
+const writeRow = (judged: number, denied: number, shimDecided = 0) => ({ judged, denied, shimDecided, rate: judged ? denied / judged : null })
+
+test('the denial rate per judged write: write tools and shell commands apart, per task, a shim-decided call counted and not denied, other calls left out', () => {
+  const lines = [
+    figure(1, allowedJudged(T)),
+    figure(2, deniedBy(T)),
+    figure(3, { tool: 'Bash', file: undefined, writes: ['src/B.kt'], ...allowedJudged(T) }),
+    // A write no judge saw.
+    figure(4, { rules: [{ rule: T, kind: 'pass', ms: 1 }] }),
+    // Two tasks judged it and the second denied.
+    figure(5, { ...deniedBy(F), rules: [judgedRule(T), judgedRule(F, 'violation')] }),
+    // The shim's timeout decided it.
+    figure(6, allowedJudged(T)),
+    shimLine('probity-kiro:timeout', 'timeout', 'timeout', { id: hexId(0x1006), at: minute(6) }),
+    // Judged, but not writes: a read, and a command that writes nothing.
+    figure(7, { tool: 'Read', ...allowedJudged(T) }),
+    figure(8, { tool: 'Bash', file: undefined, ...deniedBy(T) }),
+  ]
+  const expected = {
+    writeTool: writeRow(4, 2, 1),
+    shellCommand: writeRow(1, 0),
+    total: writeRow(5, 2, 1),
+    tasks: [{ task: T, judged: 5, denied: 1, rate: 0.2 }, { task: F, judged: 1, denied: 1, rate: 1 }],
+  }
+  assert.deepEqual(reportOf(...lines).judgedWrites, expected)
+  assert.deepEqual(reportOf(...[...lines].reverse()).judgedWrites, expected)
+})
+
+const repeatRow = (denials: number, repeats: number, sessions: number, task = T) => ({ task, denials, repeats, sessions })
+
+test('repeat denials: the same rule and reason hash again for one harness, session and agent', () => {
+  const repeatsOf = (...lines: string[]) => reportOf(...lines).repeatDenials
+  const placed = (...rows: ReturnType<typeof repeatRow>[]) => ({ tasks: rows, unplaced: 0 })
+  assert.deepEqual(repeatsOf(figure(1, deniedBy(T)), figure(2, deniedBy(T))), placed(repeatRow(2, 1, 1)))
+  const thrice = [figure(1, deniedBy(T)), figure(2, deniedBy(T)), figure(3, deniedBy(T))]
+  assert.deepEqual(repeatsOf(...thrice), placed(repeatRow(3, 2, 1)))
+  assert.deepEqual(repeatsOf(...[...thrice].reverse()), placed(repeatRow(3, 2, 1)))
+  assert.deepEqual(repeatsOf(figure(1, deniedBy(T)), figure(2, { ...deniedBy(T), session: 's2' })), placed(repeatRow(2, 0, 0)), 'two sessions')
+  assert.deepEqual(repeatsOf(figure(1, deniedBy(T)), figure(2, deniedBy(T, { hash: 'bbbbbbbbbbbb' }))), placed(repeatRow(2, 0, 0)), 'another hash')
+  assert.deepEqual(repeatsOf(figure(1, deniedBy(T)), figure(2, { ...deniedBy(T), harness: 'kiro' })), placed(repeatRow(2, 0, 0)), 'two harnesses')
+  assert.deepEqual(repeatsOf(figure(1, deniedBy(T)), figure(2, { ...deniedBy(T), agent: 'a1' })), placed(repeatRow(2, 0, 0)), 'a sub-agent and its root')
+  assert.deepEqual(repeatsOf(figure(1, deniedBy(T)), figure(2, deniedBy(F))), placed(repeatRow(1, 0, 0, F), repeatRow(1, 0, 0)), 'another rule, same hash')
+  const twoSessions = [figure(1, deniedBy(T)), figure(2, deniedBy(T)), figure(3, { ...deniedBy(T), session: 's2' }), figure(4, { ...deniedBy(T), session: 's2' })]
+  assert.deepEqual(repeatsOf(...twoSessions), placed(repeatRow(4, 2, 2)))
+  // Not placed: no session, no hash.
+  assert.deepEqual(repeatsOf(figure(1, { ...deniedBy(T), session: undefined }), figure(2, { ...deniedBy(T), reasonHash: undefined }), figure(3, deniedBy(T))), { tasks: [repeatRow(1, 0, 0)], unplaced: 2 })
+})
+
+const nextRow = (counts: { denials: number; allowedWriteTool?: number; allowedShell?: number; sameRule?: number; otherRule?: number; otherDecision?: number; none?: number }, task = T) =>
+  ({ task, allowedWriteTool: 0, allowedShell: 0, sameRule: 0, otherRule: 0, otherDecision: 0, none: 0, ...counts })
+
+test('the next write to the same file after a denial: each outcome', () => {
+  const nextOf = (...lines: string[]) => reportOf(...lines).nextWrites
+  const only = (...rows: ReturnType<typeof nextRow>[]) => ({ tasks: rows, unplaced: 0 })
+  const deny = figure(1, deniedBy(T))
+  assert.deepEqual(nextOf(deny, figure(2)), only(nextRow({ denials: 1, allowedWriteTool: 1 })), 'allowed by a write tool')
+  assert.deepEqual(nextOf(deny, figure(2, deniedBy(T))), only(nextRow({ denials: 2, sameRule: 1, none: 1 })), 'the same deny')
+  assert.deepEqual(nextOf(deny, figure(2, deniedBy(F))), only(nextRow({ denials: 1, none: 1 }, F), nextRow({ denials: 1, otherRule: 1 })), "another rule's deny")
+  assert.deepEqual(nextOf(deny, figure(2, { tool: 'Bash', file: undefined, writes: ['src/A.kt'] })), only(nextRow({ denials: 1, allowedShell: 1 })), 'allowed by a shell command')
+  const shellDeny = figure(1, { tool: 'Bash', file: undefined, writes: ['src/A.kt', 'src/B.kt'], ...deniedBy(S, { judge: false }) })
+  assert.deepEqual(nextOf(shellDeny, figure(2, { file: 'src/B.kt' })), only(nextRow({ denials: 1, allowedWriteTool: 1 }, S)), 'a shell deny of two files, then the second written')
+  assert.deepEqual(nextOf(deny, figure(2, { decision: 'timeout', by: 'probity-claude:timeout', class: 'timeout' })), only(nextRow({ denials: 1, otherDecision: 1 })), 'a timeout')
+  assert.deepEqual(nextOf(deny), only(nextRow({ denials: 1, none: 1 })), 'no later write')
+  assert.deepEqual(nextOf(deny, figure(2, { session: 's2' })), only(nextRow({ denials: 1, none: 1 })), 'two sessions')
+  assert.deepEqual(nextOf(deny, figure(2, { harness: 'kiro' })), only(nextRow({ denials: 1, none: 1 })), 'two harnesses')
+  assert.deepEqual(nextOf(deny, figure(2, { tree: 'wt-x' })), only(nextRow({ denials: 1, none: 1 })), 'two trees')
+  assert.deepEqual(nextOf(deny, figure(2, { agent: 'a1' })), only(nextRow({ denials: 1, allowedWriteTool: 1 })), 'a sub-agent of the same root session')
+  assert.deepEqual(nextOf(deny, figure(2, { file: 'src/B.kt' })), only(nextRow({ denials: 1, none: 1 })), 'another file')
+  // The earliest later write, and only a write: a read of the file is passed over.
+  assert.deepEqual(nextOf(deny, figure(2), figure(3, deniedBy(T))), only(nextRow({ denials: 2, allowedWriteTool: 1, none: 1 })), 'the earliest')
+  assert.deepEqual(nextOf(deny, figure(2, { tool: 'Read' }), figure(3, deniedBy(T))), only(nextRow({ denials: 2, sameRule: 1, none: 1 })), 'a read passed over')
+})
+
+test('"the same rule" is the same task, in repeats and next writes alike, however the rule is wrapped (findings 4 and 10)', () => {
+  const placed = (...rows: ReturnType<typeof repeatRow>[]) => ({ tasks: rows, unplaced: 0 })
+  const only = (...rows: ReturnType<typeof nextRow>[]) => ({ tasks: rows, unplaced: 0 })
+  // One file, one hash: denied by the task, then by a wrapper of it, then by the task again.
+  const wrapped = reportOf(figure(1, deniedBy(T)), figure(2, deniedBy(`kotlinFastPath(${T})`)), figure(3, deniedBy(T)))
+  assert.deepEqual(wrapped.repeatDenials, placed(repeatRow(3, 2, 1)))
+  assert.deepEqual(wrapped.nextWrites, only(nextRow({ denials: 3, sameRule: 2, none: 1 })))
+  // Two rules whose names print as (other) are still two rules.
+  const other = '(other)'
+  const unprinted = reportOf(figure(1, deniedBy('_firstProjectRule')), figure(2, deniedBy('_secondProjectRule')))
+  assert.deepEqual(unprinted.repeatDenials, placed(repeatRow(2, 0, 0, other)))
+  assert.deepEqual(unprinted.nextWrites, only(nextRow({ denials: 2, otherRule: 1, none: 1 }, other)))
+  // The same such rule twice is one rule.
+  const again = reportOf(figure(1, deniedBy('_firstProjectRule')), figure(2, deniedBy('_firstProjectRule')))
+  assert.deepEqual(again.repeatDenials, placed(repeatRow(2, 1, 1, other)))
+  assert.deepEqual(again.nextWrites, only(nextRow({ denials: 2, sameRule: 1, none: 1 }, other)))
+})
+
+// PR 5, second review, finding 15 (case P): the writer hashed the marker
+// `(outside)` too, so every path outside every tree read as one file.
+test('with hashed paths, a denial and a later write that name only (outside) give the same next writes as plain paths (finding 15)', () => {
+  const key = Buffer.alloc(32, 7)
+  const calls = [
+    { tool: 'Bash', file: undefined, writes: ['(outside)'], ...deniedBy(S, { judge: false }) },
+    { tool: 'Bash', file: undefined, writes: ['(outside)'], ...allowedJudged(T) },
+    deniedBy(T),
+    allowedJudged(T),
+  ]
+  const plain = calls.map((over, n) => figure(n + 1, over))
+  const hashed = plain.map((line) => JSON.stringify(withHashedPaths(JSON.parse(line), key)))
+  assert.notEqual(JSON.parse(hashed[2]!).file, 'src/A.kt')
+  const expected = { tasks: [nextRow({ denials: 1, allowedWriteTool: 1 })], unplaced: 1 }
+  assert.deepEqual(reportOf(...plain).nextWrites, expected)
+  assert.deepEqual(reportOf(...hashed).nextWrites, expected)
+})
+
+test('NotebookEdit and MultiEdit are write tools, and a missing tree is a tree of its own, apart from main (finding 6)', () => {
+  const tools = reportOf(figure(1, { tool: 'NotebookEdit', ...deniedBy(T) }), figure(2, { tool: 'MultiEdit', ...allowedJudged(T) }))
+  assert.deepEqual([tools.judgedWrites.writeTool, tools.judgedWrites.shellCommand], [writeRow(2, 1), writeRow(0, 0)])
+  assert.deepEqual(tools.nextWrites, { tasks: [nextRow({ denials: 1, allowedWriteTool: 1 })], unplaced: 0 })
+  const nextOf = (...lines: string[]) => reportOf(...lines).nextWrites.tasks
+  assert.deepEqual(nextOf(figure(1, { tree: undefined, ...deniedBy(T) }), figure(2)), [nextRow({ denials: 1, none: 1 })], 'no tree, then main')
+  assert.deepEqual(nextOf(figure(1, deniedBy(T)), figure(2, { tree: undefined })), [nextRow({ denials: 1, none: 1 })], 'main, then no tree')
+  assert.deepEqual(nextOf(figure(1, { tree: undefined, ...deniedBy(T) }), figure(2, { tree: undefined })), [nextRow({ denials: 1, allowedWriteTool: 1 })], 'no tree twice')
+})
+
+test('a debug trace with two violations: the last is the denying rule (finding 6)', () => {
+  const deny = { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Probity: Drifts.' } }
+  const entry = entryOf([step(T, { kind: 'violation', reason: 'Adds two tests.' }, 5, [judged(T, 5, 'violation', 'Adds two tests.')]), step(F, { kind: 'violation', reason: 'Drifts.' }, 0)], AT, deny)
+  assert.deepEqual(summaryIn('debug', [entry]).denialWeeks, [weekRow('2026-W02', F, { denies: 1, noJudge: 1 })])
+})
+
+test('the class footnote is true for one denial and for many, and for a denying rule whose line has a result but no usable class (finding 9)', () => {
+  const cut = (n: number) => figure(n, { ...deniedBy(T), rules: [], truncated: true })
+  const config = figure(3, deniedBy(T, { kind: 'config' }))
+  assert.deepEqual(reportOf(config).denialWeeks, [weekRow('2026-W02', T, { denies: 1, unsplit: 1 })])
+  assert.ok(judgeReportLines(reportOf(config)).includes('  1 denial is in no class column: its line gives no class for the denying rule'))
+  assert.ok(judgeReportLines(reportOf(cut(1), cut(2), config)).includes('  3 denials are in no class column: their lines give no class for the denying rule'))
+})
+
+test('repeat denials and next writes with only unplaced denials print their heading and footnote and no table (finding 6)', () => {
+  const text = judgeReportLines(reportOf(figure(1, { session: undefined, ...deniedBy(T) })))
+  const after = (heading: string) => text[text.indexOf(heading) + 1]
+  assert.equal(after(NEW_HEADINGS[2]!), '  1 denial had no session or no reason hash and is not counted here')
+  assert.equal(after(NEW_HEADINGS[3]!), '  1 denial named no file or had no session and is not counted here')
+  for (const legend of NEXT_LEGEND) assert.ok(!text.includes(legend), legend)
+})
+
+test('the next write: the same result in any order of lines or files, calls at one time ordered by id, and denials that cannot be placed counted', () => {
+  const lines = [
+    figure(1, deniedBy(T)),
+    figure(2, { id: hexId(0x21) }),
+    figure(2, { id: hexId(0x20), ...deniedBy(T) }),
+    figure(3, { session: 's2', ...deniedBy(F) }),
+    figure(4, { session: 's2', tool: 'Bash', file: undefined, writes: ['src/A.kt'] }),
+    figure(5, { file: undefined, ...deniedBy(T) }),
+    figure(6, { session: undefined, ...deniedBy(T) }),
+    figure(7, { file: '(outside)', ...deniedBy(T) }),
+  ]
+  // At 10:02 the deny (…20) comes before the allow (…21): the first deny meets the same rule, the second the allow.
+  const expected = { tasks: [nextRow({ denials: 2, sameRule: 1, allowedWriteTool: 1 }), nextRow({ denials: 1, allowedShell: 1 }, F)], unplaced: 3 }
+  const read = (order: string[][]) => {
+    const report = judgeReport()
+    for (const file of order) for (const line of file) report.add(line)
+    return report.summary().nextWrites
+  }
+  assert.deepEqual(read([lines]), expected)
+  assert.deepEqual(read([[...lines].reverse()]), expected)
+  assert.deepEqual(read([lines.slice(4), lines.slice(0, 4)]), expected)
+  assert.deepEqual(read([lines.filter((_, i) => i % 2), lines.filter((_, i) => !(i % 2)).reverse()]), expected)
+})
+
+test('the next write is looked for inside the period only: a denial whose next write falls after --until shows none', () => {
+  const report = judgeReport({ until: Date.parse(minute(2)) })
+  for (const line of [figure(1, deniedBy(T)), figure(2)]) report.add(line)
+  assert.deepEqual(report.summary().nextWrites, { tasks: [nextRow({ denials: 1, none: 1 })], unplaced: 0 })
+})
+
+test('planted sessions, files, hashes and rule names reach no output, a rule name outside the form prints (other), and a call names at most six files', () => {
+  const rule = 'x(9CANARYrule)'
+  const planted = [
+    figure(1, { session: 'CANARY-session', file: 'CANARY/file.kt', ...deniedBy(rule, { hash: 'cafe0123cafe' }) }),
+    figure(2, { session: 'CANARY-session', tool: 'Bash', file: undefined, writes: ['CANARY/file.kt', 'CANARY/2', 'CANARY/3', 'CANARY/4', 'CANARY/5'], ...deniedBy(rule, { hash: 'cafe0123cafe' }) }),
+    figure(3, { session: 'CANARY-session', agent: 'CANARY-agent', file: 'CANARY/5' }),
+    figure(4, { session: 'CANARY-session', tree: 'CANARYtree', file: 'CANARY/file.kt' }),
+    // Six writes is more than a line holds: the call names no file.
+    figure(5, { tool: 'Bash', file: undefined, writes: Array.from({ length: 6 }, (_, i) => `CANARY/${i}`), ...deniedBy(T) }),
+    // A rule name outside the chain form is no rule.
+    figure(6, deniedBy(`${CANARY} rule`)),
+  ]
+  const summary = reportOf(...planted)
+  const other = '(other)'
+  assert.deepEqual(summary.denialWeeks, [weekRow('2026-W02', other, { denies: 2, policy: 2 }), weekRow('2026-W02', T, { denies: 1, policy: 1 })])
+  assert.deepEqual(summary.repeatDenials, { tasks: [repeatRow(2, 1, 1, other), repeatRow(1, 0, 0)], unplaced: 0 })
+  assert.deepEqual(summary.nextWrites, { tasks: [nextRow({ denials: 2, sameRule: 1, allowedWriteTool: 1 }, other)], unplaced: 1 })
+  assert.ok(summary.otherNames > 0)
+  const out = JSON.stringify(summary) + '\n' + judgeReportLines(summary).join('\n')
+  assert.doesNotMatch(out, /CANARY|cafe0123cafe/i)
+})
+
+test('100,000 denials of one file in one session, each naming five files, are read in a few seconds', () => {
+  const report = judgeReport()
+  const started = Date.now()
+  const writes = ['src/A.kt', 'src/B.kt', 'src/C.kt', 'src/D.kt', 'src/E.kt']
+  for (let i = 0; i < 100_000; i++) report.add(figure(0, { id: hexId(0x100000 + i), tool: 'Bash', file: undefined, writes, ...deniedBy(T) }))
+  const summary = report.summary()
+  const elapsed = Date.now() - started
+  assert.ok(elapsed < 15_000, `${elapsed} ms`)
+  assert.deepEqual(summary.repeatDenials.tasks, [repeatRow(100_000, 99_999, 1)])
+  assert.deepEqual(summary.nextWrites.tasks, [nextRow({ denials: 100_000, sameRule: 99_999, none: 1 })])
+  assert.deepEqual(summary.denialWeeks, [weekRow('2026-W02', T, { denies: 100_000, policy: 100_000 })])
+})
+
+const DECISION_LINES_ONLY = 'Judged writes, repeat denials and next writes come from decision lines only, not from debug entries'
+const NEW_HEADINGS = [
+  'Judged writes (write calls that asked a judge; denied: by a rule or a step, not a Kiro shim line):',
+  'Judged writes by task (writes the task asked a judge about; denied: by that task):',
+  'Repeat denials (the same rule and reason hash again, for one harness, session and agent):',
+  'The next write to a denied file (same harness, session and tree, any agent; by time, then id):',
+]
+const WEEK_HEADING = 'Denials by rule and ISO week (hook calls each rule denied, by the class the call ended with):'
+
+test('a debug log alone: the three decision-line figures are empty and their sections absent, with one line saying why', () => {
+  const summary = summaryIn('debug', [DENIED_ENTRY])
+  assert.deepEqual(summary.judgedWrites, { writeTool: writeRow(0, 0), shellCommand: writeRow(0, 0), total: writeRow(0, 0), tasks: [] })
+  assert.deepEqual(summary.repeatDenials, { tasks: [], unplaced: 0 })
+  assert.deepEqual(summary.nextWrites, { tasks: [], unplaced: 0 })
+  assert.deepEqual(summary.denialWeeks, [weekRow('2026-W02', T, { denies: 1, policy: 1 })])
+  const text = judgeReportLines(summary)
+  assert.ok(text.includes(DECISION_LINES_ONLY), text.join('\n'))
+  assert.ok(text.includes(WEEK_HEADING))
+  for (const heading of NEW_HEADINGS) assert.ok(!text.includes(heading), heading)
+  const lines = judgeReportLines(reportOf(lineOf(DENIED_ENTRY, kiroFacts())))
+  assert.ok(!lines.includes(DECISION_LINES_ONLY))
+})
+
+/** A task name as long as a real project's longest: every new table must still fit 100 columns with it (finding 1). */
+const LONG = 'withAThirtyTwoCharacterTaskNames'
+const NEXT_LEGEND = [
+  '  tool, shell: an allowed write, made by a write tool or by a shell command',
+  '  same rule: denied by the same task, however wrapped; other rule: denied by another',
+  '  other: another decision; none: no later write in the period',
+]
+
+test('the four sections print in the text report under 100 columns, with a 32-character task in every table, and each is left out when it has nothing to show', () => {
+  assert.equal(LONG.length, 32)
+  const lines = [
+    figure(1, deniedBy(T)),
+    figure(2, deniedBy(T)),
+    figure(3, { tool: 'Bash', file: undefined, writes: ['src/A.kt'], ...allowedJudged(T) }),
+    figure(4, { file: undefined, session: undefined, ...deniedBy(T, { hash: 'bbbbbbbbbbbb' }) }),
+    figure(5, { ...deniedBy(T), rules: [], truncated: true, file: 'src/B.kt' }),
+    figure(6, { file: 'src/L.kt', ...deniedBy(LONG) }),
+  ]
+  const text = judgeReportLines(reportOf(...lines))
+  const at = (heading: string) => text.indexOf(heading)
+  for (const heading of [WEEK_HEADING, ...NEW_HEADINGS]) assert.ok(at(heading) > 0, heading)
+  assert.ok(at('By ISO week:') < at(WEEK_HEADING), 'after the existing sections')
+  const table = (heading: string, rows = 2) => text.slice(at(heading) + 1, at(heading) + 1 + rows).map((line) => line.trim().split(/\s{2,}/))
+  assert.deepEqual(table(WEEK_HEADING, 3), [['week', 'task', 'denies', 'no judge', 'policy', 'infra', 'rule error'], ['2026-W02', T, '4', '0', '3', '0', '0'], ['2026-W02', LONG, '1', '0', '1', '0', '0']])
+  assert.deepEqual(table(NEW_HEADINGS[0]!), [['writes', 'judged', 'denied', 'deny rate', 'shim decided'], ['write tool', '3', '3', '100.0%', '0']])
+  assert.deepEqual(table(NEW_HEADINGS[1]!, 3), [['task', 'judged', 'denied', 'deny rate'], [T, '3', '2', '66.7%'], [LONG, '1', '1', '100.0%']])
+  assert.deepEqual(table(NEW_HEADINGS[2]!, 3), [['task', 'denials', 'repeats', 'sessions with a repeat'], [T, '3', '2', '1'], [LONG, '1', '0', '0']])
+  assert.deepEqual(table(NEW_HEADINGS[3]!, 3), [['task', 'denials', 'tool', 'shell', 'same rule', 'other rule', 'other', 'none'], [T, '3', '0', '1', '1', '0', '0', '1'], [LONG, '1', '0', '0', '0', '0', '0', '1']])
+  for (const line of [
+    '  1 denial is in no class column: its line gives no class for the denying rule',
+    '  1 denial had no session or no reason hash and is not counted here',
+    ...NEXT_LEGEND,
+    '  1 denial named no file or had no session and is not counted here',
+  ]) assert.ok(text.includes(line), line)
+  // The new sections, at least; the task table was wider before them.
+  for (const line of text.slice(at(WEEK_HEADING))) assert.ok(line.length <= 100, `${line.length}: ${line}`)
+  const quiet = judgeReportLines(reportOf(figure(1, { rules: [{ rule: S, kind: 'pass', ms: 1 }] })))
+  for (const heading of [WEEK_HEADING, ...NEW_HEADINGS]) assert.ok(!quiet.includes(heading), heading)
 })

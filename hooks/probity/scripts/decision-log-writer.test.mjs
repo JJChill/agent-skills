@@ -63,6 +63,20 @@ test('hashed paths: the same path hashes the same twice, two paths differ, and n
   assert.equal(readFileSync(join(log, KEY_NAME)).length, 32)
 })
 
+// PR 5, second review, finding 15: `(outside)` is the wrapper's marker for
+// a path outside every tree, not a path. Hashed, it read as one file.
+test('hashed paths keep the marker (outside) as it is, in file and in writes, and hash the paths beside it (#267)', (t) => {
+  const home = temp(t)
+  const log = join(home, 'log')
+  const env = { HOME: home, PROBITY_DECISION_LOG: log, PROBITY_DECISION_LOG_PATHS: 'hash' }
+  write(home, { ...LINE, tool: 'Bash', file: '(outside)', writes: ['src/Secret/Main.kt', '(outside)'] }, env)
+  write(home, LINE, env)
+  const [shell, plain] = lines(join(log, logFileName(new Date())))
+  assert.equal(shell.file, '(outside)')
+  assert.deepEqual(shell.writes, [plain.file, '(outside)'])
+  assert.match(plain.file, /^[0-9a-f]{16}$/)
+})
+
 // PR 3, review O2: hashing keeps the schema order, `rules`, `kiro` and
 // `truncated` last, with or without a key.
 test('hashed paths keep every key in schema order: rules, then kiro, then truncated last (#267)', (t) => {

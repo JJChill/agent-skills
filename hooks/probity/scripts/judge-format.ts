@@ -11,6 +11,7 @@ const hours = (ms: number) => (ms / 3_600_000).toFixed(2)
 const seconds = (ms: number | null) => (ms === null ? '-' : (ms / 1000).toFixed(1))
 const percent = (value: number | null) => (value === null ? '-' : `${(value * 100).toFixed(1)}%`)
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`
+const sumOf = (values: number[]) => values.reduce((total, value) => total + value, 0)
 
 /** Columns two spaces apart, the first `left` left-aligned and the rest right-aligned. */
 function table(head: string[], rows: (string | number)[][], left = 1): string[] {
@@ -60,6 +61,7 @@ export function judgeReportLines(report: JudgeReport): string[] {
   if (report.debugEntries && report.decisionLines) {
     out.push('Debug entries and decision lines were both read: nothing in a debug entry ties it to its decision line, so a hook call in both is counted twice')
   }
+  if (report.debugEntries) out.push('Judged writes, repeat denials and next writes come from decision lines only, not from debug entries')
   const blocked = report.blockedHookCalls ? ` (${report.blockedHookCalls} more ${report.blockedHookCalls === 1 ? 'was' : 'were'} blocked by a timeout or an error)` : ''
   out.push(
     `Hook calls that asked a judge: ${report.judgedHookCalls}; judge calls: ${report.judgeCalls}; ` +
@@ -124,6 +126,51 @@ export function judgeReportLines(report: JudgeReport): string[] {
   if (report.weeks.length) {
     out.push('', 'By ISO week:')
     out.push(...table(['week', 'judge hours', 'judged evals', 'skips', 'denies no judge'], report.weeks.map((w) => [w.week, hours(w.judgeMs), w.judgedEvaluations, w.skips, w.noJudgeDenies])))
+  }
+  out.push(...figureLines(report))
+  return out
+}
+
+/** The issue's figures (#267): denials per rule per week, then the three that only decision lines give. Each section is left out when it has nothing to show. */
+function figureLines(report: JudgeReport): string[] {
+  const out: string[] = []
+  const are = (n: number) => (n === 1 ? 'is' : 'are')
+  if (report.denialWeeks.length) {
+    out.push('', 'Denials by rule and ISO week (hook calls each rule denied, by the class the call ended with):')
+    out.push(...table(['week', 'task', 'denies', 'no judge', 'policy', 'infra', 'rule error'], report.denialWeeks.map((w) => [w.week, w.task, w.denies, w.noJudge, w.policy, w.infra, w.ruleError]), 2))
+    const unsplit = sumOf(report.denialWeeks.map((w) => w.unsplit))
+    if (unsplit) out.push(`  ${plural(unsplit, 'denial')} ${are(unsplit)} in no class column: ${unsplit === 1 ? 'its line gives' : 'their lines give'} no class for the denying rule`)
+  }
+  const { writeTool, shellCommand, total, tasks } = report.judgedWrites
+  if (total.judged) {
+    out.push('', 'Judged writes (write calls that asked a judge; denied: by a rule or a step, not a Kiro shim line):')
+    const rows = [['write tool', writeTool] as const, ['shell command', shellCommand] as const, ['total', total] as const]
+    out.push(...table(['writes', 'judged', 'denied', 'deny rate', 'shim decided'], rows.map(([name, w]) => [name, w.judged, w.denied, percent(w.rate), w.shimDecided])))
+    out.push('', 'Judged writes by task (writes the task asked a judge about; denied: by that task):')
+    out.push(...table(['task', 'judged', 'denied', 'deny rate'], tasks.map((t) => [t.task, t.judged, t.denied, percent(t.rate)])))
+  }
+  const repeats = report.repeatDenials
+  if (repeats.tasks.length || repeats.unplaced) {
+    out.push('', 'Repeat denials (the same rule and reason hash again, for one harness, session and agent):')
+    if (repeats.tasks.length) out.push(...table(['task', 'denials', 'repeats', 'sessions with a repeat'], repeats.tasks.map((r) => [r.task, r.denials, r.repeats, r.sessions])))
+    if (repeats.unplaced) out.push(`  ${plural(repeats.unplaced, 'denial')} had no session or no reason hash and ${are(repeats.unplaced)} not counted here`)
+  }
+  const next = report.nextWrites
+  if (next.tasks.length || next.unplaced) {
+    out.push('', 'The next write to a denied file (same harness, session and tree, any agent; by time, then id):')
+    if (next.tasks.length) {
+      // Short headings, so a row fits 100 columns with a 32-character task name; the legend says what each means.
+      out.push(
+        ...table(
+          ['task', 'denials', 'tool', 'shell', 'same rule', 'other rule', 'other', 'none'],
+          next.tasks.map((n) => [n.task, n.denials, n.allowedWriteTool, n.allowedShell, n.sameRule, n.otherRule, n.otherDecision, n.none]),
+        ),
+      )
+      out.push('  tool, shell: an allowed write, made by a write tool or by a shell command')
+      out.push('  same rule: denied by the same task, however wrapped; other rule: denied by another')
+      out.push('  other: another decision; none: no later write in the period')
+    }
+    if (next.unplaced) out.push(`  ${plural(next.unplaced, 'denial')} named no file or had no session and ${are(next.unplaced)} not counted here`)
   }
   return out
 }

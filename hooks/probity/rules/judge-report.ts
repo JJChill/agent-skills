@@ -83,6 +83,24 @@ export type WeekRow = {
 export type NoJudgeDenyRow = { rule: string; evaluations: number; denies: number; perThousandHookCalls: number }
 /** Hook calls whose decision came from a line the Kiro shim wrote, by step; `alone` counts those with no wrapper line. */
 export type ShimRow = { by: string; decision: string; class: string | null; calls: number; alone: number }
+/**
+ * Hook calls a rule denied in one ISO week, by the denying rule's task,
+ * split by the class the call ended with: `noJudge` (the rule asked no
+ * judge), `policy` and `infra` (as the task table splits a judged deny),
+ * `ruleError` (the rule failed), and `unsplit` (a decision line gave no
+ * result for its denying rule, so the split is not known).
+ */
+export type DenialWeekRow = { week: string; task: string; denies: number; noJudge: number; policy: number; infra: number; ruleError: number; unsplit: number }
+/** How a rule's denial is split in {@link DenialWeekRow}. */
+export type DenialKind = 'noJudge' | 'policy' | 'infra' | 'ruleError' | 'unsplit'
+/** Judged write calls, those a rule or a step denied, and those whose decision came from a Kiro shim line (never counted as denied). */
+export type JudgedWriteRow = { judged: number; denied: number; shimDecided: number; rate: number | null }
+/** Judged write calls where the task asked a judge, and those among them that this task denied. */
+export type JudgedWriteTaskRow = { task: string; judged: number; denied: number; rate: number | null }
+/** A task's denials that carry a session and a reason hash, the repeats among them, and the sessions with at least one repeat. */
+export type RepeatRow = { task: string; denials: number; repeats: number; sessions: number }
+/** What the next write to a file did after a task's denial of it; every denial counts once, in one outcome. */
+export type NextWriteRow = { task: string; denials: number; allowedWriteTool: number; allowedShell: number; sameRule: number; otherRule: number; otherDecision: number; none: number }
 export type JudgeReport = {
   from: string | null
   to: string | null
@@ -144,6 +162,14 @@ export type JudgeReport = {
   multiJudge: { serial: MultiJudgeRow | null; together: MultiJudgeRow | null }
   judges: JudgeRow[]
   weeks: WeekRow[]
+  /** Denials per rule per ISO week, from debug entries and decision lines alike, by week then task. */
+  denialWeeks: DenialWeekRow[]
+  /** Decision lines only: the denial rate per judged write, by kind of write and per task. */
+  judgedWrites: { writeTool: JudgedWriteRow; shellCommand: JudgedWriteRow; total: JudgedWriteRow; tasks: JudgedWriteTaskRow[] }
+  /** Decision lines only: repeat denials per session; `unplaced` counts denials with no session or no reason hash. */
+  repeatDenials: { tasks: RepeatRow[]; unplaced: number }
+  /** Decision lines only: what the next write to a denied file did; `unplaced` counts denials that name no file or have no session. */
+  nextWrites: { tasks: NextWriteRow[]; unplaced: number }
 }
 
 /**
@@ -166,6 +192,12 @@ export type DecisionCall = {
   decision: string
   /** The rule that denied: set only for a `deny` a rule decided, never for a step's or a shim line's decision. */
   rule?: string
+  /** `taskOf(rule)` before the name check, set with `rule`: what "the same rule" compares, so two rules that both print as `(other)` stay apart. Never printed. */
+  ruleTask?: string
+  /** `taskOf(rule)` as printed (`(other)` when not of the allowed form), set with `rule`. */
+  task?: string
+  /** How the denial is split by class ({@link DenialKind}), set with `rule`. */
+  denial?: DenialKind
   /** The class of the line that decided: the shim line's when its decision won. */
   class?: string
   /** The wrapper's deny reason hash, dropped when a shim line's decision won; a shim line alone keeps its own. */
@@ -225,6 +257,12 @@ const SHIM_STEPS: readonly string[] = ['translate', 'edit-missing', 'no-probity'
 const SHIM_WINS: readonly string[] = ['timeout', 'error', 'run'].map((step) => `${SHIM_PREFIX}${step}`)
 /** `by` values that name a step of Probity, the wrapper or the shim rather than a rule. */
 const STEP_PREFIX = /^probity(?:-claude|-kiro)?:/
+/** The tools whose `file` is a write: Claude Code's, which the Kiro shim's payloads use too. */
+const WRITE_TOOLS: readonly string[] = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit']
+/** The tool whose `writes` lists the files a shell command writes (the shell-write screen's paths). */
+const SHELL_TOOL = 'Bash'
+/** What the wrapper writes for a path outside every tree: no file to follow. */
+const OUTSIDE = '(outside)'
 
 type Json = Record<string, unknown>
 const isObject = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -264,7 +302,8 @@ type Split = 'policy' | 'infra' | null
 type StepIn = { failed: boolean; task: string; kind: unknown; split: Split; notes: string[]; ms: number }
 /** One judge call, filed under the rule at `under`; `task` is the task it names, if any. */
 type CallIn = { under: number; task: string | undefined; ms: number; label: string; unavailable: boolean; fallback: boolean; deadlineLimited: boolean; concurrent: boolean }
-type HookIn = { steps: StepIn[]; calls: CallIn[] }
+/** `cause`: the index of the step that denied, if the log names one (the last violation or error), else -1. */
+type HookIn = { steps: StepIn[]; calls: CallIn[]; cause: number }
 
 /** One rule result of a hook call, as the tables need it. */
 type RuleFacts = { task: string; failed: boolean; kind: unknown; split: Split; notes: string[]; judged: boolean; ms: number }
@@ -327,6 +366,16 @@ function readCalls({ steps, calls }: HookIn): HookFacts {
   return { rules, taskTimes, judgedTimes: [...judgedTimes.values()], together, unreached, named: calls.some(({ task }) => task !== undefined), unnamed: calls.some(({ task }) => task === undefined) }
 }
 
+/** How the task table would count the denying rule: a failed rule, one that asked no judge, or a judged deny by its split. */
+const denialKind = (rule: RuleFacts): DenialKind => (rule.failed ? 'ruleError' : !rule.judged ? 'noJudge' : (rule.split ?? 'unsplit'))
+
+function countDenial(rows: Map<string, DenialWeekRow>, week: string, task: string, kind: DenialKind) {
+  const key = `${week}\n${task}`
+  const each = rows.get(key) ?? rows.set(key, { week, task, denies: 0, noJudge: 0, policy: 0, infra: 0, ruleError: 0, unsplit: 0 }).get(key)!
+  each.denies++
+  each[kind]++
+}
+
 /** What is kept of one decision line for its call's record; see {@link DecisionCall}. */
 type LineRecord = Omit<DecisionCall, 'fromShim'> & { by?: string; bare?: true; cut?: true }
 /**
@@ -351,15 +400,140 @@ function settle({ wrapper, wrapperOutside, shim }: CallLines, outside: (at: numb
   if (wrapperOutside) return { outside: true }
   const done = (line: LineRecord, fromShim: boolean, alone: boolean, ignored: boolean): Settled => {
     const { by, bare: _bare, cut: _cut, ...call } = line
-    if (call.decision !== 'deny') delete call.rule
+    if (call.decision !== 'deny') {
+      delete call.rule
+      delete call.ruleTask
+      delete call.task
+      delete call.denial
+    }
     return { outside: false, call: { ...call, fromShim }, alone, ignored, by: fromShim ? by : undefined }
   }
   if (!wrapper) return outside(shim!.at) ? { outside: true } : done(shim!, true, true, false)
   const late = shim !== undefined && shim.by !== undefined && SHIM_WINS.includes(shim.by)
   if (!late) return done(wrapper, false, false, false)
   if (shim.decision !== 'timeout' && shim.decision !== 'error') return done(wrapper, false, false, true)
-  const { rule: _rule, reasonHash: _hash, class: _class, ...kept } = wrapper
+  const { rule: _rule, ruleTask: _ruleTask, task: _task, denial: _denial, reasonHash: _hash, class: _class, ...kept } = wrapper
   return done({ ...kept, decision: shim.decision, ...(shim.class !== undefined && { class: shim.class }), by: shim.by }, true, false, false)
+}
+
+type WriteKind = 'tool' | 'shell'
+type Outcome = Exclude<keyof NextWriteRow, 'task' | 'denials'>
+
+/**
+ * Whether a call is a write, and of which kind: a write tool with a
+ * `file` (a read tool's `file` is no write), or a shell command whose
+ * `writes` the shell-write screen found. A line keeps at most one
+ * `file` and five `writes`, each at most 512 UTF-16 units
+ * (`lineRecord`), so a call names at most six files.
+ */
+function writeKind(call: DecisionCall): WriteKind | null {
+  if (call.tool === SHELL_TOOL) return call.writes !== undefined && call.writes.length > 0 ? 'shell' : null
+  return call.tool !== undefined && WRITE_TOOLS.includes(call.tool) && call.file !== undefined ? 'tool' : null
+}
+/** The files a write of `kind` writes; a path outside every tree is no file to follow. */
+const writtenFiles = (call: DecisionCall, kind: WriteKind) => (kind === 'shell' ? call.writes! : [call.file!]).filter((path) => path !== OUTSIDE)
+/** The files a denial names: its `file` and each of its `writes`. */
+const deniedFiles = (call: DecisionCall) => [...(call.file === undefined ? [] : [call.file]), ...(call.writes ?? [])].filter((path) => path !== OUTSIDE)
+
+/** What the first later write to a denied file did; "the same rule" is the same task, however wrapped, as the rows are by task. */
+function outcomeOf(after: DecisionCall, denial: DecisionCall): Outcome {
+  if (after.decision === 'allow') return writeKind(after) === 'shell' ? 'allowedShell' : 'allowedWriteTool'
+  // `rule` and `ruleTask` are kept only for a rule's deny.
+  if (after.rule !== undefined) return after.ruleTask === denial.ruleTask ? 'sameRule' : 'otherRule'
+  return 'otherDecision'
+}
+
+const rowOf = <T>(map: Map<string, T>, key: string, make: () => T) => map.get(key) ?? map.set(key, make()).get(key)!
+const byCount = <T extends { task: string }>(count: (row: T) => number) => (a: T, b: T) => count(b) - count(a) || compare(a.task, b.task)
+const withRate = <T extends { judged: number; denied: number }>(row: T) => ({ ...row, rate: row.judged ? row.denied / row.judged : null })
+
+/**
+ * The figures that need each call's session and files, from the
+ * decision log's calls in time order (`all`), and the denials per week,
+ * which add these calls' denials to `denialRows`, a debug log's. A
+ * denial here is a call with a `rule`, which `settle` keeps only for a
+ * rule's deny, never for a step's or a shim line's decision. Each map
+ * holds at most a few entries per call, so memory follows the number of
+ * calls, and the work is one pass each way, whatever the lines hold.
+ */
+function decisionFigures(all: DecisionCall[], denialRows: Map<string, DenialWeekRow>) {
+  const weeks = new Map([...denialRows].map(([key, each]) => [key, { ...each }]))
+  const empty = (): JudgedWriteRow => ({ judged: 0, denied: 0, shimDecided: 0, rate: null })
+  const writes = { tool: empty(), shell: empty(), total: empty() }
+  const writeTasks = new Map<string, JudgedWriteTaskRow>()
+  const repeats = new Map<string, RepeatRow & { actors: Set<string> }>()
+  const seen = new Set<string>()
+  let unplacedRepeats = 0
+  for (const call of all) {
+    if (call.rule !== undefined) {
+      const task = call.task ?? OTHER
+      countDenial(weeks, isoWeek(call.at), task, call.denial ?? 'unsplit')
+      if (call.session === undefined || call.reasonHash === undefined) unplacedRepeats++
+      else {
+        // One actor: a missing agent is the root conversation. The rule is its task, however wrapped.
+        const actor = `${call.harness}\n${call.session}\n${call.agent ?? ''}`
+        const key = `${actor}\n${call.ruleTask}\n${call.reasonHash}`
+        const each = rowOf(repeats, task, () => ({ task, denials: 0, repeats: 0, sessions: 0, actors: new Set<string>() }))
+        each.denials++
+        if (seen.has(key)) {
+          each.repeats++
+          each.actors.add(actor)
+        } else seen.add(key)
+      }
+    }
+    const kind = writeKind(call)
+    if (kind === null || !call.judged) continue
+    const denied = call.decision === 'deny' && !call.fromShim
+    for (const each of [writes[kind], writes.total]) {
+      each.judged++
+      if (denied) each.denied++
+      if (call.fromShim) each.shimDecided++
+    }
+    for (const task of call.judgedTasks) {
+      const each = rowOf(writeTasks, task, () => ({ task, judged: 0, denied: 0, rate: null }))
+      each.judged++
+      if (denied && call.task === task) each.denied++
+    }
+  }
+
+  // From the last call back, so each file's entry holds the earliest write after the call being looked at.
+  const later = new Map<string, Map<string, number>>()
+  const next = new Map<string, NextWriteRow>()
+  let unplacedNext = 0
+  for (let i = all.length - 1; i >= 0; i--) {
+    const call = all[i]!
+    // The root session and the tree, any agent: a sub-agent's write follows its root's denial.
+    const place = call.session === undefined ? undefined : `${call.harness}\n${call.session}\n${call.tree ?? ''}`
+    if (call.rule !== undefined) {
+      const files = deniedFiles(call)
+      if (place === undefined || files.length === 0) unplacedNext++
+      else {
+        const known = later.get(place)
+        let first = Infinity
+        for (const file of files) first = Math.min(first, known?.get(file) ?? Infinity)
+        const task = call.task ?? OTHER
+        const each = rowOf(next, task, () => ({ task, denials: 0, allowedWriteTool: 0, allowedShell: 0, sameRule: 0, otherRule: 0, otherDecision: 0, none: 0 }))
+        each.denials++
+        each[first === Infinity ? 'none' : outcomeOf(all[first]!, call)]++
+      }
+    }
+    const kind = writeKind(call)
+    if (place === undefined || kind === null) continue
+    const files = rowOf(later, place, () => new Map<string, number>())
+    for (const file of writtenFiles(call, kind)) files.set(file, i)
+  }
+
+  return {
+    denialWeeks: [...weeks.values()].sort((a, b) => compare(a.week, b.week) || compare(a.task, b.task)),
+    judgedWrites: {
+      writeTool: withRate(writes.tool),
+      shellCommand: withRate(writes.shell),
+      total: withRate(writes.total),
+      tasks: [...writeTasks.values()].map(withRate).sort(byCount((each) => each.judged)),
+    },
+    repeatDenials: { tasks: [...repeats.values()].map(({ actors, ...each }) => ({ ...each, sessions: actors.size })).sort(byCount((each) => each.denials)), unplaced: unplacedRepeats },
+    nextWrites: { tasks: [...next.values()].sort(byCount((each) => each.denials)), unplaced: unplacedNext },
+  }
 }
 
 /**
@@ -383,6 +557,8 @@ export function judgeReport({ since, until, decisionLogOnly = false }: { since?:
   const weeks = new Map<string, WeekRow>()
   /** Denies with no judge call, per week and task: the week's column counts only the tasks the summary leaves out of `tasks`. */
   const weekDenies = new Map<string, Map<string, number>>()
+  /** Denials per week and task from debug entries; a decision line's are added when the summary settles its call. */
+  const denialRows = new Map<string, DenialWeekRow>()
   /**
    * The decision lines' hook calls by `id`. Memory grows with the number
    * of ids, a few kilobytes at most each, never with a line's size; a
@@ -474,7 +650,12 @@ export function judgeReport({ since, until, decisionLogOnly = false }: { since?:
         }
       })
     })
-    return { steps, calls }
+    // As `decision-line.ts` names the rule that denied: the last that failed or found a violation, unless the payload failed to parse.
+    let cause = -1
+    if (!trace.some((step) => isObject(step) && step.kind === 'parse-failed')) {
+      for (let i = steps.length - 1; i >= 0 && cause < 0; i--) if (steps[i]!.failed || steps[i]!.kind === 'violation') cause = i
+    }
+    return { steps, calls, cause }
   }
 
   /**
@@ -488,12 +669,14 @@ export function judgeReport({ since, until, decisionLogOnly = false }: { since?:
     const rules = (Array.isArray(line.rules) ? line.rules : []).filter(isObject)
     let cause = -1
     for (let i = rules.length - 1; i >= 0 && cause < 0; i--) if (rules[i]!.kind === 'violation' || rules[i]!.kind === 'error') cause = i
+    // The rule `by` names, when the line still holds its result.
+    if (cause >= 0 && !(typeof rules[cause]!.rule === 'string' && rules[cause]!.rule === line.by)) cause = -1
     const classSplit: Split = line.class === 'policy' ? 'policy' : line.class === 'infra' || line.class === 'judge-unavailable' ? 'infra' : null
     const steps = rules.map((rule, i): StepIn => ({
       failed: rule.kind === 'error',
       task: lineTaskName(rule.rule),
       kind: rule.kind === 'pass' || rule.kind === 'violation' ? rule.kind : undefined,
-      split: i === cause && typeof rule.rule === 'string' && rule.rule === line.by ? classSplit : null,
+      split: i === cause ? classSplit : null,
       notes: (Array.isArray(rule.notes) ? rule.notes : []).map((kind) => (typeof kind === 'string' ? kind : OTHER)),
       ms: lineMs(rule.ms),
     }))
@@ -510,7 +693,7 @@ export function judgeReport({ since, until, decisionLogOnly = false }: { since?:
         concurrent: call.together === true,
       })),
     )
-    return { steps, calls }
+    return { steps, calls, cause }
   }
 
   /** What a call's record keeps of one decision line, each value checked and bounded. */
@@ -525,7 +708,10 @@ export function judgeReport({ since, until, decisionLogOnly = false }: { since?:
     }
     if (by !== undefined) record.by = by
     if (line.class !== undefined) record.class = CLASSES.includes(line.class as string) ? (line.class as string) : OTHER
-    if (by !== undefined && !STEP_PREFIX.test(by)) record.rule = by
+    if (by !== undefined && !STEP_PREFIX.test(by)) {
+      record.rule = by
+      record.ruleTask = taskOf(by)
+    }
     if (typeof line.reasonHash === 'string' && REASON_HASH.test(line.reasonHash)) record.reasonHash = line.reasonHash
     if (typeof line.session === 'string' && SESSION.test(line.session)) record.session = line.session
     if (typeof line.agent === 'string' && SESSION.test(line.agent)) record.agent = line.agent
@@ -542,9 +728,11 @@ export function judgeReport({ since, until, decisionLogOnly = false }: { since?:
   /**
    * Fills the tables from one hook call; `denied` is null when the
    * decision is settled later, from its decision line. Returns the tasks
-   * of the rules that asked a judge.
+   * of the rules that asked a judge, and the denying rule's task and
+   * split when the log names that rule: a debug entry's denial is
+   * counted here, a decision line's once its decision is settled.
    */
-  function addHookCall(at: number, hook: HookIn, denied: boolean | null): string[] {
+  function addHookCall(at: number, hook: HookIn, denied: boolean | null): { judgedTasks: string[]; denial?: { task: string; kind: DenialKind } } {
     totals.hookCalls++
     from = Math.min(from, at)
     to = Math.max(to, at)
@@ -552,6 +740,9 @@ export function judgeReport({ since, until, decisionLogOnly = false }: { since?:
     if (denied) totals.deniedHookCalls++
 
     const facts = readCalls(hook)
+    const causeFacts = hook.cause >= 0 ? facts.rules[hook.cause] : undefined
+    const denial = causeFacts && { task: causeFacts.task, kind: denialKind(causeFacts) }
+    if (denied && denial) countDenial(denialRows, week.week, denial.task, denial.kind)
     for (const call of hook.calls) countCall(call, week)
     if (hook.calls.length) totals.judgedHookCalls++
     if (facts.together && facts.named) totals.taggedTogether++
@@ -612,15 +803,16 @@ export function judgeReport({ since, until, decisionLogOnly = false }: { since?:
     }
 
     const judgedTasks = [...new Set(facts.rules.filter((rule) => rule.judged).map((rule) => rule.task))]
+    const result = { judgedTasks, ...(denial && { denial }) }
     const times = facts.judgedTimes
-    if (times.length < 2) return judgedTasks
+    if (times.length < 2) return result
     const group = facts.together ? (together ??= multi(true)) : (serial ??= multi(false))
     group.hookCalls++
     group.judgeMs += sum(times)
     group.longestMs += Math.max(...times)
     group.byJudges[times.length] = (group.byJudges[times.length] ?? 0) + 1
     if (facts.together) group.waitedMs! += sum(hook.steps.map((step) => step.ms))
-    return judgedTasks
+    return result
   }
 
   const outside = (at: number) => (since !== undefined && at < since) || (until !== undefined && at >= until)
@@ -652,8 +844,12 @@ export function judgeReport({ since, until, decisionLogOnly = false }: { since?:
     if (record.bare) totals.bareLines++
     if (record.cut) totals.truncatedLines++
     lines.wrapper = record
-    const judgedTasks = addHookCall(at, record.bare ? { steps: [], calls: [] } : fromRules(line), null)
+    const { judgedTasks, denial } = addHookCall(at, record.bare ? { steps: [], calls: [], cause: -1 } : fromRules(line), null)
     if (judgedTasks.length) Object.assign(record, { judged: true, judgedTasks })
+    // The denying rule's task: from its result in the line, else from `by` alone, whose split is then not known.
+    if (record.rule !== undefined && record.decision === 'deny') {
+      Object.assign(record, denial ? { task: denial.task, denial: denial.kind } : { task: lineTaskName(record.rule), denial: 'unsplit' })
+    }
   }
 
   /** Each decision-log hook call in the period, its lines merged, in time order and, at one time, by id. */
@@ -832,6 +1028,7 @@ export function judgeReport({ since, until, decisionLogOnly = false }: { since?:
         multiJudge: { serial, together },
         judges: [...judges.values()].sort((a, b) => b.judgeMs - a.judgeMs).map(({ times, ...judge }) => ({ ...judge, p50Ms: quantile(times, 0.5), p90Ms: quantile(times, 0.9) })),
         weeks: [...allWeeks.values()].sort((a, b) => a.week.localeCompare(b.week)).map((week) => ({ ...week, noJudgeDenies: weekNoJudgeDenies(week.week) })),
+        ...decisionFigures([...calls()], denialRows),
       }
     },
   }
