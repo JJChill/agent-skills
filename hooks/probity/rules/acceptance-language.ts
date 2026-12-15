@@ -345,12 +345,11 @@ function buildPrompt(
 // domain-language test steps should never contain. Deliberately broad: a
 // false hit only sends the write to the AI validator.
 //
-// A word matches a listed word exactly or as its English plural (`apis`,
-// `queues`). `rest` takes no plural: REST has none, and "the balance
-// rests" is a verb. The stems match as the start of a word, because their
-// inflections are implementation words too (`clickable`, `mocked`,
-// `mockito`); no other listed word is a prefix, so `restore`, `capital`
-// and `apiary` pass.
+// A reading of the text ({@link mechanismWordIn}) matches a listed word
+// exactly or as its English plural (`apis`, `queues`). `rest` takes no
+// plural: REST has none, and "the balance rests" is a verb. `api`,
+// `rest`, `db` and `ui` match exactly only, so `apiary`, `restore`,
+// `dbl` and `suite` pass.
 const MECHANISM_WORDS = [
   'backend',
   'server',
@@ -374,14 +373,41 @@ const MECHANISM_WORDS = [
   'html',
   'payload',
   'ui',
+  'gui',
   'button',
+  'click',
   'css',
   'xpath',
   'selector',
   'cookie',
   'header',
+  'mock',
 ]
-const MECHANISM_STEMS = ['click', 'mock']
+// Listed words that also match as the start of a reading. The stems,
+// because their inflections are implementation words too (`clickable`,
+// `mocked`, `queued`, `serverless`); and words written joined to the
+// next one in lower case (`httpclient`, `urlencoded`), which almost no
+// English word starts with. `server` matches at the start only, so
+// `observer` passes.
+const MATCHES_AS_START = [
+  'click',
+  'mock',
+  'queue',
+  'server',
+  'http',
+  'json',
+  'xml',
+  'html',
+  'sql',
+  'grpc',
+  'graphql',
+  'webhook',
+  'websocket',
+  'xpath',
+  'url',
+]
+// Listed words that also match as the end of a reading (`mysql`, `onclick`).
+const MATCHES_AS_END = ['sql', 'click']
 const WITHOUT_PLURAL = new Set(['rest'])
 
 function plural(word: string): string {
@@ -397,106 +423,128 @@ const MECHANISM_FORMS = new Map(
   ),
 )
 const LONGEST_FORM = Math.max(...[...MECHANISM_FORMS.keys()].map((form) => form.length))
-const SHORTEST_FORM = Math.min(
-  ...[...MECHANISM_FORMS.keys(), ...MECHANISM_STEMS].map((form) => form.length),
-)
-const LONGEST_STEM = Math.max(...MECHANISM_STEMS.map((stem) => stem.length))
+const SHORTEST_FORM = Math.min(...[...MECHANISM_FORMS.keys()].map((form) => form.length))
+const LONGEST_END = Math.max(...MATCHES_AS_END.map((form) => form.length))
 
-const SEPARATOR = 0
-const UPPER = 1
-// Any other letter, or a combining mark, which stays inside its word.
-const LOWER = 2
-const DIGIT = 3
+// Only ASCII is read: no listed form holds another character, so every
+// other character ends a word, `中api` and `cafébutton` included.
+const isUpper = (code: number) => code >= 65 && code <= 90
+const isLower = (code: number) => code >= 97 && code <= 122
+const isLetter = (code: number) => isUpper(code) || isLower(code)
+const isDigit = (code: number) => code >= 48 && code <= 57
 
-function classOf(codePoint: number, char: string): number {
-  if (codePoint < 128) {
-    if (codePoint >= 97 && codePoint <= 122) return LOWER
-    if (codePoint >= 65 && codePoint <= 90) return UPPER
-    if (codePoint >= 48 && codePoint <= 57) return DIGIT
-    return SEPARATOR
-  }
-  if (/\p{Lu}/u.test(char)) return UPPER
-  if (/[\p{L}\p{M}]/u.test(char)) return LOWER
-  if (/\p{N}/u.test(char)) return DIGIT
-  return SEPARATOR
-}
-
-/** One class per UTF-16 unit; both halves of a surrogate pair share one. */
-function classify(text: string): Uint8Array {
-  const classes = new Uint8Array(text.length)
-  for (let i = 0; i < text.length; i++) {
-    const codePoint = text.codePointAt(i)!
-    if (codePoint > 0xffff) {
-      classes[i] = classes[i + 1] = classOf(codePoint, String.fromCodePoint(codePoint))
-      i++
-    } else {
-      classes[i] = classOf(codePoint, text[i]!)
-    }
-  }
-  return classes
-}
-
-/** The listed word or stem that text[start, end) is a form of, or null. */
+/** The listed word that the reading text[start, end) is a form of, or null. */
 function mechanismWord(text: string, start: number, end: number): string | null {
   const length = end - start
   if (length < SHORTEST_FORM) return null
-  const head = text.slice(start, start + LONGEST_STEM).toLowerCase()
-  const stem = MECHANISM_STEMS.find((candidate) => head.startsWith(candidate))
-  if (stem) return stem
-  if (length > LONGEST_FORM) return null
-  return MECHANISM_FORMS.get(text.slice(start, end).toLowerCase()) ?? null
+  // Bounded by the reading's end: a start is never read into the next part.
+  const head = text.slice(start, Math.min(end, start + LONGEST_FORM)).toLowerCase()
+  const word = length <= LONGEST_FORM ? MECHANISM_FORMS.get(head) : undefined
+  if (word) return word
+  const first = MATCHES_AS_START.find((form) => head.startsWith(form))
+  if (first) return first
+  const tail = text.slice(Math.max(start, end - LONGEST_END), end).toLowerCase()
+  return MATCHES_AS_END.find((form) => tail.endsWith(form)) ?? null
+}
+
+/** The first of two listed forms that a run of capitals joins (`RESTAPI`, `DBURL`), or null. */
+function joinedCapitals(text: string, start: number, end: number): string | null {
+  const length = end - start
+  if (length < 2 * SHORTEST_FORM || length > 2 * LONGEST_FORM) return null
+  const lower = text.slice(start, end).toLowerCase()
+  for (let cut = SHORTEST_FORM; cut <= length - SHORTEST_FORM; cut++) {
+    const word = MECHANISM_FORMS.get(lower.slice(0, cut))
+    if (word && MECHANISM_FORMS.has(lower.slice(cut))) return word
+  }
+  return null
+}
+
+// `rest` is also the everyday word ("the rest of the order", "at rest"):
+// it counts only in capitals, inside an identifier or as the tag `@rest`.
+function restNamesProtocol(text: string, start: number, end: number, runStart: number, runEnd: number): boolean {
+  if (text.slice(start, end) === 'REST') return true
+  if (start > runStart || end < runEnd) return true
+  if (runStart === 1 && runEnd === text.length && text[0] === '@') return true
+  return joinsWord(text, runStart - 1, -1) || joinsWord(text, runEnd, 1)
+}
+
+/** Whether text[at] joins the letters beside it to a word: a digit, or `_ - . /` before a letter or digit. */
+function joinsWord(text: string, at: number, step: number): boolean {
+  if (at < 0 || at >= text.length) return false
+  if (isDigit(text.charCodeAt(at))) return true
+  const next = text.charCodeAt(at + step)
+  return '_-./'.includes(text[at]!) && (isLetter(next) || isDigit(next))
 }
 
 /**
  * Whether `text` names an implementation mechanism, by the screen above.
- * The text is broken into words on every character that is not a letter
- * or digit, between letters and digits, and at case changes: `apiV2`,
- * `restEndpoint`, `api_v2` and `v2api` all hold `api`. Each letter run is
- * also read whole, so `gRPC` and `WebHook` match. A run of capitals
- * before lower-case letters is read three ways: without its last capital,
- * which starts the next word (`HTTP|Server`, `JSON|Payload`); on its own
- * (`REST` in `RESTful`); and with the lower-case letters (`APIs`, `URLs`).
- * Case does not matter. One pass over the text, with no backtracking.
+ * Words are runs of ASCII letters: every other character ends one,
+ * digits and non-ASCII letters included, so `api_v2`, `v2api` and
+ * `用户通过api查询订单` all hold `api`. A run is cut into cased parts at
+ * each capital after a lower-case letter (`rest|Endpoint`) and before the
+ * last capital of a run of capitals that lower case follows
+ * (`HTTP|Server`). Each part is read on its own; joined to the next part
+ * and the next two across case changes (`gRPC` in `gRPCClient`, `GraphQL`
+ * in `myGraphQL`); a run of capitals before lower case also on its own
+ * (`REST` in `RESTful`) and with the letters after it (`XPath`); and the
+ * whole run (`WeBhOoK`). A run of capitals that is two listed forms
+ * joined matches too (`RESTAPI`). Case does not matter. Linear in the
+ * text's length, with no backtracking.
  */
 export function namesMechanism(text: string): boolean {
   return mechanismWordIn(text) !== null
 }
 
-/** The first listed word or stem that `text` names ({@link namesMechanism}), or null. */
+/** The first listed word that `text` names ({@link namesMechanism}), or null. */
 export function mechanismWordIn(text: string): string | null {
-  const classes = classify(text)
-  const n = text.length
-  let i = 0
-  while (i < n) {
-    const kind = classes[i]!
-    if (kind !== UPPER && kind !== LOWER) {
+  for (let i = 0; i < text.length; ) {
+    if (!isLetter(text.charCodeAt(i))) {
       i++
       continue
     }
-    const runStart = i
-    let segments = 0
-    while (i < n && (classes[i] === UPPER || classes[i] === LOWER)) {
-      const upperStart = i
-      while (i < n && classes[i] === UPPER) i++
-      const upperEnd = i
-      while (i < n && classes[i] === LOWER) i++
-      const end = i
-      segments++
-      const word =
-        upperEnd - upperStart >= 2 && end > upperEnd
-          ? (mechanismWord(text, upperStart, upperEnd - 1) ??
-            mechanismWord(text, upperEnd - 1, end) ??
-            mechanismWord(text, upperStart, upperEnd) ??
-            mechanismWord(text, upperStart, end))
-          : mechanismWord(text, upperStart, end)
-      if (word) return word
-    }
-    if (segments > 1) {
-      const word = mechanismWord(text, runStart, i)
-      if (word) return word
-    }
+    const start = i
+    while (isLetter(text.charCodeAt(i))) i++
+    const word = runWord(text, start, i)
+    if (word) return word
   }
   return null
+}
+
+/** The first listed word that a reading of the letter run text[runStart, runEnd) names, or null. */
+function runWord(text: string, runStart: number, runEnd: number): string | null {
+  // Where each cased part starts, and whether it starts inside a run of capitals.
+  const starts = [runStart]
+  const splits = [false]
+  for (let i = runStart + 1; i < runEnd; i++) {
+    if (!isUpper(text.charCodeAt(i))) continue
+    if (!isUpper(text.charCodeAt(i - 1))) {
+      starts.push(i)
+      splits.push(false)
+    } else if (i + 1 < runEnd && isLower(text.charCodeAt(i + 1))) {
+      starts.push(i)
+      splits.push(true)
+    }
+  }
+  starts.push(runEnd)
+  const parts = starts.length - 1
+  const read = (start: number, end: number, capitals = false): string | null => {
+    const word = mechanismWord(text, start, end)
+    if (word === 'rest' && !restNamesProtocol(text, start, end, runStart, runEnd)) return null
+    return word ?? (capitals ? joinedCapitals(text, start, end) : null)
+  }
+  for (let k = 0; k < parts; k++) {
+    const start = starts[k]!
+    const end = starts[k + 1]!
+    let word = read(start, end, isUpper(text.charCodeAt(end - 1)))
+    // A run of capitals before lower case: on its own, and with the lower case.
+    if (!word && splits[k + 1]) word = read(start, end + 1, true) ?? read(start, starts[k + 2]!)
+    // Adjacent parts, joined across case changes only.
+    for (let j = k + 1; !word && j <= k + 2 && j < parts && !splits[j] && starts[j + 1]! - start <= LONGEST_FORM; j++) {
+      word = read(start, starts[j + 1]!)
+    }
+    if (word) return word
+  }
+  return parts > 1 ? read(runStart, runEnd) : null
 }
 const KOTLIN_CALL_KEYWORDS = new Set([
   'fun',
@@ -532,8 +580,8 @@ function declaredNames(content: string, out: Set<string>): void {
  * block):
  *   1. the write must add exactly one `@Test`;
  *   2. no added line may name a mechanism ({@link namesMechanism}:
- *      api, server, database, click, ... in any joined, plural or
- *      camel-case form; the screen errs broad);
+ *      api, server, database, click, ... in joined, plural and
+ *      camel-case forms; the screen errs broad);
  *   3. every identifier the added lines call must already be declared
  *      in this file or a sibling `.kt` file in the same directory —
  *      a brand-new DSL step name is exactly what the validator should
