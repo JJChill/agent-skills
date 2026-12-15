@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { accessSync, appendFileSync, constants, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { accessSync, appendFileSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, statSync, unlinkSync, writeSync, type Stats } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
@@ -247,8 +248,8 @@ export function kiroJudge(options: KiroJudgeOptions = {}): NamedJudge {
       const concurrent = inConcurrentJudges()
       const meta = (extra: { deadlineLimited?: true } = {}) => ({ judge: 'kiro', model, effort, durationMs: Date.now() - started, ...(task && { task }), ...(concurrent && { concurrent }), ...extra })
       try {
-        if (agent === KIRO_JUDGE_AGENT) writeJudgeAgent(cwd)
-        else mkdirSync(cwd, { recursive: true, mode: PRIVATE_DIR })
+        const problem = agent === KIRO_JUDGE_AGENT ? prepareJudgeAgent(cwd) : checkedDirectory(cwd, [])
+        if (problem) return unavailable(`${problem} (${cwd})`, meta())
       } catch (error) {
         return unavailable(`cannot prepare its working directory ${cwd}: ${message(error)}`, meta())
       }
@@ -289,30 +290,192 @@ export function kiroJudge(options: KiroJudgeOptions = {}): NamedJudge {
   }
 }
 
-function writeJudgeAgent(cwd: string): void {
-  const dir = join(cwd, '.kiro', 'agents')
-  const file = join(dir, `${KIRO_JUDGE_AGENT}.json`)
-  let current: string | undefined
-  try {
-    current = readFileSync(file, 'utf8')
-  } catch {
-    current = undefined
-  }
-  if (current === KIRO_JUDGE_AGENT_CONFIG) return
-  mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR })
-  // Renamed into place, so a kiro-cli another process starts never reads it half written.
-  writeRenamed(file, KIRO_JUDGE_AGENT_CONFIG)
+// #307: a process running as this user (a background job an agent with
+// a free-form shell started) can write in the judge's directory. Nothing
+// it plants there may be written through, become the judge's prompt, or
+// make a call wait.
+
+/**
+ * What is wrong with a directory for user `uid`, or null when it is
+ * fine. The same checks and words as `directoryProblem` in
+ * `scripts/decision-log.mjs`, which this module cannot import.
+ */
+function directoryProblem(stats: Stats, uid: number): string | null {
+  if (!stats.isDirectory()) return 'not a directory'
+  if (stats.uid !== uid) return 'owner'
+  if (stats.mode & 0o022) return 'writable by others'
+  return null
 }
 
-/** Writes `file` through a scratch file renamed over it, and leaves no scratch file when that fails. */
-function writeRenamed(file: string, content: string): void {
-  const scratch = `${file}.${process.pid}`
+/** What is wrong with an opened file for user `uid`, or null; as `fileProblem` in `scripts/decision-log.mjs`. */
+function fileProblem(stats: Stats, uid: number): string | null {
+  if (!stats.isFile()) return 'not a regular file'
+  if (stats.uid !== uid) return 'owner'
+  if (stats.nlink !== 1) return 'links'
+  if (stats.mode & 0o077) return 'open to others'
+  return null
+}
+
+/** Flags from their names; a name the platform lacks (`O_NOFOLLOW` and `O_NONBLOCK` on Windows) adds nothing. */
+function openFlags(names: string[]): number {
+  const known = constants as unknown as Record<string, number | undefined>
+  return names.reduce((flags, name) => flags | (known[name] ?? 0), 0)
+}
+
+/** A scratch file: created here or not at all, never through a symlink. */
+const CREATE_FLAGS = openFlags(['O_WRONLY', 'O_CREAT', 'O_EXCL', 'O_NOFOLLOW'])
+/** A read: never through a final symlink, and never waiting for a named pipe's writer. */
+const READ_FLAGS = openFlags(['O_RDONLY', 'O_NOFOLLOW', 'O_NONBLOCK'])
+/** The longest `judge-chain.json` that is read; a longer one is ignored. */
+const JUDGE_CHAIN_STATE_LIMIT = 64 * 1024
+const SCRATCH_TRIES = 3
+
+/**
+ * Makes `cwd` and each of `levels` below it where missing (mode 0700),
+ * and checks each as the decision log checks its own directory: a real
+ * directory (not a symlink) of this user's that no one else can write.
+ * Returns why one fails, in fixed words, or null. Throws on a file
+ * system error. On a host with no user ids (Windows) the directories
+ * are only made, as before #307.
+ */
+function checkedDirectory(cwd: string, levels: string[]): string | null {
+  mkdirSync(cwd, { recursive: true, mode: PRIVATE_DIR })
+  const uid = process.getuid?.()
+  if (uid === undefined) {
+    if (levels.length) mkdirSync(join(cwd, ...levels), { recursive: true, mode: PRIVATE_DIR })
+    return null
+  }
+  let path = cwd
+  let problem = directoryProblem(lstatSync(path), uid)
+  if (problem) return `judge directory: ${problem}`
+  for (const [index, level] of levels.entries()) {
+    path = join(path, level)
+    try {
+      mkdirSync(path, { mode: PRIVATE_DIR })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    }
+    problem = directoryProblem(lstatSync(path), uid)
+    if (problem) return `judge directory ${levels.slice(0, index + 1).join('/')}: ${problem}`
+  }
+  return null
+}
+
+/**
+ * Leaves the judge agent file in place for kiro-cli, or says why it
+ * can't: the directories are checked, a file that passes
+ * {@link agentFileProblem} is used as it is, and anything else at its
+ * name is replaced, then checked again.
+ */
+function prepareJudgeAgent(cwd: string): string | null {
+  const directory = checkedDirectory(cwd, ['.kiro', 'agents'])
+  if (directory) return directory
+  const file = join(cwd, '.kiro', 'agents', `${KIRO_JUDGE_AGENT}.json`)
+  if (agentFileProblem(file) === null) return null
+  // Renamed into place, so a kiro-cli another process starts never reads it half written.
+  writeRenamed(file, KIRO_JUDGE_AGENT_CONFIG)
+  const problem = agentFileProblem(file)
+  return problem && `agent file: ${problem}`
+}
+
+/**
+ * Why the agent file at `file` is not the one kiro-cli should read, or
+ * null: it must be a regular file of this user's with one link, open to
+ * no one else, holding exactly the judge agent's text. The type, owner,
+ * links and mode come from `fstat` on the descriptor the text is then
+ * read through, so nothing can swap in between. kiro-cli opens the file
+ * again by name; a process of this user's can still change it after
+ * this check, which nothing here can stop.
+ */
+function agentFileProblem(file: string): string | null {
+  const read = readChecked(file, process.getuid?.(), Buffer.byteLength(KIRO_JUDGE_AGENT_CONFIG))
+  if ('problem' in read) return read.problem
+  return read.text === KIRO_JUDGE_AGENT_CONFIG ? null : 'content differs'
+}
+
+/**
+ * The text of `file`, opened with {@link READ_FLAGS}, when it is at most
+ * `limit` bytes and passes {@link fileProblem} for `uid` (with `uid`
+ * undefined, only that it is a regular file); otherwise why not, in
+ * fixed words that never hold its text. Never throws.
+ */
+function readChecked(file: string, uid: number | undefined, limit: number): { text: string } | { problem: string } {
+  let fd: number | undefined
   try {
-    writeFileSync(scratch, content)
-    renameSync(scratch, file)
+    fd = openSync(file, READ_FLAGS)
+    const stats = fstatSync(fd)
+    const problem = uid === undefined ? (stats.isFile() ? null : 'not a regular file') : fileProblem(stats, uid)
+    if (problem) return { problem }
+    if (stats.size > limit) return { problem: 'too large' }
+    // One byte more than the limit, so a file that grew since fstat is still caught.
+    const buffer = Buffer.alloc(limit + 1)
+    let length = 0
+    for (let n; length < buffer.length && (n = readSync(fd, buffer, length, buffer.length - length, length)) > 0; ) length += n
+    if (length > limit) return { problem: 'too large' }
+    return { text: buffer.toString('utf8', 0, length) }
   } catch (error) {
-    rmSync(scratch, { force: true })
-    throw error
+    return { problem: failure(error) }
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+  }
+}
+
+/** A thrown error as a fixed string: the call and the error code, never the message, which names the path. */
+function failure(error: unknown): string {
+  const { syscall, code } = (error ?? {}) as { syscall?: unknown; code?: unknown }
+  const call = typeof syscall === 'string' && /^[a-z]+$/.test(syscall) ? syscall : 'call'
+  return typeof code === 'string' && /^E[A-Z0-9]+$/.test(code) ? `${call} failed: ${code}` : 'error'
+}
+
+/**
+ * Writes `file` through a scratch file renamed over it. The scratch file
+ * has a name no other process can guess (`<file>.<pid>.<16 hex digits>`)
+ * and is created by this call or not at all, never through a symlink, so
+ * nothing planted there is written to; a name already taken is passed
+ * over for another. On failure the scratch file is removed, and only if
+ * it is still the one this call created.
+ */
+function writeRenamed(file: string, content: string): void {
+  for (let tries = 1; ; tries++) {
+    const scratch = `${file}.${process.pid}.${randomBytes(8).toString('hex')}`
+    let fd: number | undefined
+    try {
+      fd = openSync(scratch, CREATE_FLAGS, 0o600)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST' && tries < SCRATCH_TRIES) continue
+      throw error
+    }
+    let created: Stats | undefined
+    try {
+      created = fstatSync(fd)
+      const buffer = Buffer.from(content)
+      for (let at = 0; at < buffer.length; ) at += writeSync(fd, buffer, at, buffer.length - at)
+      closeSync(fd)
+      fd = undefined
+      renameSync(scratch, file)
+      return
+    } catch (error) {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd)
+        } catch {}
+      }
+      removeIfCreated(scratch, created)
+      throw error
+    }
+  }
+}
+
+function removeIfCreated(path: string, created: Stats | undefined): void {
+  try {
+    const now = lstatSync(path)
+    if (created && now.dev === created.dev && now.ino === created.ino) unlinkSync(path)
+  } catch {
+    // Gone already.
   }
 }
 
@@ -667,13 +830,30 @@ export type JudgeChainOptions = {
 
 type UnavailableUntil = Record<string, number>
 
+/**
+ * The skips in `file`. The file is advisory (#307): a process of this
+ * user's that rewrites it can make the chain skip a judge, which moves a
+ * call to the next judge and never skips judging, since the last judge
+ * is always asked. So it is read only when it is a regular file, not
+ * through a symlink, without waiting on a named pipe, and at most
+ * {@link JUDGE_CHAIN_STATE_LIMIT} bytes; anything else, and any entry
+ * that is not a finite number, is ignored. Never throws.
+ */
 function readUnavailable(file: string): UnavailableUntil {
+  const state = Object.create(null) as UnavailableUntil
+  const read = readChecked(file, undefined, JUDGE_CHAIN_STATE_LIMIT)
+  if (!('text' in read)) return state
+  let parsed: unknown
   try {
-    const parsed: unknown = JSON.parse(readFileSync(file, 'utf8'))
-    return parsed && typeof parsed === 'object' ? (parsed as UnavailableUntil) : {}
+    parsed = JSON.parse(read.text)
   } catch {
-    return {}
+    return state
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return state
+  for (const [name, until] of Object.entries(parsed)) {
+    if (typeof until === 'number' && Number.isFinite(until)) state[name] = until
+  }
+  return state
 }
 
 /** Records or clears `name`; a state file that can't be written only loses the memory. */
