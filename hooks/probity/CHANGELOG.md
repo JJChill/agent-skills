@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+**The acceptance-language fast paths screen joined, plural and camel-case implementation words** ([#297](https://github.com/JJChill/agent-skills/issues/297)). Before passing a write without the judge, the single-`@Test` Kotlin fast path and the no-wording-change pass check the text the write adds for implementation words. The check matched whole words only, so `@api_v2`, `@apiV2`, `@APIs`, `@headers`, `@clickable` and `@mocked` went through unjudged, as did `@REST`, `@db`, `@grpc` and `@webhook`, which were not on the list.
+
+- **Before:** a regular expression matched each listed word between word boundaries, where `_` and a following letter count as part of the word.
+- **Now:** `namesMechanism` (from `rules/acceptance-language`) splits the text into words on anything that is not a letter or digit, between letters and digits, and at case changes (`HTTP|Server`, `api|V|2`), and also reads each joined word whole (`gRPC`, `WebHook`). A word matches a listed word exactly or as its English plural (`apis`, `queues`); `click` and `mock` also match as the start of a word (`clickable`, `mockito`). No other listed word is a prefix, so `restore`, `interest`, `capital` and `apiary` still pass, and `rest` takes no plural, so "the balance rests" passes too. The list gains `rest`, `db`, `grpc`, `graphql`, `webhook`, `websocket`, `html` and `ui`. Case does not matter. A hit only sends the write to the judge, as before.
+- **Migration:** none needed. Expect a few more judged writes where tests use these words, "the rest of" among them.
+
 **`kiroJudge` takes a `now` clock** ([#308](https://github.com/JJChill/agent-skills/issues/308)). The time left before `PROBITY_HOOK_DEADLINE_MS` is read from it, so a test can give a fixed clock and expect an exact run timeout.
 
 - **Before:** the time left was read from `Date.now()` only.
