@@ -281,6 +281,75 @@ commands already point at the scripts you copied in step 2.
 
 ---
 
+## The session transcript
+
+On each call the shim makes a private directory with `mktemp -d`
+(`$TMPDIR/probity-kiro-transcript.XXXXXX`, mode 700). The helper creates
+`transcript.jsonl` in it with one exclusive open and writes the transduced
+session through that descriptor, so nothing another process puts at the
+name is opened, followed or waited on. Probity reads the file by its path,
+and the shim removes it and the directory when the hook ends. It removes
+the file only if it is still the one it created and the directory only if
+it is empty, and never follows a symlink at the directory's name.
+
+The helper opens the session file without blocking and uses it only when
+it is a regular file, as the old shim's `[ -f ]` check did: a named pipe,
+a device or a directory there gives no transcript, at once. A session line
+over 16 MiB is skipped as malformed, so the step never holds more than that
+of one line. So is a line the helper can't read (nested too deeply, or a
+field of an unexpected type): it is left out, and the lines around it are
+kept. The transcript is not cut: it holds the whole transduced session, as
+before. A long session is handled as before too: with `probity-claude`,
+Probity is given the newest 32 MiB of whole lines, and with the bare
+`probity` bin a transcript over 100 MiB is refused with the "start a new
+session" block.
+
+The shim blocks the call, before Probity runs, when:
+
+- **the directory** is a symlink, not a directory, belongs to another
+  user, or can be opened by anyone else;
+- **something is already at the file's name** (a named pipe, a symlink,
+  a hard link to another file);
+- **the file or the directory was replaced** while the transcript was
+  written, since Probity would then read something else. A change to the
+  file's contents after the write, through the same file, is not
+  detected;
+- **the write failed once the file existed**, for example on a full temp
+  volume;
+- **the step is still running 10 s after the hook started**, for example
+  because something holds the session file. Probity's deadline (55 s by
+  default) is counted from the same start, so the block still lands well
+  inside kiro-cli 3.x's 60 s. On a long session the deadline is what
+  bounds the step: it took about 2.2 s on a 50 MB session on a loaded
+  machine, so a session over roughly 200 MB can pass 10 s, which blocks
+  the call with this reason;
+- **the step ended any other way**: killed by a signal, a `python3` that
+  can't be run, or an older `probity-kiro-translate.py` beside the shim
+  that has no transcript step (run `/probity-update`).
+
+The agent sees one line on stderr that says which of these happened. The
+line names neither the call's input nor a path. The decision log records
+the block with `by` `probity-kiro:transcript`. Only another process
+changing the shim's temp files or holding the session file, a write error
+on the temp volume or the step dying without a result, a session too large
+to transduce in 10 s, a signal, a `python3` that can't be run, or
+mismatched helper files causes these blocks; a session line the helper
+can't read is skipped, not blocked on. The racing processes are the same
+ones that [the shim's old log](#the-shims-old-log) section describes.
+
+A `SIGHUP`, `SIGINT` or `SIGTERM` to the shim blocks the call too: the
+shim exits 2 once the step it is running returns, and the clean-up runs
+then. The clean-up ignores those signals, so one that arrives during it
+can't turn a block into another exit, which Kiro would treat as a warning
+and let the call through. A signal to the transcript step alone stops its
+child, and the shim blocks on the step's exit.
+
+No session file, or one that can't be opened or is not a regular file,
+gives no transcript, as before. Probity then judges the call without
+history (see [Limitations](#limitations) for what each rule does then).
+
+---
+
 ## The shim's old log
 
 `PROBITY_KIRO_LOG` is deprecated. The
@@ -396,11 +465,16 @@ the shim.
 
 - **History rules need a session transcript.** When the shim finds no session
   file (no `session_id` in the event or `KIRO_SESSION_ID`, or the file is
-  missing), it omits `transcript_path`, and Probity's
-  history-based rules (green-gate, TDD) fail *open* — exactly as Probity does
-  for Claude Code without a transcript. The deterministic rules (sleeps,
-  UI-mechanics location, spec-backed test, glossary/parity gates) are
-  unaffected.
+  missing, can't be opened or is not a regular file), it omits
+  `transcript_path`, and Probity's history-based rules see no history,
+  exactly as Probity does for Claude Code without a transcript. The commit
+  green-gate and the characterization check then block (they find no run
+  to allow the call with). The extraction check falls back to the TDD
+  judge. The TDD judge is asked without the session, so its refactor-phase
+  check, which needs the previous green step, cannot fire, and whether it
+  reads an empty session as "no failing test yet" is up to the model. The
+  deterministic rules (sleeps, UI-mechanics location, spec-backed test,
+  glossary/parity gates) are unaffected.
 - **Tool-name coverage is scoped to the mutating tools.** The `write` and
   `shell` matchers gate every write and shell tool on both versions. MCP
   tools and other built-ins are allowed. Widen the matchers if
