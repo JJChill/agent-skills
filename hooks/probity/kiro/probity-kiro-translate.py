@@ -628,6 +628,13 @@ LOG_WRITE_LIMIT_S = 0.5
 # message, and anything able to replace the status file chooses it, so an
 # event with any other name is dropped (#268).
 JUDGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/+-]{0,99}|judge [0-9]{1,4}")
+# The names the timeout reason shows: the forms rules/kiro-judge.ts writes
+# ("kiro", "claude", "claude:<model>" and judgeChain's "judge <n>"). A
+# model name is free text in the config, so it is held to the characters
+# of a model id. Any other name, a judgeChain name chosen in the config
+# included, is shown as "unknown": anything able to write the status file
+# chooses it, and the reason reaches the model.
+SHOWN_JUDGE = re.compile(r"kiro|claude|claude:[A-Za-z0-9][A-Za-z0-9._@\[\]-]{0,63}|judge [0-9]{1,4}")
 # How much of the log path a notice shows.
 SHOWN_PATH_LIMIT = 300
 
@@ -723,9 +730,10 @@ def read_events(path, limit=STATUS_READ_LIMIT):
 def read_status_events(fd, limit=STATUS_READ_LIMIT):
     """The judge events Probity appended to $PROBITY_JUDGE_STATUS, read
     through the descriptor the run step created the file with (#316).
-    Nothing put at the path is opened: a file renamed over it, a symlink or
-    a named pipe. Events Probity wrote after such a swap went to the new
-    file, so they are lost. Probity, or anything it started, can still
+    The shim opens nothing put at the path: a file renamed over it, a
+    symlink or a named pipe. Probity's own append still opens the path by
+    name. Events Probity wrote after such a swap went to the new file, so
+    they are lost. Probity, or anything it started, can still
     grow the real file, so at most `limit` bytes are read, within 0.5 s."""
     try:
         return _bounded(STATUS_READ_LIMIT_S, _read_status_fd, fd, limit)
@@ -751,11 +759,13 @@ def timeout_message(seconds, events, started, now, log_path=None):
     answers = [e for e in events if e.get("event") == "answer"]
     if pending:
         event = max(pending, key=lambda e: e["at"])
-        parts.append(f"It was waiting on the {event['judge']} judge, asked {into(event)} s into the call "
+        waiting = f"the {event['judge']} judge" if SHOWN_JUDGE.fullmatch(event["judge"]) else "an unknown judge"
+        parts.append(f"It was waiting on {waiting}, asked {into(event)} s into the call "
                      f"({max(0, round(now - event['at'] / 1000))} s before the block).")
     elif answers:
         event = answers[-1]
-        parts.append(f"Its last judge ({event['judge']}) answered {into(event)} s into the call; "
+        last = event["judge"] if SHOWN_JUDGE.fullmatch(event["judge"]) else "unknown"
+        parts.append(f"Its last judge ({last}) answered {into(event)} s into the call; "
                      "the rest went to Probity's rules.")
     else:
         parts.append("No kiroJudge or claudeJudge had been asked yet: the time went to Probity's "
