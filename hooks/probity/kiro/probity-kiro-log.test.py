@@ -528,9 +528,9 @@ with tempfile.TemporaryDirectory() as tmp:
 
     # A large regular file renamed over the status file while Probity runs
     # was read to its end after the deadline: 4 MB of lines that are not
-    # JSON took about 4 s. The read now stops at a byte cap and a timer.
-    # An on-access file scanner can hold the open of a large file just renamed into place for seconds, which the
-    # shim's timer cannot cut short, so the file is kept just over the cap; the product side is tracked separately.
+    # JSON took about 4 s. The run step now reads through the descriptor
+    # it created the file with (#316), so the file renamed in is never
+    # opened: none of its events is reported, on either path.
     def swapping_stub(name, prepared, then):
         path = base / name
         path.write_text("import os, sys, time\nsys.stdin.read()\n"
@@ -539,30 +539,27 @@ with tempfile.TemporaryDirectory() as tmp:
 
     def junk_status(name):
         path = base / name
-        path.write_bytes(b"\n" * (translate.STATUS_READ_LIMIT + 1))
+        line = (json.dumps({"judge": "swapped", "event": "ask", "at": 1000}) + "\n").encode()
+        path.write_bytes(line * (translate.STATUS_READ_LIMIT // len(line) + 2))
         return path
+
+    def logged_judges():
+        try:
+            return [e.get("judge") for e in json.loads((log_dir / "shim-log.jsonl").read_text().splitlines()[-1])["judges"]]
+        except (OSError, ValueError, KeyError, IndexError):
+            return None
 
     quick = swapping_stub("swap-deny.py", junk_status("junk-1.jsonl"),
                           f"{ANSWER}sys.stdout.write({json.dumps(json.dumps(DENY))})\n")
     result = run_step(log_dir / "shim-log.jsonl", quick)
-    check("a file over the status read's cap swapped in at the status file: the deny comes back within 2 s of Probity's answer",
-          denied_in_time(result, 2), result[:2] + (result[3], result[4]))
+    check("a file over the status read's cap swapped in at the status file is never opened: the deny comes back "
+          "and none of its events is reported", denied(result) and logged_judges() == [], (result[:2], logged_judges()))
     slow = swapping_stub("swap-sleep.py", junk_status("junk-2.jsonl"), "time.sleep(60)\n")
-    # The deadline is 5 s out, so the stand-in has swapped the file in by
-    # then. What is timed is the step after it stopped Probity, from the
-    # `endMs` of its log record: the stop itself, which a busy machine
-    # stretches, is not what the check is about (#308).
-    hook_started = time.time()
-    result = run_step(log_dir / "shim-log.jsonl", slow, deadline=5, hook_started=hook_started)
-    ended = time.time()
-    try:
-        stopped_at = hook_started + json.loads((log_dir / "shim-log.jsonl").read_text().splitlines()[-1])["endMs"] / 1000
-    except (OSError, ValueError, KeyError, IndexError):
-        stopped_at = None
-    after_stop = None if stopped_at is None else ended - stopped_at
-    check("...and on the timeout path, a file over the status read's cap swapped in: the block comes back within 2.5 s of Probity being stopped",
-          after_stop is not None and after_stop < 2.5 and result[1] == 124 and "took longer than 5s" in result[2],
-          result[:2] + (result[3], after_stop))
+    # The deadline is 5 s out, so the stand-in has swapped the file in by then.
+    result = run_step(log_dir / "shim-log.jsonl", slow, deadline=5)
+    check("...and on the timeout path, the block comes back and none of the swapped file's events is reported",
+          result[1] == 124 and "took longer than 5s" in result[2] and logged_judges() == [],
+          (result[:2], logged_judges()))
 
     event_line = json.dumps({"judge": "kiro", "event": "answer", "at": 1000}) + "\n"
     many = base / "status-many.jsonl"
