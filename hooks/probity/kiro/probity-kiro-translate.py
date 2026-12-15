@@ -32,10 +32,12 @@ piped payload on stdin, silently producing empty output = allow):
           private `mktemp -d` directory (#306). The file is created with
           O_CREAT | O_EXCL and written through that descriptor, in a
           forked child the step stops 10 s after the hook's start. Exit 0
-          written, 1 none (no session file, or the transducer failed), 3
-          refused and 124 too slow; the shim blocks on 3 and 124, with the
-          reason this step writes to stderr. Stdout holds the file's
-          identity, for:
+          written, 1 none (no session file, one that can't be opened or is
+          not a regular file, or a transducer without write_private), 3
+          refused or failed once started, 124 too slow, and 128 + the
+          signal when a signal stops the step (its child is stopped too);
+          the shim blocks on every exit but 0 and 1, with the reason this
+          step writes to stderr. Stdout holds the file's identity, for:
 
   transcript-clean DIR [IDENTITY]
           Remove the file `transcript` created, if it is still that file,
@@ -375,6 +377,9 @@ def cmd_transcript_path():
 TRANSCRIPT_LIMIT_S = 10
 TRANSCRIPT_WRITTEN, TRANSCRIPT_NONE, TRANSCRIPT_REFUSED, TRANSCRIPT_OVERRUN = 0, 1, 3, 124
 IDENTITY = re.compile(r"[0-9]{1,20}:[0-9]{1,20}")
+# The signals that stop the transcript step; its parent stops its child
+# on each (#306).
+STOPPING = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 
 
 def _transducer():
@@ -391,75 +396,140 @@ def _transducer():
         return None
 
 
+def _problem(error):
+    """A short name for `error`, with no path: its errno name, or its type."""
+    if isinstance(error, OSError) and error.errno:
+        return errno.errorcode.get(error.errno, "OSError")
+    return type(error).__name__
+
+
+def _stop_child(pid):
+    """SIGKILL to the transcript step's child; reaped when it has already
+    ended, never waited for, since a child in an uninterruptible wait can't
+    hold the hook."""
+    try:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, os.WNOHANG)
+    except OSError:
+        pass
+
+
+def _transcribe_child(directory, source, module, read_fd, write_fd):
+    """The forked child: runs module.write_private and exits 0 (written),
+    1 (no transcript: NoSource before the file exists) or 3, after
+    writing `refused <why>` or `failed <why>` to the parent. Anything that
+    goes wrong once the file exists is `failed`, so the call is blocked
+    instead of judged without the history it was to have (#306)."""
+    code = TRANSCRIPT_REFUSED
+    try:
+        for signum in STOPPING:
+            signal.signal(signum, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, STOPPING)
+        os.close(read_fd)
+        # The child holds none of the hook's output, so a child stalled
+        # past the deadline can't hold the verdict.
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        reported = []
+
+        def report(ident):
+            os.write(write_fd, f"{ident}\n".encode())
+            reported.append(ident)
+
+        def say(kind, why):
+            os.write(write_fd, f"{kind} {str(why)[:200]}\n".encode("utf-8", "replace"))
+        try:
+            module.write_private(directory, source, report)
+            code = TRANSCRIPT_WRITTEN
+        except module.Refused as refused:
+            say("refused", refused)
+        except BaseException as error:
+            if isinstance(error, getattr(module, "NoSource", ())) and not reported:
+                code = TRANSCRIPT_NONE
+            else:
+                say("failed", _problem(error))
+    except BaseException:
+        pass
+    finally:
+        os._exit(code)
+
+
 def _transcribe(directory, source, module, ends):
     """Runs module.write_private in a forked child, and waits for it until
     `ends` (epoch seconds). Each identity the child reports is written to
     stdout at once, so the shim can remove the file even when this step is
-    stopped. Returns (exit code, refusal or None)."""
+    stopped. Past `ends`, or on SIGTERM, SIGHUP or SIGINT to this step, the
+    child is killed; a signal then raises _Signalled. The child stays in
+    the hook's process group, so a signal the host sends the group reaches
+    it as well. Returns (exit code, "refused" or "failed" or None, why)."""
     for stream in (sys.stdout, sys.stderr):
         stream.flush()
+    child = []
+
+    def stop(signum, frame):
+        if child:
+            _stop_child(child[0])
+        raise _Signalled(signum)
     read_fd, write_fd = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        code = TRANSCRIPT_NONE
-        try:
-            os.close(read_fd)
-            # The child holds none of the hook's output, so a child stalled
-            # past the deadline can't hold the verdict.
-            null = os.open(os.devnull, os.O_RDWR)
-            for fd in (0, 1, 2):
-                os.dup2(null, fd)
-            try:
-                module.write_private(directory, source, lambda ident: os.write(write_fd, f"{ident}\n".encode()))
-                code = TRANSCRIPT_WRITTEN
-            except module.Refused as refused:
-                os.write(write_fd, f"refused {str(refused)[:200]}\n".encode("utf-8", "replace"))
-                code = TRANSCRIPT_REFUSED
-        except BaseException:
-            pass
-        finally:
-            os._exit(code)
-    os.close(write_fd)
-    refusal, pending, ended = None, b"", False
+    previous = {}
+    # The signals wait until the child's pid is known, so the handler can
+    # always stop it.
+    signal.pthread_sigmask(signal.SIG_BLOCK, STOPPING)
     try:
-        while not ended:
-            left = ends - time.time()
-            if left <= 0 or not select.select([read_fd], [], [], left)[0]:
-                break
-            chunk = os.read(read_fd, 4096)
-            ended = not chunk
-            pending += chunk
-            *lines, pending = pending.split(b"\n")
-            for line in lines:
-                text = line.decode("utf-8", "replace")
-                if IDENTITY.fullmatch(text):
-                    sys.stdout.write(text + "\n")
-                    sys.stdout.flush()
-                elif text.startswith("refused "):
-                    refusal = text[len("refused "):]
-    finally:
-        os.close(read_fd)
-    if not ended:
         try:
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, os.WNOHANG)
-        except OSError:
-            pass
-        return TRANSCRIPT_OVERRUN, None
-    _, status = os.waitpid(pid, 0)
-    code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else TRANSCRIPT_NONE
-    return code, refusal
+            for signum in STOPPING:
+                previous[signum] = signal.signal(signum, stop)
+            pid = os.fork()
+            if pid == 0:
+                _transcribe_child(directory, source, module, read_fd, write_fd)
+            child.append(pid)
+        finally:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, STOPPING)
+        os.close(write_fd)
+        kind, why, pending, ended = None, None, b"", False
+        try:
+            while not ended:
+                left = ends - time.time()
+                if left <= 0 or not select.select([read_fd], [], [], left)[0]:
+                    break
+                chunk = os.read(read_fd, 4096)
+                ended = not chunk
+                pending += chunk
+                *lines, pending = pending.split(b"\n")
+                for line in lines:
+                    text = line.decode("utf-8", "replace")
+                    if IDENTITY.fullmatch(text):
+                        sys.stdout.write(text + "\n")
+                        sys.stdout.flush()
+                    elif text.startswith(("refused ", "failed ")):
+                        kind, _, why = text.partition(" ")
+        finally:
+            os.close(read_fd)
+        if not ended:
+            _stop_child(pid)
+            return TRANSCRIPT_OVERRUN, None, None
+        _, status = os.waitpid(pid, 0)
+        if os.WIFEXITED(status) and os.WEXITSTATUS(status) in (TRANSCRIPT_WRITTEN, TRANSCRIPT_NONE,
+                                                                TRANSCRIPT_REFUSED):
+            return os.WEXITSTATUS(status), kind, why
+        return TRANSCRIPT_REFUSED, "failed", "its step ended without a result"
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler if handler is not None else signal.SIG_DFL)
 
 
 def cmd_transcript(argv):
     """`transcript DIR`, the Kiro event on stdin: writes the call's session
     transcript into the shim's private directory DIR (#306). Exit 0 when it
-    is written, 1 when there is none (no session file, or the transducer
-    failed: Probity then judges without history, as before), 3 when it was
-    refused (something changed DIR or the file: blocked) and 124 when it
-    did not finish TRANSCRIPT_LIMIT_S after the hook started (blocked). On
-    a block the reason is on stderr; stdout holds the file's identity for
-    `transcript-clean`."""
+    is written; 1 when there is none (no session file, one that can't be
+    opened or is not a regular file, or a transducer without
+    write_private: Probity then judges without history, as before); 3 when
+    it was refused (something changed DIR or the file) or failed once
+    started; 124 when it did not finish TRANSCRIPT_LIMIT_S after the hook
+    started. The shim blocks on 3 and 124, with the reason on stderr.
+    Stdout holds the file's identity for `transcript-clean`. A signal
+    raises _Signalled, after the child is stopped."""
     try:
         directory = argv[0]
         try:
@@ -474,20 +544,24 @@ def cmd_transcript(argv):
             return TRANSCRIPT_NONE
         started = _hook_started()
         ends = (started if started is not None else time.time()) + TRANSCRIPT_LIMIT_S
-        code, refusal = _transcribe(directory, source, module, ends)
     except Exception:
         return TRANSCRIPT_NONE
+    try:
+        code, kind, why = _transcribe(directory, source, module, ends)
+    except Exception as error:
+        code, kind, why = TRANSCRIPT_REFUSED, "failed", f"its step could not start: {_problem(error)}"
     # Never the call's input or a path: the reason reaches the model.
     if code == TRANSCRIPT_OVERRUN:
         _say(f"Probity: the Kiro shim could not read this session's history within {TRANSCRIPT_LIMIT_S} s of "
              "the hook's start, so it blocks this call. Something may be holding the session file or the "
              "shim's temp folder; retry it.\n")
+    elif code == TRANSCRIPT_REFUSED and kind == "failed":
+        _say(f"Probity: the Kiro shim could not write this session's history for Probity ({why}), so it "
+             "blocks this call. The temp folder may be full; free space there before retrying.\n")
     elif code == TRANSCRIPT_REFUSED:
-        _say(f"Probity: the Kiro shim did not write this session's history for Probity ({refusal or 'refused'}), "
+        _say(f"Probity: the Kiro shim did not write this session's history for Probity ({why or 'refused'}), "
              "so it blocks this call. Another process changed the shim's temp files while the hook ran; "
-             "retry it.\n")
-    elif code != TRANSCRIPT_WRITTEN:
-        code = TRANSCRIPT_NONE
+             "retry it once that process has stopped.\n")
     return code
 
 
@@ -509,8 +583,10 @@ DEFAULT_TIMEOUT_S = 55
 # deadline the shim still sends SIGTERM, waits up to 1 s, sends SIGKILL,
 # then reads the judge events (at most 0.5 s), writes the deprecated log
 # when it is set (at most 0.5 s) and the block reason, and hands the
-# decision line to a child it does not wait for (a fork, a few ms), so the
-# block can land a second or two after the deadline.
+# decision line to a child it does not wait for (a fork, a few ms); the
+# shim's clean-up then starts one more Python process to remove the
+# transcript (about 0.1 s, not bounded). So the block can land a second
+# or two after the deadline.
 # 57 keeps that inside 60 s with a little margin for a loaded machine.
 MAX_TIMEOUT_S = 57
 
@@ -1290,7 +1366,10 @@ def main(argv):
     if mode == "transcript-path":
         return cmd_transcript_path()
     if mode == "transcript":
-        return cmd_transcript(argv[2:])
+        try:
+            return cmd_transcript(argv[2:])
+        except _Signalled as signalled:
+            return 128 + signalled.signum
     if mode == "transcript-clean":
         return cmd_transcript_clean(argv[2:])
     if mode == "deadline":
