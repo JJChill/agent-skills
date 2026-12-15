@@ -45,10 +45,18 @@ So Kiro's `shell` must become `Bash` (or the green-gate never sees the
 `xcodebuild ... test` output), and Kiro's `write` becomes `Write`/`Edit`.
 
 Reads Kiro JSONL from argv[1] (or stdin) and writes Claude JSONL to stdout.
-Malformed lines are skipped, mirroring Probity's own tolerant reader.
+Malformed lines, and lines the transducer can't read, are skipped,
+mirroring Probity's own tolerant reader.
+
+The shim does not use stdout: probity-kiro-translate.py's `transcript`
+step calls write_private, which creates the transcript itself in the
+shim's private directory (#306).
 """
+import errno
 import json
+import os
 import re
+import stat
 import sys
 
 # Kiro appends the exit code last, so the last match is Kiro's own even
@@ -234,18 +242,221 @@ def transduce_line(raw, emit, state=None):
     # Unknown top-level kinds are ignored.
 
 
+def transduce(src, out):
+    """Every line of the Kiro JSONL stream `src`, written to `out` as Claude
+    JSONL. A line the transducer raises on (nested past the recursion
+    limit, or a field of an unexpected type) is skipped as malformed, like
+    a line that is not JSON, so one such line can't cost the session its
+    history. Errors from writing to `out` are raised."""
+    state = {}
+    for raw in src:
+        emitted = []
+        try:
+            transduce_line(raw, emitted.append, state)
+            text = "".join(json.dumps(obj) + "\n" for obj in emitted)
+        except Exception:
+            continue
+        out.write(text)
+
+
+# --- The shim's transcript file (#306) --------------------------------------
+# The shim makes a private directory with `mktemp -d` and names it here.
+# The transcript is created in it with one exclusive open and written
+# through that descriptor, so nothing put at its name (a named pipe, a
+# symlink, a hard link) is opened, followed or waited on.
+TRANSCRIPT_NAME = "transcript.jsonl"
+# The transcript holds the whole transduced session, however long, as it
+# did before #306. Probity is handed a long one as before: probity-claude
+# gives it the newest 32 MiB of whole lines, and the bare `probity` bin
+# refuses a transcript over 100 MiB with its "start a new session" block.
+# What bounds this step is its 10 s deadline (TRANSCRIPT_LIMIT_S in
+# probity-kiro-translate.py).
+# A session line longer than this is skipped as malformed, and never held
+# whole, so the step holds at most this much of the session at once.
+# Parsing and re-encoding a line takes a few times its size: a line just
+# under 16 MiB raised the step's peak memory by about 72 MB on macOS, so
+# the step stays near 100 MB at worst. One line is one Kiro event: a
+# prompt, a tool call or one tool result. What Probity would have read
+# from a longer line is lost, so the history rules have that much less to
+# allow a call with.
+LINE_LIMIT = 16 * 1024 * 1024
+READ_CHUNK = 64 * 1024
+
+
+class Refused(Exception):
+    """The transcript was not written, because something other than this
+    step changed the directory or the file."""
+
+
+class NoSource(Exception):
+    """The session file could not be opened, or is not a regular file:
+    there is no transcript, as when there is no session file."""
+
+
+def _decoded(line):
+    try:
+        return line.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _lines(fd, limit):
+    """The lines read from the descriptor `fd`, as text. A line over
+    `limit` bytes, or one that is not UTF-8, is skipped as malformed; at
+    most `limit` bytes of a line are held."""
+    parts, size, skipping = [], 0, False
+    while True:
+        chunk = os.read(fd, READ_CHUNK)
+        if not chunk:
+            break
+        start = 0
+        while start < len(chunk):
+            end = chunk.find(b"\n", start)
+            piece = chunk[start:] if end < 0 else chunk[start:end]
+            if not skipping:
+                size += len(piece)
+                if size > limit:
+                    parts, skipping = [], True
+                else:
+                    parts.append(piece)
+            if end < 0:
+                break
+            if not skipping:
+                line = _decoded(b"".join(parts))
+                if line is not None:
+                    yield line + "\n"
+            parts, size, skipping = [], 0, False
+            start = end + 1
+    if parts:
+        line = _decoded(b"".join(parts))
+        if line is not None:
+            yield line
+
+
+def identity(info):
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+def _os_problem(error):
+    return errno.errorcode.get(error.errno, "error")
+
+
+def _directory_problem(info):
+    if not stat.S_ISDIR(info.st_mode):
+        return "its directory is not a directory"
+    if info.st_uid != os.getuid():
+        return "its directory belongs to another user"
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        return f"its directory is not private (mode {stat.S_IMODE(info.st_mode):o})"
+    return None
+
+
+def write_private(directory, source, report):
+    """Transduces the Kiro JSONL file `source` into TRANSCRIPT_NAME inside
+    `directory`, and calls report() with the new file's identity
+    ("dev:ino") as soon as the file exists, so it can be removed later
+    even if this step is stopped. Raises Refused when:
+
+    - `directory` is a symlink, not a directory, another user's, or open
+      to anyone else (it is opened without following a symlink and checked
+      on the descriptor);
+    - anything is already at the file's name (O_CREAT | O_EXCL: a named
+      pipe, a symlink or a file there is neither opened nor waited on);
+    - after the write, the name no longer holds the file written, or the
+      directory's path no longer leads to the directory written in, since
+      Probity reads the transcript by its path.
+
+    Raises NoSource, before anything is created, when `source` can't be
+    opened or is not a regular file: it is opened without blocking (a
+    named pipe there is not waited on) and checked on the descriptor, as
+    the old shim's `[ -f ]` check did. Reading a regular file can still
+    stall (a held file); the caller bounds this step with a deadline. The
+    transcript holds the whole session; a session line over LINE_LIMIT
+    bytes, or one the transducer can't read, is skipped."""
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        raise Refused(f"its directory could not be opened ({_os_problem(error)})")
+    try:
+        dir_info = os.fstat(dir_fd)
+        problem = _directory_problem(dir_info)
+        if problem:
+            raise Refused(problem)
+        try:
+            src_fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
+        except OSError as error:
+            raise NoSource(f"the session file could not be opened ({_os_problem(error)})")
+        try:
+            try:
+                regular = stat.S_ISREG(os.fstat(src_fd).st_mode)
+            except OSError:
+                regular = False
+            if not regular:
+                raise NoSource("the session file is not a regular file")
+            try:
+                fd = os.open(TRANSCRIPT_NAME, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK,
+                             0o600, dir_fd=dir_fd)
+            except FileExistsError:
+                raise Refused("something was already at its name")
+            except OSError as error:
+                raise Refused(f"it could not be created ({_os_problem(error)})")
+            written = os.fstat(fd)
+            report(identity(written))
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                transduce(_lines(src_fd, LINE_LIMIT), out)
+        finally:
+            os.close(src_fd)
+        try:
+            in_place = identity(os.lstat(TRANSCRIPT_NAME, dir_fd=dir_fd)) == identity(written)
+        except OSError:
+            in_place = False
+        if not in_place:
+            raise Refused("its file was replaced or removed after it was created")
+        try:
+            same_dir = identity(os.lstat(directory)) == identity(dir_info)
+        except OSError:
+            same_dir = False
+        if not same_dir:
+            raise Refused("its directory was replaced after it was created")
+    finally:
+        os.close(dir_fd)
+
+
+def remove_private(directory, written):
+    """Removes TRANSCRIPT_NAME from `directory` when it is still the file
+    whose identity is `written`, then the directory itself when it is
+    empty. A symlink or a file at `directory` is never followed or
+    removed, and a file this step did not create is never removed. With
+    no `written` (the step never created the file), only an empty
+    directory is removed. Never raises."""
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        dir_info = os.fstat(dir_fd)
+        if written:
+            try:
+                if identity(os.lstat(TRANSCRIPT_NAME, dir_fd=dir_fd)) == written:
+                    os.unlink(TRANSCRIPT_NAME, dir_fd=dir_fd)
+            except OSError:
+                pass
+    except OSError:
+        return
+    finally:
+        os.close(dir_fd)
+    # rmdir removes only an empty directory and never follows a symlink.
+    try:
+        if identity(os.lstat(directory)) == identity(dir_info):
+            os.rmdir(directory)
+    except OSError:
+        pass
+
+
 def main(argv):
     src = open(argv[1], "r", encoding="utf-8") if len(argv) > 1 else sys.stdin
-    out = sys.stdout
-
-    def emit(obj):
-        out.write(json.dumps(obj))
-        out.write("\n")
-
-    state = {}
     try:
-        for raw in src:
-            transduce_line(raw, emit, state)
+        transduce(src, sys.stdout)
     finally:
         if src is not sys.stdin:
             src.close()

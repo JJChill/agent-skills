@@ -30,6 +30,8 @@
 # Once a call is known to need judging, every failure blocks: a call the
 # translator can't express, Probity running past the deadline, and Probity
 # or the shim's run step failing without a verdict (#213).
+# A HUP, INT or TERM to the shim blocks as well (exit 2, once the current
+# step returns), since Kiro treats any other exit as a warning (#306).
 # A missing Probity install is different: allowing would switch every rule off
 # without a trace (issue #90). In a worktree without node_modules the shim
 # uses the main worktree's install; when Probity is installed nowhere it
@@ -92,30 +94,55 @@ cd "$ROOT" 2>/dev/null || true
 # --- Transcript: transduce Kiro's session JSONL to the Anthropic shape ----
 # kiro-cli 2.x keeps it at ~/.kiro/sessions/cli/$KIRO_SESSION_ID.jsonl;
 # 3.x at ~/.kiro/sessions/<workspace>/sess_<id>/messages.jsonl, named by
-# the event's session_id (#176). The helper finds either.
+# the event's session_id (#176). The helper finds either, and writes the
+# transcript into a private directory: it creates the file there itself,
+# with one exclusive open, so nothing another process puts at a temp name
+# is opened, followed or waited on (#306). It stops 10 s after the hook's
+# start. No session file, or one that can't be opened or is not a regular
+# file, gives no transcript, as before (exit 1); every other exit of the
+# step blocks the call: a refusal or a failure once the file exists (3),
+# the deadline (124), a signal (128 + its number), an older helper
+# without the step (64), a python3 that can't be run (126, 127) or any
+# other exit. The traps are set first, so a signal at any point
+# after mktemp still removes what this step made, and only that. Kiro
+# blocks a call only on exit 2, so a signal to the shim exits 2, and the
+# clean-up ignores the signals, so one during it can't change that.
+TRANSCRIPT_DIR=""
+TRANSCRIPT_ID=""
 TRANSCRIPT_TMP=""
-KIRO_JSONL=""
+cleanup() {
+  trap '' HUP INT TERM
+  [ -n "$TRANSCRIPT_DIR" ] && python3 "$TRANSLATE" transcript-clean "$TRANSCRIPT_DIR" "$TRANSCRIPT_ID" </dev/null >/dev/null 2>&1
+}
+trap cleanup EXIT
+trap 'exit 2' HUP INT TERM
 if command -v python3 >/dev/null 2>&1; then
-  KIRO_JSONL="$(printf '%s' "$EVENT" | python3 "$TRANSLATE" transcript-path 2>/dev/null)"
+  # Trailing X's only: BSD/macOS mktemp substitutes a run of X's solely when
+  # it ends the template. mktemp -d makes the directory with mode 0700.
+  TRANSCRIPT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/probity-kiro-transcript.XXXXXX" 2>/dev/null)" || TRANSCRIPT_DIR=""
 fi
-if [ -n "$KIRO_JSONL" ]; then
-  if [ -f "$KIRO_JSONL" ]; then
-    # Trailing X's only: BSD/macOS mktemp substitutes a run of X's solely when
-    # it ends the template. A `.jsonl` suffix here would be taken literally,
-    # colliding on every second invocation. Probity reads the path, not the
-    # extension, so no suffix is needed.
-    TRANSCRIPT_TMP="$(mktemp "${TMPDIR:-/tmp}/probity-kiro-transcript.XXXXXX")"
-    if ! python3 "$TRANSDUCER" "$KIRO_JSONL" >"$TRANSCRIPT_TMP" 2>/dev/null; then
-      rm -f "$TRANSCRIPT_TMP"
-      TRANSCRIPT_TMP=""
-    fi
+if [ -n "$TRANSCRIPT_DIR" ]; then
+  TRANSCRIPT_ID="$(printf '%s' "$EVENT" | python3 "$TRANSLATE" transcript "$TRANSCRIPT_DIR")"
+  TRANSCRIBED=$?
+  TRANSCRIPT_ID="${TRANSCRIPT_ID%%[!0-9:]*}"
+  if [ "$TRANSCRIBED" -eq 0 ]; then
+    TRANSCRIPT_TMP="$TRANSCRIPT_DIR/transcript.jsonl"
+  elif [ "$TRANSCRIBED" -ne 1 ]; then
+    # On 3 and 124 the step said why on stderr.
+    case "$TRANSCRIBED" in
+      3|124) ;;
+      64) echo "Probity: the Kiro shim's transcript step ended with exit 64 and wrote no session history for Probity, so it blocks this call. The helpers beside the shim are older than it: run /probity-update." >&2 ;;
+      126|127) echo "Probity: the Kiro shim could not run python3 for its transcript step (exit $TRANSCRIBED), so it blocks this call." >&2 ;;
+      *) echo "Probity: the Kiro shim's transcript step ended without a result (exit $TRANSCRIBED), so it blocks this call. Retry it; if it happens again, run /probity-update." >&2 ;;
+    esac
+    # Probity never ran, so the shim's own decision line records the
+    # block, after the verdict.
+    { printf '%s' "$EVENT" | PROBITY_KIRO_STAGES="$STAGES" python3 "$TRANSLATE" note error probity-kiro:transcript infra; } </dev/null >/dev/null 2>&1 &
+    exit 2
   fi
 fi
 export TRANSCRIPT_TMP
 stage transcript
-
-cleanup() { [ -n "$TRANSCRIPT_TMP" ] && rm -f "$TRANSCRIPT_TMP"; }
-trap cleanup EXIT
 
 # --- Translate the Kiro event to a claude-code payload --------------------
 # Empty stdout == non-mutating tool (or unparseable) -> allow, skip probity.

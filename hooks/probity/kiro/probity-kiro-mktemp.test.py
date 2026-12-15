@@ -26,8 +26,8 @@ def check(name, condition):
         failures.append(name)
 
 
-m = re.search(r'mktemp "([^"]*probity-kiro-transcript[^"]*)"', script)
-check("transcript mktemp call is present", m is not None)
+m = re.search(r'mktemp -d "([^"]*probity-kiro-transcript[^"]*)"', script)
+check("transcript mktemp -d call is present", m is not None)
 
 if m:
     template = m.group(1)
