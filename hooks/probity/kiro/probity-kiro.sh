@@ -30,6 +30,8 @@
 # Once a call is known to need judging, every failure blocks: a call the
 # translator can't express, Probity running past the deadline, and Probity
 # or the shim's run step failing without a verdict (#213).
+# A HUP, INT or TERM to the shim blocks as well (exit 2, once the current
+# step returns), since Kiro treats any other exit as a warning (#306).
 # A missing Probity install is different: allowing would switch every rule off
 # without a trace (issue #90). In a worktree without node_modules the shim
 # uses the main worktree's install; when Probity is installed nowhere it
@@ -96,20 +98,23 @@ cd "$ROOT" 2>/dev/null || true
 # transcript into a private directory: it creates the file there itself,
 # with one exclusive open, so nothing another process puts at a temp name
 # is opened, followed or waited on (#306). It stops 10 s after the hook's
-# start; that, or anything changing the directory or the file, blocks the
-# call. No session file, or a transducer that fails, gives no transcript,
-# as before. The trap is set first, so a signal at any point after
-# mktemp still removes what this step made, and only that.
+# start. No session file, or one that can't be opened or is not a regular
+# file, gives no transcript, as before (exit 1); every other exit of the
+# step blocks the call: a refusal or a failure once the file exists (3),
+# the deadline (124), a signal (128 + its number) or an older helper
+# without the step (64). The traps are set first, so a signal at any point
+# after mktemp still removes what this step made, and only that. Kiro
+# blocks a call only on exit 2, so a signal to the shim exits 2, and the
+# clean-up ignores the signals, so one during it can't change that.
 TRANSCRIPT_DIR=""
 TRANSCRIPT_ID=""
 TRANSCRIPT_TMP=""
 cleanup() {
+  trap '' HUP INT TERM
   [ -n "$TRANSCRIPT_DIR" ] && python3 "$TRANSLATE" transcript-clean "$TRANSCRIPT_DIR" "$TRANSCRIPT_ID" </dev/null >/dev/null 2>&1
 }
 trap cleanup EXIT
-trap 'exit 129' HUP
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'exit 2' HUP INT TERM
 if command -v python3 >/dev/null 2>&1; then
   # Trailing X's only: BSD/macOS mktemp substitutes a run of X's solely when
   # it ends the template. mktemp -d makes the directory with mode 0700.
@@ -121,9 +126,13 @@ if [ -n "$TRANSCRIPT_DIR" ]; then
   TRANSCRIPT_ID="${TRANSCRIPT_ID%%[!0-9:]*}"
   if [ "$TRANSCRIBED" -eq 0 ]; then
     TRANSCRIPT_TMP="$TRANSCRIPT_DIR/transcript.jsonl"
-  elif [ "$TRANSCRIBED" -eq 3 ] || [ "$TRANSCRIBED" -eq 124 ]; then
-    # The step said why on stderr. Probity never ran, so the shim's own
-    # decision line records the block, after the verdict.
+  elif [ "$TRANSCRIBED" -ne 1 ]; then
+    # On 3 and 124 the step said why on stderr.
+    if [ "$TRANSCRIBED" -ne 3 ] && [ "$TRANSCRIBED" -ne 124 ]; then
+      echo "Probity: the Kiro shim's transcript step ended with exit $TRANSCRIBED and wrote no session history for Probity, so it blocks this call. If every call is blocked this way, the helpers beside the shim are older than it: run /probity-update." >&2
+    fi
+    # Probity never ran, so the shim's own decision line records the
+    # block, after the verdict.
     { printf '%s' "$EVENT" | PROBITY_KIRO_STAGES="$STAGES" python3 "$TRANSLATE" note error probity-kiro:transcript infra; } </dev/null >/dev/null 2>&1 &
     exit 2
   fi

@@ -258,11 +258,95 @@ def transduce(src, out):
 # through that descriptor, so nothing put at its name (a named pipe, a
 # symlink, a hard link) is opened, followed or waited on.
 TRANSCRIPT_NAME = "transcript.jsonl"
+# Probity's claude-code reader (readJsonl in @nizos/probity) reads at most
+# 100 MiB of a transcript: it reads one byte more, and when that byte is
+# there it refuses the whole file, so the rules get no history from it.
+# The transcript is cut one byte past that limit, which Probity refuses
+# the same way, so the temp folder never holds more than TRANSCRIPT_LIMIT
+# bytes however large the session file is.
+PROBITY_READ_LIMIT = 100 * 1024 * 1024
+TRANSCRIPT_LIMIT = PROBITY_READ_LIMIT + 1
+# A session line longer than this is skipped as malformed, and never held
+# whole, so the step holds at most this much of the session at once.
+# Parsing and re-encoding a line takes a few times its size: a line just
+# under 16 MiB raised the step's peak memory by about 72 MB on macOS, so
+# the step stays near 100 MB at worst. One line is one Kiro event: a
+# prompt, a tool call or one tool result. What Probity would have read
+# from a longer line is lost, so the history rules have that much less to
+# allow a call with.
+LINE_LIMIT = 16 * 1024 * 1024
+READ_CHUNK = 64 * 1024
 
 
 class Refused(Exception):
     """The transcript was not written, because something other than this
     step changed the directory or the file."""
+
+
+class NoSource(Exception):
+    """The session file could not be opened, or is not a regular file:
+    there is no transcript, as when there is no session file."""
+
+
+class _Full(Exception):
+    """The transcript reached TRANSCRIPT_LIMIT."""
+
+
+class _Capped:
+    """Text written to the binary file `out`, at most `limit` bytes; the
+    write that passes the limit writes up to it and raises _Full."""
+
+    def __init__(self, out, limit):
+        self.out, self.room = out, limit
+
+    def write(self, text):
+        data = text.encode("utf-8")
+        if len(data) > self.room:
+            self.out.write(data[:self.room])
+            self.room = 0
+            raise _Full()
+        self.out.write(data)
+        self.room -= len(data)
+
+
+def _decoded(line):
+    try:
+        return line.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _lines(fd, limit):
+    """The lines read from the descriptor `fd`, as text. A line over
+    `limit` bytes, or one that is not UTF-8, is skipped as malformed; at
+    most `limit` bytes of a line are held."""
+    parts, size, skipping = [], 0, False
+    while True:
+        chunk = os.read(fd, READ_CHUNK)
+        if not chunk:
+            break
+        start = 0
+        while start < len(chunk):
+            end = chunk.find(b"\n", start)
+            piece = chunk[start:] if end < 0 else chunk[start:end]
+            if not skipping:
+                size += len(piece)
+                if size > limit:
+                    parts, skipping = [], True
+                else:
+                    parts.append(piece)
+            if end < 0:
+                break
+            if not skipping:
+                line = _decoded(b"".join(parts))
+                if line is not None:
+                    yield line + "\n"
+            parts, size, skipping = [], 0, False
+            start = end + 1
+    if parts:
+        line = _decoded(b"".join(parts))
+        if line is not None:
+            yield line
 
 
 def identity(info):
@@ -298,8 +382,13 @@ def write_private(directory, source, report):
       directory's path no longer leads to the directory written in, since
       Probity reads the transcript by its path.
 
-    Reading `source` can stall (a named pipe swapped in at the session
-    file); the caller bounds this step with a deadline."""
+    Raises NoSource, before anything is created, when `source` can't be
+    opened or is not a regular file: it is opened without blocking (a
+    named pipe there is not waited on) and checked on the descriptor, as
+    the old shim's `[ -f ]` check did. Reading a regular file can still
+    stall (a held file); the caller bounds this step with a deadline. The
+    transcript is at most TRANSCRIPT_LIMIT bytes, and a session line over
+    LINE_LIMIT bytes is skipped."""
     try:
         dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as error:
@@ -310,16 +399,32 @@ def write_private(directory, source, report):
         if problem:
             raise Refused(problem)
         try:
-            fd = os.open(TRANSCRIPT_NAME, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK,
-                         0o600, dir_fd=dir_fd)
-        except FileExistsError:
-            raise Refused("something was already at its name")
+            src_fd = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
         except OSError as error:
-            raise Refused(f"it could not be created ({_os_problem(error)})")
-        written = os.fstat(fd)
-        report(identity(written))
-        with os.fdopen(fd, "w", encoding="utf-8") as out, open(source, "r", encoding="utf-8") as src:
-            transduce(src, out)
+            raise NoSource(f"the session file could not be opened ({_os_problem(error)})")
+        try:
+            try:
+                regular = stat.S_ISREG(os.fstat(src_fd).st_mode)
+            except OSError:
+                regular = False
+            if not regular:
+                raise NoSource("the session file is not a regular file")
+            try:
+                fd = os.open(TRANSCRIPT_NAME, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK,
+                             0o600, dir_fd=dir_fd)
+            except FileExistsError:
+                raise Refused("something was already at its name")
+            except OSError as error:
+                raise Refused(f"it could not be created ({_os_problem(error)})")
+            written = os.fstat(fd)
+            report(identity(written))
+            with os.fdopen(fd, "wb") as out:
+                try:
+                    transduce(_lines(src_fd, LINE_LIMIT), _Capped(out, TRANSCRIPT_LIMIT))
+                except _Full:
+                    pass
+        finally:
+            os.close(src_fd)
         try:
             in_place = identity(os.lstat(TRANSCRIPT_NAME, dir_fd=dir_fd)) == identity(written)
         except OSError:
