@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+**Two hook calls making the path-hash key at the same moment both keep their paths** ([#267](https://github.com/JJChill/agent-skills/issues/267)). With `PROBITY_DECISION_LOG_PATHS=hash`, the first hook call makes the key: it writes the key under a private name, links it into place, and removes the private name. Between the last two steps the key has two links, and the decision log reads no file with two links.
+
+- **Before:** a second hook call that read the key in that moment was refused it and wrote its line without paths (`missing: ["paths"]`). It could happen once, to one line, the first time the key was made.
+- **Now:** a writer that finds a key linked within the last two seconds with two links waits for the other writer to finish, 100 ms at most, and then hashes with that key. The wait is in the log writer, a process of its own, so no hook call takes longer. A key that a stopped writer left with two links is still refused at once, and `--check` still names the leftover file to remove.
+- **Migration:** none.
+
 **The Kiro shim's log can no longer hold back a verdict or be written through another file** ([#268](https://github.com/JJChill/agent-skills/issues/268)). The shim writes its log line after Probity's deadline has ended, and kiro-cli 3.x lets a call through once its hook has run 60 s. An agent with a free-form shell runs as the same user as the shim, so one `mkfifo` at the log path made the write wait for a reader for ever and turned a deny into an allow. A hard link at the log path had the record, which names the call's file, appended to the linked file. A log directory replaced by a symlink or a file dropped the record without a word.
 
 - **Before:** the log was opened with `O_NOFOLLOW` only, in a directory checked for being a real directory you own; rotation read the size through a symlink; a log that couldn't be written was skipped silently. The judges' status file was read with a plain `open`, so a named pipe there blocked the same way. `kiroJudge` created `<tmpdir>/probity-kiro-judge` with the umask's mode.
