@@ -577,49 +577,67 @@ test('output that is not yet a verdict is waited on, and output after a verdict 
   assert.equal(verdict.reason, 'last')
 })
 
+// A fixed clock, so a deadline set from it gives the same timeout however busy the machine (#308).
+const NOW = 1_700_000_000_000
+const clock = () => NOW
+const deadlineIn = (ms: number) => ({ PROBITY_HOOK_DEADLINE_MS: String(NOW + ms) })
+
 test("under a hook deadline, the Kiro run keeps the fallback reserve free, and gives way when there's no time", async () => {
   const fake = fakeRun(ok('{"kind":"pass","reason":"ok"}'))
-  await withEnv({ PROBITY_HOOK_DEADLINE_MS: String(Date.now() + 40_000) }, async () => {
-    await kiroJudge({ run: fake.run, cwd: cwd() }).reason('p')
+  await withEnv(deadlineIn(40_000), async () => {
+    await kiroJudge({ run: fake.run, cwd: cwd(), now: clock }).reason('p')
   })
-  assert.ok(fake.calls[0]!.timeoutMs <= 20_000 && fake.calls[0]!.timeoutMs > 19_000, String(fake.calls[0]!.timeoutMs))
+  assert.equal(fake.calls[0]!.timeoutMs, 20_000)
 
   // Under 10 s left after the reserve isn't worth a kiro-cli start.
   const short = fakeRun(ok('{"kind":"pass","reason":"ok"}'))
-  await withEnv({ PROBITY_HOOK_DEADLINE_MS: String(Date.now() + 29_000) }, () =>
-    kiroJudge({ run: short.run, cwd: cwd() }).reason('p'),
+  const shortVerdict = await withEnv(deadlineIn(29_000), () =>
+    kiroJudge({ run: short.run, cwd: cwd(), now: clock }).reason('p'),
   )
   assert.equal(short.calls.length, 0)
+  assert.match(shortVerdict.reason, /\(29000 ms left, 20000 ms of it kept for the next judge\)$/)
+  // 10 s left after the reserve is.
+  const enough = fakeRun(ok('{"kind":"pass","reason":"ok"}'))
+  await withEnv(deadlineIn(30_000), () => kiroJudge({ run: enough.run, cwd: cwd(), now: clock }).reason('p'))
+  assert.equal(enough.calls[0]!.timeoutMs, 10_000)
 
   const late = fakeRun(ok('{"kind":"pass","reason":"ok"}'))
-  const verdict = await withEnv({ PROBITY_HOOK_DEADLINE_MS: String(Date.now() + 15_000) }, () =>
-    kiroJudge({ run: late.run, cwd: cwd() }).reason('p'),
+  const verdict = await withEnv(deadlineIn(15_000), () =>
+    kiroJudge({ run: late.run, cwd: cwd(), now: clock }).reason('p'),
   )
   assert.equal(late.calls.length, 0)
-  assert.match(verdict.reason, /^Kiro judge unavailable: no time left before the hook's deadline/)
+  assert.match(verdict.reason, /^Kiro judge unavailable: no time left before the hook's deadline \(15000 ms left/)
   assert.equal(isJudgeUnavailable(verdict.reason), true)
 
   const alone = fakeRun(ok('{"kind":"pass","reason":"ok"}'))
-  await withEnv({ PROBITY_HOOK_DEADLINE_MS: String(Date.now() + 15_000) }, () =>
-    kiroJudge({ run: alone.run, cwd: cwd(), fallbackReserveMs: 0 }).reason('p'),
+  await withEnv(deadlineIn(15_000), () =>
+    kiroJudge({ run: alone.run, cwd: cwd(), fallbackReserveMs: 0, now: clock }).reason('p'),
   )
-  assert.ok(alone.calls[0]!.timeoutMs <= 15_000 && alone.calls[0]!.timeoutMs > 14_000)
+  assert.equal(alone.calls[0]!.timeoutMs, 15_000)
 
   const stalled = fakeRun({ exitCode: null, stdout: '', stderr: '', timedOut: true })
-  const timedOut = await withEnv({ PROBITY_HOOK_DEADLINE_MS: String(Date.now() + 40_000) }, () =>
-    kiroJudge({ run: stalled.run, cwd: cwd() }).reason('p'),
+  const timedOut = await withEnv(deadlineIn(40_000), () =>
+    kiroJudge({ run: stalled.run, cwd: cwd(), now: clock }).reason('p'),
   )
-  assert.match(timedOut.reason, /no answer within \d+ ms, the time left before the hook's deadline less 20000 ms kept for the next judge/)
+  assert.match(timedOut.reason, /no answer within 20000 ms, the time left before the hook's deadline less 20000 ms kept for the next judge/)
+
+  // With no `now`, the real clock: the call is in-process, and the 10 s margin only separates 20,000 from the 40,000 or 60,000 a broken default gives.
+  const real = fakeRun(ok('{"kind":"pass","reason":"ok"}'))
+  await withEnv({ PROBITY_HOOK_DEADLINE_MS: String(Date.now() + 40_000) }, () =>
+    kiroJudge({ run: real.run, cwd: cwd() }).reason('p'),
+  )
+  const realTimeout = real.calls[0]!.timeoutMs
+  assert.ok(realTimeout > 10_000 && realTimeout <= 20_000, `timeoutMs ${realTimeout}`)
 })
 
 test('a chain under a hook deadline falls back to the next judge within the same hook run', async () => {
   const stalled = fakeRun({ exitCode: null, stdout: '', stderr: '', timedOut: true })
   const next: Agent = { reason: async () => ({ kind: 'pass', reason: 'claude answered' }) }
-  const verdict = await withEnv({ PROBITY_HOOK_DEADLINE_MS: String(Date.now() + 40_000) }, () =>
-    judgeChain([kiroJudge({ run: stalled.run, cwd: cwd() }), next], { stateFile: false }).reason('p'),
+  const verdict = await withEnv(deadlineIn(40_000), () =>
+    judgeChain([kiroJudge({ run: stalled.run, cwd: cwd(), now: clock }), next], { stateFile: false }).reason('p'),
   )
   assert.equal(verdict.reason, 'claude answered')
-  assert.ok(stalled.calls[0]!.timeoutMs <= 20_000)
+  assert.equal(stalled.calls[0]!.timeoutMs, 20_000)
 })
 
 const events = (file: string) =>
@@ -665,10 +683,10 @@ test("a Kiro judge cut short by the hook's deadline falls back without being ski
   const status = join(dir, 'status.jsonl')
   const next: NamedJudge = { name: 'next', reason: async () => ({ kind: 'pass', reason: 'next answered' }) }
   const stalled = fakeRun({ exitCode: null, stdout: '', stderr: '', timedOut: true })
-  const chain = judgeChain([kiroJudge({ run: stalled.run, cwd: dir }), next], { stateFile: state })
+  const chain = judgeChain([kiroJudge({ run: stalled.run, cwd: dir, now: clock }), next], { stateFile: state })
 
   // Too little time: Kiro isn't started, and isn't remembered as down.
-  const late = await withEnv({ PROBITY_HOOK_DEADLINE_MS: String(Date.now() + 25_000), PROBITY_JUDGE_STATUS: status }, () =>
+  const late = await withEnv({ ...deadlineIn(25_000), PROBITY_JUDGE_STATUS: status }, () =>
     chain.reason('p'),
   )
   assert.equal(late.reason, 'next answered')
@@ -678,8 +696,9 @@ test("a Kiro judge cut short by the hook's deadline falls back without being ski
   assert.equal(giveWay.deadlineLimited, true)
 
   // Cut short mid-run by the deadline: the same.
-  await withEnv({ PROBITY_HOOK_DEADLINE_MS: String(Date.now() + 40_000) }, () => chain.reason('p'))
+  await withEnv(deadlineIn(40_000), () => chain.reason('p'))
   assert.equal(stalled.calls.length, 1)
+  assert.equal(stalled.calls[0]!.timeoutMs, 20_000)
   assert.equal(existsSync(state) && 'kiro' in JSON.parse(readFileSync(state, 'utf8')), false)
 
   // Timed out on its own limit, with no deadline: down, so skipped next time.

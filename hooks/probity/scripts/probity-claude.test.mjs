@@ -664,7 +664,7 @@ function hookEnv(extra = {}) {
 /** A config whose one rule runs `body`, with `record(pid)` and a `sleep()` that never ends. */
 function ruleConfig(body) {
   return `import { spawn } from 'node:child_process'
-import { appendFileSync, writeSync } from 'node:fs'
+import { appendFileSync, existsSync, writeSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 const ROOT = dirname(fileURLToPath(import.meta.url))
@@ -721,6 +721,26 @@ const reasonOf = (stdout) => {
 function runHook(dir, { env = hookEnv(), payload = {}, args = [] } = {}) {
   const started = Date.now()
   const res = spawnSync(process.execPath, [WRAPPER, ...args], {
+    cwd: dir,
+    env,
+    encoding: 'utf8',
+    timeout: 15_000,
+    killSignal: 'SIGKILL',
+    input: JSON.stringify({ session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: dir, tool_name: 'Bash', tool_input: { command: 'ls' }, ...payload }),
+  })
+  return { ...res, ms: Date.now() - started, ended: Date.now(), reason: reasonOf(res.stdout) }
+}
+
+/**
+ * {@link runHook} with the host's deadline `ms` after the wrapper's own
+ * clock, read inside its process once its modules have loaded: a deadline
+ * the test set from its clock could pass while a busy machine started the
+ * wrapper, which then ignores it as not later than its start (#308).
+ */
+function runHookWithDeadline(dir, ms, env, payload = {}) {
+  const script = `import { main, runAsHook } from ${JSON.stringify(pathToFileURL(WRAPPER).href)}\nprocess.env.PROBITY_HOOK_DEADLINE_MS = String(Date.now() + ${ms})\nawait runAsHook(main)\n`
+  const started = Date.now()
+  const res = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
     cwd: dir,
     env,
     encoding: 'utf8',
@@ -806,14 +826,20 @@ test('an error inside the wrapper itself blocks the call (#289)', { skip: !POSIX
   assert.match(res.reason, /EACCES/)
 })
 
+// This test and five below (the grandchild holding stdout, a SIGTERM just after the deadline, a deadline inside the drain,
+// a child that outlives SIGTERM, a deny in time beating a timeout) need the rule to start within the 2-second deadline.
+// Start-up measured 0.24 to 0.49 s at load averages of 10 to 20; they fail once every process takes about 2.5 s to start.
+// The deadline counts from the wrapper's start by design, as the host's limit does (#308).
+const slowStart = (detail) => `${detail} (a start slower than the 2-second deadline is the likely cause)`
+
 test('a run past PROBITY_CLAUDE_TIMEOUT_S blocks within seconds, and the child is stopped (#289)', { skip: !POSIX }, async (t) => {
   const dir = ruleProject(t, 'record(process.pid); await sleep()')
   const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
   assert.equal(res.status, 0, res.stderr)
-  assert.match(res.reason ?? '', /^Probity: Probity took longer than 2 seconds in /)
+  assert.match(res.reason ?? '', /^Probity: Probity took longer than 2 seconds in /, slowStart(res.reason))
   assert.ok(res.reason.includes(dir), res.reason)
   assert.ok(res.ms < 8000, `took ${res.ms} ms`)
-  assert.equal(recorded(dir).length, 1)
+  assert.equal(recorded(dir).length, 1, slowStart(`${recorded(dir).length} pids recorded`))
   await assertGone(recorded(dir))
 })
 
@@ -824,15 +850,16 @@ test('a grandchild holding the child\'s stdout open does not keep the wrapper wa
   )
   const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
   assert.equal(res.status, 0, res.stderr)
-  assert.match(res.reason ?? '', /took longer than 2 seconds/)
+  assert.match(res.reason ?? '', /took longer than 2 seconds/, slowStart(res.reason))
   assert.ok(res.ms < 8000, `took ${res.ms} ms`)
-  assert.equal(recorded(dir).length, 2)
+  assert.equal(recorded(dir).length, 2, slowStart(`${recorded(dir).length} pids recorded`))
   await assertGone(recorded(dir))
 })
 
 test('an earlier PROBITY_HOOK_DEADLINE_MS wins over PROBITY_CLAUDE_TIMEOUT_S (#289)', { skip: !POSIX }, async (t) => {
   const dir = ruleProject(t, 'record(process.pid); await sleep()')
-  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '120', PROBITY_HOOK_DEADLINE_MS: String(Date.now() + 2000) }) })
+  // Set inside the wrapper's process, so its start-up cannot pass the deadline before the wrapper reads it (#308).
+  const res = runHookWithDeadline(dir, 2000, hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '120' }))
   assert.equal(res.status, 0, res.stderr)
   assert.match(res.reason ?? '', /took longer than/)
   assert.ok(res.ms < 8000, `took ${res.ms} ms`)
@@ -907,13 +934,12 @@ test('a host deadline of 0 or 1000 is ignored, so an allow and a deny still go t
 
 test('a host deadline that passed before the runs started blocks with a reason that says so (#289)', (t) => {
   // The edit's config takes a second to load, so the in-process check
-  // holds the runs back past a deadline 400 ms out.
+  // holds the runs back past a deadline 400 ms out. The deadline is set
+  // inside the wrapper's process once its modules have loaded, so its
+  // start-up cannot use the 400 ms up (#308).
   const dir = ruleProject(t, "return { kind: 'pass' }")
   const content = 'await new Promise((done) => setTimeout(done, 1000))\nexport default { rules: [] }\n'
-  const res = runHook(dir, {
-    env: hookEnv({ PROBITY_HOOK_DEADLINE_MS: String(Date.now() + 400) }),
-    payload: { tool_name: 'Write', tool_input: { file_path: join(dir, 'probity.config.mjs'), content } },
-  })
+  const res = runHookWithDeadline(dir, 400, hookEnv(), { tool_name: 'Write', tool_input: { file_path: join(dir, 'probity.config.mjs'), content } })
   assert.equal(res.status, 0, res.stderr)
   assert.match(res.reason ?? '', /^Probity: the host's hook deadline had already passed before Probity could run in /)
   assert.doesNotMatch(res.reason, /-?\d+(\.\d+)? seconds?/)
@@ -1035,33 +1061,37 @@ test('hookVerdict never lets noise turn a deny into an allow (#289)', async () =
 // process it started still holds its stdout, used to be waited on until
 // the deadline, and its verdict thrown away.
 const HOLDER = "record(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'inherit', 'inherit'] }).pid)"
+// The rule notes when it answered, so the wrapper's wait after that is
+// timed without the start-up before it, which a busy machine stretches (#308).
+const ANSWERED = "appendFileSync(join(ROOT, 'answered'), String(Date.now()))"
+const sinceAnswer = (dir, res) => res.ended - Number(readFileSync(join(dir, 'answered'), 'utf8'))
 
 test('a deny from a child that exited stands though a grandchild holds its stdout, and the grandchild is stopped (#289)', { skip: !POSIX }, async (t) => {
-  const dir = ruleProject(t, `${HOLDER}; return { kind: 'violation', reason: 'answered, then exited' }`)
+  const dir = ruleProject(t, `${HOLDER}; ${ANSWERED}; return { kind: 'violation', reason: 'answered, then exited' }`)
   const res = runHook(dir)
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, NOISY_DENY('answered, then exited'))
-  assert.ok(res.ms < 5000, `took ${res.ms} ms`)
+  assert.ok(sinceAnswer(dir, res) < 5000, `took ${sinceAnswer(dir, res)} ms after the answer`)
   assert.equal(recorded(dir).length, 1)
   await assertGone(recorded(dir))
 })
 
 test('an allow from a child that exited stands though a grandchild holds its stdout, and the grandchild is stopped (#289)', { skip: !POSIX }, async (t) => {
-  const dir = ruleProject(t, `${HOLDER}; return { kind: 'pass' }`)
+  const dir = ruleProject(t, `${HOLDER}; ${ANSWERED}; return { kind: 'pass' }`)
   const res = runHook(dir)
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, '')
-  assert.ok(res.ms < 5000, `took ${res.ms} ms`)
+  assert.ok(sinceAnswer(dir, res) < 5000, `took ${sinceAnswer(dir, res)} ms after the answer`)
   assert.equal(recorded(dir).length, 1)
   await assertGone(recorded(dir))
 })
 
 test('a child killed by a signal while a grandchild holds its stdout has no usable answer (#289)', { skip: !POSIX }, async (t) => {
-  const dir = ruleProject(t, `${HOLDER}; process.kill(process.pid, 'SIGKILL')`)
+  const dir = ruleProject(t, `${HOLDER}; ${ANSWERED}; process.kill(process.pid, 'SIGKILL')`)
   const res = runHook(dir)
   assert.equal(res.status, 0, res.stderr)
   assert.match(res.reason ?? '', /killed by SIGKILL/)
-  assert.ok(res.ms < 5000, `took ${res.ms} ms`)
+  assert.ok(sinceAnswer(dir, res) < 5000, `took ${sinceAnswer(dir, res)} ms after the child died`)
   await assertGone(recorded(dir))
 })
 
@@ -1266,12 +1296,13 @@ test('hookVerdict reads hundreds of KiB of unclosed response starts quickly, on 
   }
 })
 
-test('the wrapper reads hundreds of KiB of unclosed response starts well within its deadline (#289)', (t) => {
-  const dir = ruleProject(t, `await new Promise((done) => process.stdout.write(${JSON.stringify(UNCLOSED)}, done)); return { kind: 'pass' }`)
-  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
+test('the wrapper reads hundreds of KiB of unclosed response starts within 3 s of the rule\'s answer (#289)', (t) => {
+  // Timed from the rule's answer, with no short deadline that a slow start could reach first (#308).
+  const dir = ruleProject(t, `await new Promise((done) => process.stdout.write(${JSON.stringify(UNCLOSED)}, done)); ${ANSWERED}; return { kind: 'pass' }`)
+  const res = runHook(dir)
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, UNCLOSED)
-  assert.ok(res.ms < 4000, `took ${res.ms} ms`)
+  assert.ok(sinceAnswer(dir, res) < 3000, `took ${sinceAnswer(dir, res)} ms after the answer`)
 })
 
 // Issue #289, review: a signal to the wrapper while a tree is already
@@ -1297,7 +1328,7 @@ test('a SIGTERM just after the deadline still stops a child that ignores SIGTERM
   const dir = ruleProject(t, STUBBORN)
   // The deadline counts from the wrapper's start, about when the rule records.
   await signalWrapper(dir, hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }), [[2300, 'SIGTERM']])
-  assert.equal(recorded(dir).length, 1)
+  assert.equal(recorded(dir).length, 1, slowStart(`${recorded(dir).length} pids recorded`))
   await assertGone(recorded(dir))
 })
 
@@ -1327,10 +1358,11 @@ async function signalAfterRule(dir, signals) {
 // Issue #289, second review: the signal path's grace period and its
 // listeners after the runs ended were untested (mutations N16, N10).
 test('a SIGTERM gives the child the grace period to stop a judge it started in a group of its own (#289)', { skip: !POSIX }, async (t) => {
-  // As a kiro-cli judge is started: the child kills the judge's group 200 ms after SIGTERM.
+  // As a kiro-cli judge is started: the child kills the judge's group 100 ms after SIGTERM, well under the
+  // 500 ms grace period. Its handler is in place before the pid is recorded, which the test waits for (#308).
   const dir = ruleProject(
     t,
-    "const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: true }); record(g.pid); process.on('SIGTERM', () => setTimeout(() => { process.kill(-g.pid, 'SIGKILL'); process.exit(143) }, 200)); await sleep()",
+    "const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: true }); process.on('SIGTERM', () => setTimeout(() => { process.kill(-g.pid, 'SIGKILL'); process.exit(143) }, 100)); record(g.pid); await sleep()",
   )
   const { signal } = await signalAfterRule(dir, [[300, 'SIGTERM']])
   assert.equal(signal, 'SIGTERM')
@@ -1338,8 +1370,10 @@ test('a SIGTERM gives the child the grace period to stop a judge it started in a
 })
 
 test('a second SIGTERM after the child died cannot cut short the stop of what is left in its group (#289)', { skip: !POSIX }, async (t) => {
-  // The child dies on SIGTERM; a process it started ignores SIGTERM and holds no pipe.
-  const dir = ruleProject(t, `record(spawn(process.execPath, ['-e', ${JSON.stringify("process.on('SIGTERM', () => {}); setInterval(() => {}, 1000)")}], { stdio: 'ignore' }).pid); await sleep()`)
+  // The child dies on SIGTERM; a process it started ignores SIGTERM and holds no pipe. That process writes `ready` once
+  // its handler is in place, and only then is its pid recorded, so the signals come after it (#308).
+  const started = "process.on('SIGTERM', () => {}); require('fs').writeFileSync(require('path').join(process.argv[1], 'ready'), ''); setInterval(() => {}, 1000)"
+  const dir = ruleProject(t, `const g = spawn(process.execPath, ['-e', ${JSON.stringify(started)}, ROOT], { stdio: 'ignore' }); while (!existsSync(join(ROOT, 'ready'))) await new Promise((done) => setTimeout(done, 10)); record(g.pid); await sleep()`)
   const { signal } = await signalAfterRule(dir, [[300, 'SIGTERM'], [200, 'SIGTERM']])
   assert.equal(signal, 'SIGTERM')
   await assertGone(recorded(dir))
@@ -1375,15 +1409,15 @@ test('a deadline that falls inside the drain keeps the exited child\'s verdict (
   )
   const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
   assert.equal(res.status, 0, res.stderr)
-  assert.equal(res.reason, 'Probity: answered just before the deadline')
+  assert.equal(res.reason, 'Probity: answered just before the deadline', slowStart(res.reason))
   await assertGone(recorded(dir))
 })
 
 test('a child that outlives SIGTERM at the deadline is killed after the grace period (#289)', { skip: !POSIX }, async (t) => {
   const dir = ruleProject(t, STUBBORN)
   const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
-  assert.match(res.reason ?? '', /took longer than 2 seconds/)
-  assert.equal(recorded(dir).length, 1)
+  assert.match(res.reason ?? '', /took longer than 2 seconds/, slowStart(res.reason))
+  assert.equal(recorded(dir).length, 1, slowStart(`${recorded(dir).length} pids recorded`))
   await assertGone(recorded(dir))
 })
 
@@ -1405,34 +1439,63 @@ test('a deny in time from one tree beats a timeout in another (#289)', { skip: !
   symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
   const res = runHook(project, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }), payload: { tool_input: { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` } } })
   assert.equal(res.status, 0, res.stderr)
-  assert.equal(res.reason, 'Probity: denied in time')
+  assert.equal(res.reason, 'Probity: denied in time', slowStart(res.reason))
 })
 
-test('a child gets the grace period after SIGTERM to stop what it started (#289)', { skip: !POSIX }, (t) => {
-  const dir = ruleProject(
+/**
+ * Starts `script` as {@link startProbity} starts a Probity child, waits
+ * for the `ready` file it writes once its SIGTERM handler is in place, and
+ * only then gives the runs a deadline 50 ms out. The stop at the deadline
+ * is timed from there, whatever start-up took on a busy machine: with the
+ * wrapper's 2-second deadline, counted from the wrapper's start, the
+ * signal could come before the handler was in place (#308).
+ */
+async function stopAtDeadlineOnceReady(t, script) {
+  const { startProbity, runUntil } = await import('./probity-claude-runs.mjs')
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'probity-claude-grace-')))
+  const bin = join(dir, 'child.cjs')
+  writeFileSync(bin, script)
+  const handle = startProbity(bin, [dir], dir, hookEnv(), '')
+  t.after(() => {
+    try {
+      process.kill(-handle.child.pid, 'SIGKILL')
+    } catch {
+      // Already gone.
+    }
+    rmSync(dir, { recursive: true, force: true })
+  })
+  assert.ok(await waitFor(() => existsSync(join(dir, 'ready')), 15_000), 'the SIGTERM handler was never put in place')
+  const [run] = await runUntil([handle], Date.now() + 50)
+  return { dir, run }
+}
+
+// Each clean-up takes 100 ms, well under the 1-second grace period at the deadline.
+const CLEAN_UP = "setTimeout(() => { require('fs').appendFileSync(require('path').join(dir, 'stopped'), 'yes'); process.exit(0) }, 100)"
+
+test('a child gets the grace period after SIGTERM to stop what it started (#289)', { skip: !POSIX }, async (t) => {
+  const { dir, run } = await stopAtDeadlineOnceReady(
     t,
-    "process.on('SIGTERM', () => setTimeout(() => { appendFileSync(join(ROOT, 'stopped'), 'yes'); process.exit(0) }, 200)); await sleep()",
+    `const dir = process.argv[2]; process.on('SIGTERM', () => ${CLEAN_UP}); require('fs').writeFileSync(require('path').join(dir, 'ready'), ''); setInterval(() => {}, 1000)`,
   )
-  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
-  assert.match(res.reason ?? '', /took longer than 2 seconds/)
+  assert.equal(run.timedOut, true)
   assert.ok(existsSync(join(dir, 'stopped')), 'the child was killed before it could clean up')
 })
 
-test('what a child started gets the grace period too, after the child itself is gone (#289)', { skip: !POSIX }, (t) => {
-  // Probity dies on SIGTERM at once; the process it started takes 200 ms to finish.
-  const dir = ruleProject(
+test('what a child started gets the grace period too, after the child itself is gone (#289)', { skip: !POSIX }, async (t) => {
+  // The child dies on SIGTERM at once; the process it started takes 100 ms to finish.
+  const started = `const dir = process.argv[1]; process.on('SIGTERM', () => ${CLEAN_UP}); require('fs').writeFileSync(require('path').join(dir, 'ready'), ''); setInterval(() => {}, 1000)`
+  const { dir, run } = await stopAtDeadlineOnceReady(
     t,
-    `spawn(process.execPath, ['-e', ${JSON.stringify("process.on('SIGTERM', () => setTimeout(() => { require('fs').appendFileSync(process.argv[1], 'yes'); process.exit(0) }, 200)); setInterval(() => {}, 1000)")}, join(ROOT, 'stopped')], { stdio: 'ignore' }); await sleep()`,
+    `require('child_process').spawn(process.execPath, ['-e', ${JSON.stringify(started)}, process.argv[2]], { stdio: 'ignore' }); setInterval(() => {}, 1000)`,
   )
-  const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
-  assert.match(res.reason ?? '', /took longer than 2 seconds/)
+  assert.equal(run.timedOut, true)
   assert.ok(existsSync(join(dir, 'stopped')), 'the process Probity started was killed before it could clean up')
 })
 
 test('a pipe holder that needs a moment to stop after the drain gets the grace period (#289)', { skip: !POSIX }, async (t) => {
-  // The child allows and exits; the process it started holds its stdout and takes 200 ms to finish on SIGTERM.
-  const holder = "process.on('SIGTERM', () => setTimeout(() => { require('fs').appendFileSync(process.argv[1], 'yes'); process.exit(0) }, 200)); setInterval(() => {}, 1000)"
-  const dir = ruleProject(t, `record(spawn(process.execPath, ['-e', ${JSON.stringify(holder)}, join(ROOT, 'stopped')], { stdio: ['ignore', 'inherit', 'inherit'] }).pid); return { kind: 'pass' }`)
+  // The child allows and exits once the process it started, which holds its stdout and takes 100 ms to finish on SIGTERM, has its handler in place (#308).
+  const holder = "const dir = process.argv[1]; process.on('SIGTERM', () => setTimeout(() => { require('fs').appendFileSync(require('path').join(dir, 'stopped'), 'yes'); process.exit(0) }, 100)); require('fs').writeFileSync(require('path').join(dir, 'ready'), ''); setInterval(() => {}, 1000)"
+  const dir = ruleProject(t, `record(spawn(process.execPath, ['-e', ${JSON.stringify(holder)}, ROOT], { stdio: ['ignore', 'inherit', 'inherit'] }).pid); while (!existsSync(join(ROOT, 'ready'))) await new Promise((done) => setTimeout(done, 10)); return { kind: 'pass' }`)
   const res = runHook(dir)
   assert.equal(res.status, 0, res.stderr)
   assert.equal(res.stdout, '')

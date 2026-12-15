@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+**`kiroJudge` takes a `now` clock** ([#308](https://github.com/JJChill/agent-skills/issues/308)). The time left before `PROBITY_HOOK_DEADLINE_MS` is read from it, so a test can give a fixed clock and expect an exact run timeout.
+
+- **Before:** the time left was read from `Date.now()` only.
+- **Now:** `kiroJudge({ now })` reads it from `now()`, epoch milliseconds. Without it, `Date.now` is used as before. It is a function parameter only: nothing in the environment sets it.
+- **Migration:** none.
+
 **Two hook calls making the path-hash key at the same moment both keep their paths** ([#267](https://github.com/JJChill/agent-skills/issues/267)). With `PROBITY_DECISION_LOG_PATHS=hash`, the first hook call makes the key: it writes the key under a private name, links it into place, and removes the private name. Between the last two steps the key has two links, and the decision log reads no file with two links.
 
 - **Before:** a second hook call that read the key in that moment was refused it and wrote its line without paths (`missing: ["paths"]`). It could happen once, to one line, the first time the key was made.
