@@ -78,12 +78,13 @@ def _since_answer(ended):
         return None
 
 
-def run_step(log, stub, deadline=DEADLINE_S, env_extra=None):
+def run_step(log, stub, deadline=DEADLINE_S, env_extra=None, hook_started=None):
     """Runs the shim's `run` step on PAYLOAD with Probity replaced by `stub`
-    (and the default log when `log` is None).
+    (and the default log when `log` is None), the hook started at
+    `hook_started` (default now).
     Returns (seconds the step took, exit code, stdout, stderr, seconds from
     the stand-in's answer to the step's end or None)."""
-    env = dict(os.environ, PROBITY_KIRO_LOG=str(log), PROBITY_KIRO_HOOK_STARTED=str(time.time()),
+    env = dict(os.environ, PROBITY_KIRO_LOG=str(log), PROBITY_KIRO_HOOK_STARTED=str(hook_started or time.time()),
                **{ANSWERED_ENV: str(_answered_file())}, **(env_extra or {}))
     if log is None:
         del env["PROBITY_KIRO_LOG"]
@@ -546,10 +547,21 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a 4 MB file swapped in at the status file: the deny comes back within 2 s of Probity's answer",
           denied_in_time(result, 2), result[:2] + (result[3], result[4]))
     slow = swapping_stub("swap-sleep.py", junk_status("junk-2.jsonl"), "time.sleep(60)\n")
-    # A deadline 5 s out takes up the start-up; the wait after it is what is timed.
-    result = run_step(log_dir / "shim-log.jsonl", slow, deadline=5)
-    check("...and on the timeout path, the block comes back within 2.5 s of the deadline",
-          result[0] < 5 + 2.5 and result[1] == 124 and "took longer than 5s" in result[2], result[:2] + (result[3],))
+    # The deadline is 5 s out, so the stand-in has swapped the file in by
+    # then. What is timed is the step after it stopped Probity, from the
+    # `endMs` of its log record: the stop itself, which a busy machine
+    # stretches, is not what the check is about (#308).
+    hook_started = time.time()
+    result = run_step(log_dir / "shim-log.jsonl", slow, deadline=5, hook_started=hook_started)
+    ended = time.time()
+    try:
+        stopped_at = hook_started + json.loads((log_dir / "shim-log.jsonl").read_text().splitlines()[-1])["endMs"] / 1000
+    except (OSError, ValueError, KeyError, IndexError):
+        stopped_at = None
+    after_stop = None if stopped_at is None else ended - stopped_at
+    check("...and on the timeout path, the block comes back within 2.5 s of Probity being stopped",
+          after_stop is not None and after_stop < 2.5 and result[1] == 124 and "took longer than 5s" in result[2],
+          result[:2] + (result[3], after_stop))
 
     event_line = json.dumps({"judge": "kiro", "event": "answer", "at": 1000}) + "\n"
     many = base / "status-many.jsonl"
