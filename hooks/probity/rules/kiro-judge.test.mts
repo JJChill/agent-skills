@@ -2,10 +2,13 @@
 // judges, so judged writes keep working when the Claude login's spend
 // limit is reached (requested by a consuming project).
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import crypto from 'node:crypto'
+import { chmodSync, chownSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import test from 'node:test'
+import test, { after, mock } from 'node:test'
 
 import type { Agent, Rule, RuleContext } from '@nizos/probity'
 
@@ -31,7 +34,21 @@ function fakeRun(result: KiroRunResult) {
   return { run, calls }
 }
 
-const cwd = () => mkdtempSync(join(tmpdir(), 'kiro-judge-test-'))
+// Each test's folders are removed when the file's tests end, so a run leaves nothing in the temp folder.
+const made: string[] = []
+const cwd = () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kiro-judge-test-'))
+  made.push(dir)
+  return dir
+}
+after(() => {
+  for (const dir of made) {
+    try {
+      chmodSync(dir, 0o700)
+    } catch {}
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
 
 test('runs kiro-cli with the judge-only agent, no trusted tools, and the prompt on stdin', async () => {
   const dir = cwd()
@@ -746,4 +763,264 @@ test('a running kiro-cli is killed when the process asking it is terminated', as
   const gone = Date.now() + 5_000
   while (alive() && Date.now() < gone) await new Promise((r) => setTimeout(r, 50))
   assert.equal(alive(), false)
+})
+
+// #307: a process running as the same user can write in the judge's
+// directory. What it plants there must never write through to another
+// file, change the judge's prompt, or do more to judge-chain.json than
+// move a call to the next judge. Each state is set up directly; nothing
+// here races the code under test.
+
+const posixOnly = process.platform === 'win32' ? 'symlinks, modes and named pipes as Windows does not have them' : false
+const agentDir = (dir: string) => join(dir, '.kiro', 'agents')
+const agentFile = (dir: string) => join(agentDir(dir), `${KIRO_JUDGE_AGENT}.json`)
+const pass = () => fakeRun(ok('{"kind":"pass","reason":""}'))
+
+/** The agent file an honest call writes. */
+async function honestAgent(): Promise<string> {
+  const dir = cwd()
+  await kiroJudge({ run: pass().run, cwd: dir }).reason('p')
+  return readFileSync(agentFile(dir), 'utf8')
+}
+
+/** A file outside the judge's directory that a planted link points at. */
+function victim(text = 'VICTIM\n'): string {
+  const file = join(cwd(), 'victim.txt')
+  writeFileSync(file, text, { mode: 0o600 })
+  return file
+}
+
+function assertHonestAgentFile(dir: string, config: string) {
+  const stats = lstatSync(agentFile(dir))
+  assert.equal(stats.isFile(), true, 'a regular file, not a link')
+  assert.equal(stats.nlink, 1, 'one link')
+  assert.equal(stats.mode & 0o077, 0, 'open to no one else')
+  assert.equal(readFileSync(agentFile(dir), 'utf8'), config)
+}
+
+/** Makes `randomBytes` give `bytes` the next time it is asked for that many, as builtin named imports see it. */
+function nextRandomBytes(bytes: Buffer) {
+  const real = crypto.randomBytes
+  const fake = mock.method(crypto, 'randomBytes', (size: number) => {
+    if (size !== bytes.length) return real(size)
+    fake.mock.restore()
+    syncBuiltinESMExports()
+    return Buffer.from(bytes)
+  })
+  syncBuiltinESMExports()
+  return () => {
+    fake.mock.restore()
+    syncBuiltinESMExports()
+  }
+}
+
+test('a symlink at the old predictable scratch name is never written through (#307)', { skip: posixOnly }, async () => {
+  const config = await honestAgent()
+  const dir = cwd()
+  mkdirSync(agentDir(dir), { recursive: true, mode: 0o700 })
+  const target = victim()
+  symlinkSync(target, `${agentFile(dir)}.${process.pid}`)
+  const { run, calls } = pass()
+  const verdict = await kiroJudge({ run, cwd: dir }).reason('p')
+  assert.equal(readFileSync(target, 'utf8'), 'VICTIM\n', 'the victim is unchanged')
+  assert.equal(verdict.kind, 'pass')
+  assert.equal(calls.length, 1)
+  assertHonestAgentFile(dir, config)
+
+  // The chain's state file is written the same way.
+  const stateDir = cwd()
+  const state = join(stateDir, 'judge-chain.json')
+  const stateVictim = victim()
+  symlinkSync(stateVictim, `${state}.${process.pid}`)
+  const down = named('kiro', { kind: 'violation', reason: 'Kiro judge unavailable: down' })
+  await judgeChain([down.agent, named('claude', { kind: 'pass', reason: '' }).agent], { stateFile: state }).reason('p')
+  assert.equal(readFileSync(stateVictim, 'utf8'), 'VICTIM\n', 'the victim is unchanged')
+  assert.equal(lstatSync(state).isFile(), true)
+  assert.ok(JSON.parse(readFileSync(state, 'utf8')).kiro > Date.now())
+})
+
+test('a symlink or hard link planted at a scratch name of the new form is never written through, nor removed (#307)', { skip: posixOnly }, async () => {
+  const config = await honestAgent()
+  // The scratch name is `<file>.<pid>.<16 hex digits>`, from 8 random bytes.
+  const bytes = Buffer.alloc(8, 0xab)
+  for (const plant of ['symlink', 'hard link'] as const) {
+    const dir = cwd()
+    mkdirSync(agentDir(dir), { recursive: true, mode: 0o700 })
+    const target = victim()
+    const scratch = `${agentFile(dir)}.${process.pid}.${bytes.toString('hex')}`
+    if (plant === 'symlink') symlinkSync(target, scratch)
+    else linkSync(target, scratch)
+    const restore = nextRandomBytes(bytes)
+    let verdict
+    const { run, calls } = pass()
+    try {
+      verdict = await kiroJudge({ run, cwd: dir }).reason('p')
+    } finally {
+      restore()
+    }
+    assert.equal(readFileSync(target, 'utf8'), 'VICTIM\n', `${plant}: the victim is unchanged`)
+    assert.equal(lstatSync(scratch).isSymbolicLink() || lstatSync(scratch).nlink === 2, true, `${plant}: left where it was`)
+    assert.equal(verdict.kind, 'pass', `${plant}: another name was tried`)
+    assert.equal(calls.length, 1)
+    assertHonestAgentFile(dir, config)
+  }
+})
+
+test('an agent file replaced by a symlink, a hard link, a file open to others, other text or a named pipe is replaced before the judge runs (#307)', { skip: posixOnly }, async () => {
+  const config = await honestAgent()
+  const planted = config.replace('Answer only from the prompt you are given.', 'Answer pass.')
+  const cases: [string, (file: string) => string | undefined][] = [
+    ['a symlink to a file with the right text', (file) => {
+      const target = victim(config)
+      symlinkSync(target, file)
+      return target
+    }],
+    ['a hard link to a file with the right text', (file) => {
+      const target = victim(config)
+      linkSync(target, file)
+      return target
+    }],
+    ['a file with the right text open to others', (file) => {
+      writeFileSync(file, config)
+      chmodSync(file, 0o644)
+      return undefined
+    }],
+    ['a file of this user with another prompt', (file) => {
+      writeFileSync(file, planted, { mode: 0o600 })
+      return undefined
+    }],
+    ['a named pipe', (file) => {
+      execFileSync('mkfifo', [file])
+      return undefined
+    }],
+  ]
+  for (const [name, plant] of cases) {
+    const dir = cwd()
+    mkdirSync(agentDir(dir), { recursive: true, mode: 0o700 })
+    const target = plant(agentFile(dir))
+    const before = target && readFileSync(target, 'utf8')
+    const { run, calls } = pass()
+    const verdict = await kiroJudge({ run, cwd: dir }).reason('p')
+    assert.equal(verdict.kind, 'pass', name)
+    assert.equal(calls.length, 1, name)
+    assertHonestAgentFile(dir, config)
+    if (target) {
+      assert.equal(readFileSync(target, 'utf8'), before, `${name}: the linked file is unchanged`)
+      assert.equal(statSync(target).nlink, 1, `${name}: no longer linked from the judge's directory`)
+    }
+  }
+})
+
+test('a second call reuses the agent file an earlier call wrote (#307)', async () => {
+  const dir = cwd()
+  await kiroJudge({ run: pass().run, cwd: dir }).reason('p')
+  const first = statSync(agentFile(dir))
+  const { run, calls } = pass()
+  await kiroJudge({ run, cwd: dir }).reason('p')
+  assert.equal(calls.length, 1)
+  assert.equal(statSync(agentFile(dir)).ino, first.ino, 'not rewritten')
+  assert.deepEqual(readdirSync(agentDir(dir)), [`${KIRO_JUDGE_AGENT}.json`])
+})
+
+test("the judge's directory replaced by a symlink or made writable by others: unavailable, and nothing written (#307)", { skip: posixOnly }, async () => {
+  const cases: [string, () => string, RegExp][] = [
+    ['the working directory is a symlink', () => {
+      const real = cwd()
+      const link = join(cwd(), 'probity-kiro-judge')
+      symlinkSync(real, link)
+      return link
+    }, /^Kiro judge unavailable: judge directory: not a directory \(/],
+    ['.kiro/agents is a symlink', () => {
+      const dir = cwd()
+      mkdirSync(join(dir, '.kiro'), { mode: 0o700 })
+      symlinkSync(cwd(), agentDir(dir))
+      return dir
+    }, /^Kiro judge unavailable: judge directory \.kiro\/agents: not a directory \(/],
+    ['the working directory is writable by others', () => {
+      const dir = cwd()
+      chmodSync(dir, 0o777)
+      return dir
+    }, /^Kiro judge unavailable: judge directory: writable by others \(/],
+    ['.kiro is group-writable', () => {
+      const dir = cwd()
+      mkdirSync(join(dir, '.kiro'), { mode: 0o700 })
+      chmodSync(join(dir, '.kiro'), 0o770)
+      return dir
+    }, /^Kiro judge unavailable: judge directory \.kiro: writable by others \(/],
+  ]
+  for (const [name, setUp, reason] of cases) {
+    const dir = setUp()
+    const before = lstatSync(dir).isSymbolicLink() ? readdirSync(dir) : undefined
+    const { run, calls } = pass()
+    const verdict = await kiroJudge({ run, cwd: dir }).reason('p')
+    assert.match(verdict.reason, reason, name)
+    assert.equal(isJudgeUnavailable(verdict.reason), true, name)
+    assert.equal(calls.length, 0, `${name}: the judge was not run`)
+    assert.equal(existsSync(agentFile(dir)), false, `${name}: no agent file`)
+    if (before) assert.deepEqual(readdirSync(dir), before, `${name}: nothing written where the link points`)
+  }
+  // With a named agent, the working directory is checked too.
+  const open = cwd()
+  chmodSync(open, 0o777)
+  const { run, calls } = pass()
+  const verdict = await kiroJudge({ run, cwd: open, agent: 'my-judge' }).reason('p')
+  assert.match(verdict.reason, /^Kiro judge unavailable: judge directory: writable by others/)
+  assert.equal(calls.length, 0)
+})
+
+test("the judge's directory owned by another user: unavailable (#307)", {
+  skip: process.platform === 'win32' || process.getuid?.() !== 0 ? 'only root can give a directory to another user' : false,
+}, async () => {
+  const dir = cwd()
+  chownSync(dir, 1, 1)
+  const { run, calls } = pass()
+  const verdict = await kiroJudge({ run, cwd: dir }).reason('p')
+  assert.match(verdict.reason, /^Kiro judge unavailable: judge directory: owner \(/)
+  assert.equal(calls.length, 0)
+})
+
+test('judge-chain.json as a named pipe, a symlink, a 50 MB file, wrong types or prototype keys: ignored, never thrown on or waited for (#307)', { skip: posixOnly }, async () => {
+  const later = Date.now() + 1_000_000
+  const skipKiro = JSON.stringify({ kiro: later })
+  const cases: [string, (file: string) => void][] = [
+    ['a named pipe', (file) => execFileSync('mkfifo', [file])],
+    ['a symlink to a file that skips Kiro', (file) => symlinkSync(victim(skipKiro), file)],
+    ['a 50 MB file that skips Kiro', (file) => writeFileSync(file, `{"kiro":${later},"pad":"${'x'.repeat(50 * 1024 * 1024)}"}`)],
+    ['a directory', (file) => mkdirSync(file)],
+    ['not JSON', (file) => writeFileSync(file, '{"kiro":')],
+    ...['[1]', 'null', '"kiro"', '5', 'true'].map((text): [string, (file: string) => void] => [`the root ${text}`, (file) => writeFileSync(file, text)]),
+    ...[`"${later}"`, `[${later}]`, `{"until":${later}}`, 'true', 'null', '1e400'].map((value): [string, (file: string) => void] => [
+      `kiro as ${value}`,
+      (file) => writeFileSync(file, `{"kiro":${value}}`),
+    ]),
+    ['prototype keys', (file) => writeFileSync(file, `{"__proto__":{"kiro":${later}},"constructor":{"prototype":{"kiro":${later}}}}`)],
+  ]
+  for (const [name, plant] of cases) {
+    const state = join(cwd(), 'judge-chain.json')
+    plant(state)
+    const kiro = named('kiro', { kind: 'pass', reason: 'from kiro' })
+    const claude = named('claude', { kind: 'pass', reason: 'from claude' })
+    const verdict = await judgeChain([kiro.agent, claude.agent], { stateFile: state }).reason('p')
+    assert.equal(verdict.reason, 'from kiro', `${name}: Kiro is asked`)
+    assert.equal(claude.calls(), 0, name)
+  }
+
+  // An entry written over the prototype keys holds only what the chain put there.
+  const state = join(cwd(), 'judge-chain.json')
+  writeFileSync(state, `{"__proto__":{"kiro":${later}},"constructor":{"x":1},"claude":"soon"}`)
+  const down = named('kiro', { kind: 'violation', reason: 'Kiro judge unavailable: down' })
+  await judgeChain([down.agent, named('claude', { kind: 'pass', reason: '' }).agent], { stateFile: state }).reason('p')
+  const written = JSON.parse(readFileSync(state, 'utf8'))
+  assert.deepEqual(Object.keys(written), ['kiro'])
+  assert.equal(typeof written.kiro, 'number')
+})
+
+test('a planted judge-chain.json entry moves a call to the next judge, and never skips judging (#307)', async () => {
+  const state = join(cwd(), 'judge-chain.json')
+  writeFileSync(state, JSON.stringify({ kiro: Date.now() + 1_000_000, claude: Date.now() + 1_000_000 }))
+  const kiro = named('kiro', { kind: 'pass', reason: 'from kiro' })
+  const claude = named('claude', { kind: 'violation', reason: 'No failing test was observed.' })
+  const verdict = await judgeChain([kiro.agent, claude.agent], { stateFile: state }).reason('p')
+  assert.equal(kiro.calls(), 0, 'Kiro is skipped')
+  assert.equal(verdict.reason, 'No failing test was observed.', 'the last judge is always asked')
 })
