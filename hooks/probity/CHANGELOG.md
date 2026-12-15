@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+**The Kiro shim reads the judges' status file through its own descriptor** ([#316](https://github.com/JJChill/agent-skills/issues/316)). The run step made the status file with `mkstemp`, closed it, and opened the path again after Probity ended. On a machine with an on-access file scanner, a large file renamed onto that path held the `open()` for as long as the scan took, up to about 5.4 s in one measurement, and the step's 0.5 s timer cannot cut an `open()` short.
+
+- **Before:** the events were read by opening `$PROBITY_JUDGE_STATUS` again, so a file renamed over it was opened and read, and a symlink or named pipe swapped in read as no events. A `SIGTERM` to the run step left the status file behind and Probity running.
+- **Now:** the run step keeps the descriptor `mkstemp` returned and reads the events through it, from the start, at most 1 MiB within 0.5 s. Nothing put at the path is opened, so the verdict is not held by a scan of it. Events Probity wrote before such a swap are reported; events written after it went to the new file and are lost. Probity still gets the path and appends through it; it inherits no descriptor of the file, as before. The file at the path is removed on every exit, and `SIGTERM`, `SIGINT` or `SIGHUP` to the run step now stops Probity and removes the file too. `read_events(path)` still reads by path for callers that have only a path.
+- **Migration:** `/probity-update` refreshes the vendored shim.
+
 **The Kiro shim's transcript temp file can no longer stall the hook or overwrite another file** ([#306](https://github.com/JJChill/agent-skills/issues/306)). The shim made a temp file with `mktemp` and then wrote the transcript to it through a shell redirect, which opens the name again. A process running as the same user that swapped a named pipe in at that name between the two stalled the hook before Probity started, with no deadline, until kiro-cli 3.x let the call through at 60 s. A symlink swapped in had its target overwritten with the transcript.
 
 - **Before:** `mktemp` in `$TMPDIR`, then `python3 kiro-transcript-to-claude.py … >"$TRANSCRIPT_TMP"`, with no time limit; the clean-up was `rm -f` on that path, and a `SIGTERM` to the shim left the file behind.

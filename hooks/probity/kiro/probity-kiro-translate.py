@@ -583,23 +583,22 @@ def _bounded(seconds, fn, *args):
         signal.signal(signal.SIGALRM, previous if previous is not None else signal.SIG_DFL)
 
 
-def _read_status(path, limit):
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return []
-        chunks, size = [], 0
-        while size < limit:
-            try:
-                chunk = os.read(fd, min(65536, limit - size))
-            except BlockingIOError:
-                break
-            if not chunk:
-                break
-            chunks.append(chunk)
-            size += len(chunk)
-    finally:
-        os.close(fd)
+def _read_status_fd(fd, limit):
+    """The judge events in the open file `fd`, read from its start, at most
+    `limit` bytes; none unless it is a regular file."""
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        return []
+    os.lseek(fd, 0, os.SEEK_SET)
+    chunks, size = [], 0
+    while size < limit:
+        try:
+            chunk = os.read(fd, min(65536, limit - size))
+        except BlockingIOError:
+            break
+        if not chunk:
+            break
+        chunks.append(chunk)
+        size += len(chunk)
     lines = b"".join(chunks).split(b"\n")
     if size >= limit:
         lines.pop()  # The cap may have cut through it.
@@ -622,16 +621,38 @@ def _read_status(path, limit):
     return events
 
 
+def _read_status(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        return _read_status_fd(fd, limit)
+    finally:
+        os.close(fd)
+
+
 def read_events(path, limit=STATUS_READ_LIMIT):
-    """The judge events Probity appended to $PROBITY_JUDGE_STATUS (JSONL).
-    Read after Probity's deadline, so a named pipe swapped in at the path
-    is opened without blocking and, like anything but a plain file, not
-    read; at most `limit` bytes are read, within 0.5 s, so a large file
-    swapped in can't hold back the verdict either (#268). A file that
-    can't be read in time reads as no events. An event whose judge name
-    isn't one of the short names Probity writes (JUDGE_NAME) is dropped."""
+    """The judge events in the status file at `path` (JSONL), for a caller
+    that has only a path; the run step reads through its descriptor
+    (read_status_events). A named pipe at the path is opened without
+    blocking and, like anything but a plain file, not read; at most `limit`
+    bytes are read, within 0.5 s (#268). A file that can't be read in time
+    reads as no events. An event whose judge name isn't one of the short
+    names Probity writes (JUDGE_NAME) is dropped. The open itself can be
+    held past the timer, by an on-access scanner for one (#316)."""
     try:
         return _bounded(STATUS_READ_LIMIT_S, _read_status, path, limit)
+    except (OSError, _Overrun):
+        return []
+
+
+def read_status_events(fd, limit=STATUS_READ_LIMIT):
+    """The judge events Probity appended to $PROBITY_JUDGE_STATUS, read
+    through the descriptor the run step created the file with (#316).
+    Nothing put at the path is opened: a file renamed over it, a symlink or
+    a named pipe. Events Probity wrote after such a swap went to the new
+    file, so they are lost. Probity, or anything it started, can still
+    grow the real file, so at most `limit` bytes are read, within 0.5 s."""
+    try:
+        return _bounded(STATUS_READ_LIMIT_S, _read_status_fd, fd, limit)
     except (OSError, _Overrun):
         return []
 
@@ -1127,11 +1148,6 @@ def _run(argv):
         payload = {}
     payload = payload if isinstance(payload, dict) else {}
     tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
-    fd, status_path = tempfile.mkstemp(prefix="probity-judge-status.")
-    os.close(fd)
-    env = dict(os.environ, PROBITY_JUDGE_STATUS=status_path)
-    if seconds > 0:
-        env["PROBITY_HOOK_DEADLINE_MS"] = str(int((started + seconds) * 1000))
     log = log_path()
     record = {
         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started)),
@@ -1151,6 +1167,18 @@ def _run(argv):
             continue
     if stages:
         record["stages"] = stages
+    # A signal (the host stopping the hook) ends the step through its
+    # finally, so Probity is stopped and the status file removed.
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(signum, _signalled)
+    # The descriptor is kept, and the events are read through it after
+    # Probity ends, so nothing put at the path is opened (#316). Probity
+    # appends through the path; it does not inherit the descriptor
+    # (mkstemp's is not inheritable, and Popen closes the rest).
+    status_fd, status_path = tempfile.mkstemp(prefix="probity-judge-status.")
+    env = dict(os.environ, PROBITY_JUDGE_STATUS=status_path)
+    if seconds > 0:
+        env["PROBITY_HOOK_DEADLINE_MS"] = str(int((started + seconds) * 1000))
     process = None
     try:
         record["probityStartMs"] = ms(time.time())
@@ -1176,7 +1204,7 @@ def _run(argv):
                     continue
             process.wait()
             now = time.time()
-            events = read_events(status_path)
+            events = read_status_events(status_fd)
             message = timeout_message(seconds, events, started, now, log)
             record.update(outcome="timeout", endMs=ms(now), reason=message[:LOG_REASON_LIMIT],
                           judges=[dict(e, atMs=ms(e["at"] / 1000)) for e in events])
@@ -1189,7 +1217,7 @@ def _run(argv):
         reason = deny_reason(text)
         outcome = "deny" if reason else ("allow" if process.returncode == 0 else "error")
         record.update(outcome=outcome, exit=process.returncode, endMs=ms(time.time()),
-                      judges=[dict(e, atMs=ms(e["at"] / 1000)) for e in read_events(status_path)])
+                      judges=[dict(e, atMs=ms(e["at"] / 1000)) for e in read_status_events(status_fd)])
         if reason:
             record["reason"] = reason[:LOG_REASON_LIMIT]
         write_log(log, record)
@@ -1218,6 +1246,20 @@ def _run(argv):
             os.unlink(status_path)
         except OSError:
             pass
+        os.close(status_fd)
+
+
+class _Signalled(BaseException):
+    """A signal that ends the run step; BaseException, so cmd_run's
+    handler for the shim's own errors lets it through."""
+
+    def __init__(self, signum):
+        super().__init__(signum)
+        self.signum = signum
+
+
+def _signalled(signum, frame):
+    raise _Signalled(signum)
 
 
 def cmd_install():
@@ -1254,7 +1296,10 @@ def main(argv):
     if mode == "deadline":
         return cmd_deadline()
     if mode == "run":
-        return cmd_run(argv[2:])
+        try:
+            return cmd_run(argv[2:])
+        except _Signalled as signalled:
+            return 128 + signalled.signum
     sys.stderr.write("usage: probity-kiro-translate.py {event|reason|transcript-path|transcript|transcript-clean|deadline|run|install|note}\n")
     return 64
 
