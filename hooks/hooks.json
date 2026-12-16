@@ -32,6 +32,17 @@
           }
         ]
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Write|Edit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "SCRIPT=\"${CLAUDE_PLUGIN_ROOT}/hooks/probity-route.mjs\"; [ -f \"$SCRIPT\" ] || exit 0; exec node \"$SCRIPT\""
+          }
+        ]
+      }
     ]
   }
 }
