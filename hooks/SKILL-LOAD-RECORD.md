@@ -32,6 +32,19 @@ Each line:
 jq -r '.skill' ~/.local/state/agent-skills/skill-loads.jsonl | sort | uniq -c | sort -rn
 ```
 
+### Cloud sessions: a directory that outlives the session
+
+In a cloud session `~/.local/state` is on the container's disk and is gone when the session ends. Set `AGENT_SKILLS_LOAD_DIR` to an absolute path in a folder that persists, such as a Claude project's shared folder (`/mnt/project-files/skill-loads`), in the cloud environment's settings. Then:
+
+- Each session writes its own file, `<session id>.jsonl`, in that directory, and nothing goes to the default record. A shared folder can be written by several threads at once, and one file per session means they never append to the same file. A session id that is not plain letters, digits, `_` or `-` is written as `unknown-session.jsonl`.
+- The directory is created when missing, but its parent never is: in a session without the shared folder, nothing is recorded rather than a stray copy made elsewhere.
+- The directory is not required to belong to the current user, and modes are set where the file system allows. A shared mount (the project folder is rclone) reports another owner and ignores `chmod`, so anyone with access to that folder can read the lines.
+- A relative value is ignored, as a relative `XDG_STATE_HOME` is. A symlinked directory or a symlink or FIFO at the session's file means nothing is written.
+
+```bash
+cat /mnt/project-files/skill-loads/*.jsonl | jq -r '.skill' | sort | uniq -c | sort -rn
+```
+
 ## Turning it off
 
 Recording is on by default. Set `AGENT_SKILLS_SKILL_LOADS=off` in the environment Claude Code starts from to turn it off; unset or empty counts as on. The default is the `default_state=on` line in the script.
