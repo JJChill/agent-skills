@@ -143,4 +143,57 @@ mkdir -p "$home" "$tmp_dir/project"
 [ ! -e "$tmp_dir/project/relative-state" ] || fail "relative XDG_STATE_HOME was used"
 [ -s "$home/.local/state/agent-skills/skill-loads.jsonl" ] || fail "record not written under HOME"
 
+# AGENT_SKILLS_LOAD_DIR writes one file per session in that directory,
+# for a shared folder that outlives the session (cloud project threads).
+# Nothing goes to the default record.
+shared="$tmp_dir/shared"
+mkdir -p "$shared"
+load_dir="$shared/skill-loads"
+default_state="$tmp_dir/default-state"
+in_dir() { printf '%s' "$2" | AGENT_SKILLS_LOAD_DIR="$1" XDG_STATE_HOME="$default_state" bash "$script"; }
+out=$(in_dir "$load_dir" "$skill_payload") || fail "hook failed with AGENT_SKILLS_LOAD_DIR"
+[ -z "$out" ] || fail "hook printed output with AGENT_SKILLS_LOAD_DIR: $out"
+in_dir "$load_dir" "$skill_payload"
+in_dir "$load_dir" "$typed_payload"
+[ "$(wc -l < "$load_dir/s1.jsonl" | tr -d ' ')" = 2 ] || fail "session s1 not recorded in its own file"
+[ "$(wc -l < "$load_dir/s2.jsonl" | tr -d ' ')" = 1 ] || fail "session s2 not recorded in its own file"
+jq -e '.skill == "agent-skills:spec" and .session == "s2"' "$load_dir/s2.jsonl" >/dev/null \
+  || fail "per-session record wrong: $(cat "$load_dir/s2.jsonl")"
+[ ! -e "$default_state/agent-skills" ] || fail "AGENT_SKILLS_LOAD_DIR also wrote the default record"
+
+# A shared mount may report another owner and ignore chmod (rclone does):
+# the configured directory is the user's choice, so ownership is not required.
+# Simulating another owner needs root (cloud sessions run as root).
+if [ "$(id -u)" = 0 ] && id nobody >/dev/null 2>&1; then
+  foreign="$shared/foreign"
+  mkdir -p "$foreign"
+  printf '%s\n' '{"skill":"earlier"}' > "$foreign/s1.jsonl"
+  chown nobody "$foreign" "$foreign/s1.jsonl"
+  in_dir "$foreign" "$skill_payload"
+  [ "$(wc -l < "$foreign/s1.jsonl" | tr -d ' ')" = 2 ] || fail "a load directory owned by another user was not written"
+fi
+
+# A session id that is not a plain name is not used as a file name.
+in_dir "$load_dir" '{"hook_event_name":"PostToolUse","session_id":"../escape","cwd":"/","tool_name":"Skill","tool_input":{"skill":"x"}}'
+in_dir "$load_dir" '{"hook_event_name":"PostToolUse","cwd":"/","tool_name":"Skill","tool_input":{"skill":"y"}}'
+[ ! -e "$shared/escape.jsonl" ] || fail "session id escaped the load directory"
+[ "$(cat "$load_dir"/unknown-session.jsonl | wc -l | tr -d ' ')" = 2 ] \
+  || fail "unusable session ids not recorded under unknown-session"
+
+# The directory itself is created, but never its parent: a path set for
+# project threads must not invent the shared folder elsewhere.
+in_dir "$tmp_dir/missing-parent/skill-loads" "$skill_payload"
+[ ! -e "$tmp_dir/missing-parent" ] || fail "parent of AGENT_SKILLS_LOAD_DIR was created"
+
+# A relative AGENT_SKILLS_LOAD_DIR is ignored; the default record is used.
+(cd "$tmp_dir/project" && printf '%s' "$skill_payload" | AGENT_SKILLS_LOAD_DIR="rel-loads" XDG_STATE_HOME="$default_state" bash "$script")
+[ ! -e "$tmp_dir/project/rel-loads" ] || fail "relative AGENT_SKILLS_LOAD_DIR was used"
+[ -s "$default_state/agent-skills/skill-loads.jsonl" ] || fail "relative AGENT_SKILLS_LOAD_DIR did not fall back to the default"
+
+# A symlinked load directory is not followed.
+ln -s "$tmp_dir/target-dir" "$shared/linked"
+mkdir -p "$tmp_dir/target-dir"
+in_dir "$shared/linked" "$skill_payload"
+[ -z "$(ls -A "$tmp_dir/target-dir")" ] || fail "hook wrote through a symlinked load directory"
+
 echo "skill-load record OK"
