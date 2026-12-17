@@ -667,6 +667,7 @@ Probity's Claude judge, for use in a chain or as `ai` on its own.
 - **`executable`** overrides that: `'installed'` (no fallback; with none found the verdict is "Claude judge unavailable", so a chain moves on), `'bundled'`, or a path. Probity's own judge, used when the config sets no `ai`, always runs the bundled copy.
 - **`model`** picks the Claude model each verdict runs on (see [Pin the judge's model](#pin-the-judges-model)). Without it, the Claude Code that runs the judge picks its default.
 - **Naming.** A judge given a model is named `claude:<model>`, so `judgeChain` remembers it apart from the default one.
+- **Signing in.** The judge's Claude Code signs in as the session's does, from the same login or environment. Where it can't, such as a Claude Code cloud project thread, which keeps its sign-in in the host, set a judge-only credential in the environment: `PROBITY_JUDGE_OAUTH_TOKEN` (a token from `claude setup-token`, on a Claude subscription) or `PROBITY_JUDGE_API_KEY` (a Claude API key). The judge's Claude Code gets it as `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`, and only for the judge: the session never reads it under those names. Every command in the session can still read the variable, so use a credential you can revoke.
 
 ### `judgeChain([...])`
 

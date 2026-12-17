@@ -761,6 +761,31 @@ export function claudeJudge(options: ClaudeJudgeOptions = {}): NamedJudge {
   }
 }
 
+/**
+ * Judge-only credentials, and the variable each one signs Claude Code in
+ * with. A Claude Code cloud project thread keeps its sign-in in the host,
+ * so a claude the judge starts there is not signed in (homelab#290). A
+ * credential stored under one of these names signs in the judge's claude
+ * alone; the session and other commands never read it under the name
+ * Claude Code uses.
+ */
+const JUDGE_CREDENTIALS = [
+  ['PROBITY_JUDGE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN'],
+  ['PROBITY_JUDGE_API_KEY', 'ANTHROPIC_API_KEY'],
+] as const
+
+/** The judge's environment when a judge-only credential is set, else undefined (the SDK passes process.env). */
+function judgeEnv(): Record<string, string | undefined> | undefined {
+  const set = JUDGE_CREDENTIALS.filter(([from]) => process.env[from])
+  if (set.length === 0) return undefined
+  const env: Record<string, string | undefined> = { ...process.env }
+  for (const [from, to] of set) {
+    env[to] = process.env[from]
+    delete env[from]
+  }
+  return env
+}
+
 async function loadClaudeCodeAgent({ model, query, executable }: ClaudeJudgeOptions): Promise<Agent> {
   const binary = claudeExecutable(executable)
   const index = createRequire(import.meta.url).resolve('@nizos/probity')
@@ -769,13 +794,14 @@ async function loadClaudeCodeAgent({ model, query, executable }: ClaudeJudgeOpti
   if (typeof module.claudeCode !== 'function') {
     throw new Error(`${url.pathname} has no claudeCode export`)
   }
-  if (!model && !query && !binary) return module.claudeCode()
+  if (!model && !query && !binary && !judgeEnv()) return module.claudeCode()
   // The SDK Probity itself depends on, resolved from Probity's install.
   const sdkQuery =
     query ??
     ((await import(pathToFileURL(createRequire(index).resolve('@anthropic-ai/claude-agent-sdk')).href)) as { query: ClaudeQuery }).query
   return module.claudeCode({
     queryFn: (args) => {
+      const env = judgeEnv()
       // The SDK stops its Claude Code process when a call started early is cancelled.
       const signal = judgeCancelSignal()
       const abortController = signal && new AbortController()
@@ -787,6 +813,7 @@ async function loadClaudeCodeAgent({ model, query, executable }: ClaudeJudgeOpti
           ...args.options,
           ...(model && { model }),
           ...(binary && { pathToClaudeCodeExecutable: binary }),
+          ...(env && { env }),
           ...(abortController && { abortController }),
         },
       })

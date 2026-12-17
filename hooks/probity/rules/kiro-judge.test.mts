@@ -494,6 +494,32 @@ test('installedClaude prefers the binary running this Claude Code session, then 
   await withEnv({ CLAUDE_CODE_EXECPATH: session, PATH: onPath }, () => assert.equal(installedClaude(), found))
 })
 
+// A Claude Code cloud project thread keeps its sign-in in the host, so a
+// claude the judge starts is not signed in (homelab#290). A credential kept
+// under a judge-only name signs in the judge alone, not the session.
+test('claudeJudge signs its claude in with the judge-only credential, and passes no env without one', async () => {
+  await withEnv({ PROBITY_JUDGE_OAUTH_TOKEN: 'oat-judge', PROBITY_JUDGE_API_KEY: undefined, CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {
+    const sdk = sdkQuery('{"kind":"pass","reason":"ok"}')
+    await claudeJudge({ executable: 'bundled', query: sdk.query }).reason('p')
+    const env = sdk.seen[0]!.env as Record<string, string | undefined>
+    assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, 'oat-judge')
+    assert.equal(env.PROBITY_JUDGE_OAUTH_TOKEN, undefined)
+    assert.equal(env.PATH, process.env.PATH)
+  })
+  await withEnv({ PROBITY_JUDGE_OAUTH_TOKEN: undefined, PROBITY_JUDGE_API_KEY: 'key-judge', ANTHROPIC_API_KEY: undefined }, async () => {
+    const sdk = sdkQuery('{"kind":"pass","reason":"ok"}')
+    await claudeJudge({ executable: 'bundled', query: sdk.query }).reason('p')
+    const env = sdk.seen[0]!.env as Record<string, string | undefined>
+    assert.equal(env.ANTHROPIC_API_KEY, 'key-judge')
+    assert.equal(env.PROBITY_JUDGE_API_KEY, undefined)
+  })
+  await withEnv({ PROBITY_JUDGE_OAUTH_TOKEN: undefined, PROBITY_JUDGE_API_KEY: undefined }, async () => {
+    const sdk = sdkQuery('{"kind":"pass","reason":"ok"}')
+    await claudeJudge({ executable: 'bundled', query: sdk.query }).reason('p')
+    assert.equal('env' in sdk.seen[0]!, false)
+  })
+})
+
 test('installedClaude skips a claude that cannot be executed, and finds none on an empty PATH', async () => {
   const dir = cwd()
   fakeClaude(dir, 'claude', 0o644)
