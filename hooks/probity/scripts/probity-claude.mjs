@@ -121,7 +121,7 @@ import {
   writeSync,
 } from 'node:fs'
 import Module, { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -221,13 +221,45 @@ export function withoutRequestBlobs(path) {
   return copy
 }
 
+const RECORD_ID = /^[\w-]{1,128}$/
+
+/**
+ * The session record the agent-skills plugin's `probity-session-record`
+ * hook writes for a payload's session (and sub-agent), or null when its
+ * ids are unusable (issue #338). A claude.ai cloud project thread keeps
+ * the transcript in the host, so `transcript_path` names a file that is
+ * never in the container; the hook writes the calls' tool_use and
+ * tool_result lines here instead, in the transcript's format. Keep this
+ * in step with `sessionRecordPath` in hooks/probity-session-record.mjs
+ * (a test checks they agree): $PROBITY_SESSION_RECORD_DIR, else
+ * <$CLAUDE_CONFIG_DIR or ~/.claude>/probity/session-record, holding
+ * `<session_id>.jsonl` and `<session_id>.agent-<agent_id>.jsonl`.
+ */
+export function sessionRecordPath(payload, env = process.env) {
+  const { session_id: session, agent_id: agent } = payload ?? {}
+  if (typeof session !== 'string' || !RECORD_ID.test(session)) return null
+  if (agent !== undefined && (typeof agent !== 'string' || !RECORD_ID.test(agent))) return null
+  const own = env.PROBITY_SESSION_RECORD_DIR
+  const config = env.CLAUDE_CONFIG_DIR && isAbsolute(env.CLAUDE_CONFIG_DIR) ? env.CLAUDE_CONFIG_DIR : join(homedir(), '.claude')
+  const dir = own && isAbsolute(own) ? own : join(config, 'probity', 'session-record')
+  return join(dir, agent === undefined ? `${session}.jsonl` : `${session}.agent-${agent}.jsonl`)
+}
+
+/** The session record to read in place of a missing transcript, or null. */
+function recordForMissingTranscript(payload, transcript, env) {
+  if (typeof transcript === 'string' && transcript !== '' && existsSync(transcript)) return null
+  const path = sessionRecordPath(payload, env)
+  return path && existsSync(path) ? path : null
+}
+
 /**
  * The stdin to hand Probity — the payload with its transcript repointed
- * at a sub-agent's transcript and/or at the tail of an oversized one,
+ * at a sub-agent's transcript, or at the session record when the
+ * transcript is missing, and/or at the tail of an oversized one,
  * without request blobs — plus a cleanup that deletes any temp copy.
  * Unparseable input passes through unchanged.
  */
-export function preparePayload(raw, limits = {}) {
+export function preparePayload(raw, limits = {}, env = process.env) {
   const unchanged = { input: raw, cleanup: () => {} }
   let payload
   try {
@@ -236,7 +268,8 @@ export function preparePayload(raw, limits = {}) {
     return unchanged
   }
   const original = payload?.transcript_path
-  const transcript = subagentTranscript(payload) ?? original
+  const found = subagentTranscript(payload) ?? original
+  const transcript = recordForMissingTranscript(payload, found, env) ?? found
   if (typeof transcript !== 'string') return unchanged
   const tail = transcriptTail(transcript, limits)
   const filtered = withoutRequestBlobs(tail ?? transcript)

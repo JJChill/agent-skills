@@ -13,8 +13,9 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { PROBITY_MAX_TRANSCRIPT_BYTES, activeConfig, afterState, isInstallCommand, kiroFacts, landedInput, preparePayload, probityDirectory, subagentTranscript, targetsConfig, transcriptTail, withoutRequestBlobs } from './probity-claude.mjs'
+import { PROBITY_MAX_TRANSCRIPT_BYTES, activeConfig, afterState, isInstallCommand, kiroFacts, landedInput, preparePayload, probityDirectory, sessionRecordPath, subagentTranscript, targetsConfig, transcriptTail, withoutRequestBlobs } from './probity-claude.mjs'
 import { logFileName, repositoryKey } from './decision-log.mjs'
+import { record, sessionRecordPath as recorderPath } from '../../probity-session-record.mjs'
 import { landedWithin } from '../rules/landing.ts'
 
 // Every wrapper run here inherits this, so none reaches the user's own
@@ -233,6 +234,77 @@ test('end to end: a green run re-recorded by a request blob is seen once, with i
   writeFileSync(parent, bashCallWithBlob('toolu_check', './gradlew check', 'BUILD SUCCESSFUL in 1s') + '\n')
   const reason = runWrapper(project, { transcript_path: parent })
   assert.match(reason, /seen: \.\/gradlew check => BUILD SUCCESSFUL in 1s$/)
+})
+
+// Issue #338: a claude.ai cloud project thread keeps the transcript in the
+// host, so transcript_path names a file that is never there. The plugin's
+// session-record hook (hooks/probity-session-record.mjs) writes a substitute
+// transcript from PostToolUse; the wrapper reads it when the transcript is missing.
+
+function recordSetup(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'probity-record-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return { dir, env: { PROBITY_SESSION_RECORD_DIR: join(dir, 'record') }, missing: join(dir, 'host', 'session-1.jsonl') }
+}
+
+const recordedRun = (missing, command, stdout, extra = {}) => ({
+  hook_event_name: 'PostToolUse',
+  session_id: 'session-1',
+  transcript_path: missing,
+  tool_name: 'Bash',
+  tool_use_id: `toolu_${command.length}`,
+  tool_input: { command },
+  tool_response: { stdout, stderr: '' },
+  ...extra,
+})
+
+test('sessionRecordPath names the same file the plugin\'s recorder writes', (t) => {
+  const { env } = recordSetup(t)
+  for (const payload of [{ session_id: 's-1' }, { session_id: 's-1', agent_id: 'a1' }, { session_id: '../x' }, {}]) {
+    assert.equal(sessionRecordPath(payload, env), recorderPath(payload, env))
+  }
+})
+
+test('preparePayload reads the session record when the transcript is missing', (t) => {
+  const { env, missing } = recordSetup(t)
+  const path = record(recordedRun(missing, './gradlew check', 'BUILD SUCCESSFUL'), env)
+  const { input, cleanup } = preparePayload(JSON.stringify({ session_id: 'session-1', transcript_path: missing }), {}, env)
+  cleanup()
+  assert.equal(JSON.parse(input).transcript_path, path)
+  assert.ok(existsSync(path), 'cleanup must not remove the record')
+})
+
+test('preparePayload keeps a transcript that exists, and a missing one with no record', (t) => {
+  const { dir, env, missing } = recordSetup(t)
+  const present = join(dir, 'session-1.jsonl')
+  writeFileSync(present, '')
+  record(recordedRun(missing, './gradlew check', 'BUILD SUCCESSFUL'), env)
+  const kept = JSON.stringify({ session_id: 'session-1', transcript_path: present })
+  assert.equal(preparePayload(kept, {}, env).input, kept)
+  const none = JSON.stringify({ session_id: 'other', transcript_path: missing })
+  assert.equal(preparePayload(none, {}, env).input, none)
+})
+
+test('preparePayload reads a sub-agent\'s own record', (t) => {
+  const { env, missing } = recordSetup(t)
+  record(recordedRun(missing, 'echo parent', 'parent'), env)
+  const child = record(recordedRun(missing, 'echo child', 'child', { agent_id: 'a1b2' }), env)
+  const { input } = preparePayload(JSON.stringify({ session_id: 'session-1', transcript_path: missing, agent_id: 'a1b2' }), {}, env)
+  assert.equal(JSON.parse(input).transcript_path, child)
+})
+
+test('end to end: with no transcript, a recorded green run reaches the rules', (t) => {
+  const { dir, env, missing } = recordSetup(t)
+  const project = historyProject(dir)
+  record(recordedRun(missing, './gradlew check', 'BUILD SUCCESSFUL in 9s'), env)
+  const before = process.env.PROBITY_SESSION_RECORD_DIR
+  process.env.PROBITY_SESSION_RECORD_DIR = env.PROBITY_SESSION_RECORD_DIR
+  t.after(() => {
+    if (before === undefined) delete process.env.PROBITY_SESSION_RECORD_DIR
+    else process.env.PROBITY_SESSION_RECORD_DIR = before
+  })
+  const reason = runWrapper(project, { transcript_path: missing })
+  assert.match(reason, /seen: \.\/gradlew check => BUILD SUCCESSFUL in 9s$/)
 })
 
 // Issue #66: the hook runs `cd "$CLAUDE_PROJECT_DIR" && probity-claude`.
