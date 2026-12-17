@@ -80,6 +80,9 @@ jobs:
       - name: Test skill-load record hook
         run: bash hooks/skill-load-record-test.sh
 
+      - name: Test Probity session record hook
+        run: node --test hooks/probity-session-record.test.mjs
+
   validate-commands:
     name: Validate command parity and description sync
     runs-on: ubuntu-latest
