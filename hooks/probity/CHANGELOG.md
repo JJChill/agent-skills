@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.4.77
+
+**`claudeJudge` can sign in with a judge-only credential** ([homelab#290](https://github.com/JJChill/homelab/issues/290)). A Claude Code cloud project thread keeps its sign-in in the host, so the `claude` the judge starts there is not signed in, and every judged write was denied.
+
+- **Before:** the judge's Claude Code had only the session's environment to sign in with.
+- **Now:** when `PROBITY_JUDGE_OAUTH_TOKEN` or `PROBITY_JUDGE_API_KEY` is set, the judge's Claude Code gets it as `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`, and the `PROBITY_JUDGE_*` name is left out of its environment. With neither set, nothing changes. See [docs/options.md](docs/options.md#claudejudgeoptions).
+- **Migration:** none. To judge in a cloud project thread, add one of the variables to the cloud environment (a token from `claude setup-token`, or a Claude API key).
 
 **The acceptance-language fast paths screen joined, plural and camel-case implementation words** ([#297](https://github.com/JJChill/agent-skills/issues/297)). Before passing a write without the judge, the single-`@Test` Kotlin fast path and the no-wording-change pass check the text the write adds for implementation words. The check matched whole words only, so `@api_v2`, `@apiV2`, `@APIs`, `@headers`, `@clickable` and `@mocked` went through unjudged, as did `@REST`, `@db`, `@grpc` and `@webhook`, which were not on the list.
 
