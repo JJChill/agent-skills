@@ -97,8 +97,14 @@ if (envelope('screen-on.out') !== rule) {
 }
 
 const text = envelope('parent.out');
-if (!text.includes('Probity rules are NOT enforced')) {
-  throw new Error('parent folder should get the Probity notice');
+if (!text.includes("judged by that repository's own config")) {
+  throw new Error(`parent folder should say each repository's config judges calls inside it: ${text}`);
+}
+if (text.includes('NOT enforced')) {
+  throw new Error('parent folder notice must not say rules are not enforced: the plugin routes them');
+}
+if (!text.includes('  - repo-a/probity.config.ts (packages not installed: run npm ci in repo-a)')) {
+  throw new Error(`notice should name a repository whose packages are missing: ${text}`);
 }
 if (!text.includes('  - repo-a/probity.config.ts')) {
   throw new Error('notice should list the repository config');

@@ -5,9 +5,11 @@
 # Claude Code was opened on: its PreToolUse hook lives in that
 # project's .claude/settings.json and finds probity.config.* by
 # searching upward from $CLAUDE_PROJECT_DIR. A session opened on a
-# parent folder of several repositories therefore enforces nothing,
-# silently. This hook says so when configs exist below the project but
-# not at it.
+# parent folder of several repositories loads none of their hooks; the
+# plugin's router (probity-route.mjs) then judges each call with the
+# owning repository's config. This hook lists those repositories when
+# configs exist below the project but not at it, and names any whose
+# packages are missing.
 #
 # When the project has a config at its root, with .git or .claude
 # beside it as for configs below, the hook states the
@@ -63,8 +65,12 @@ while IFS= read -r config; do
   [ -n "$config" ] || continue
   repo="${config%/*}"
   if [ -e "$repo/.git" ] || [ -d "$repo/.claude" ]; then
+    rel="${repo#"$dir"/}"
+    missing=""
+    [ -x "$repo/node_modules/.bin/probity-claude" ] ||
+      missing=" (packages not installed: run npm ci in $rel)"
     list="$list
-  - ${config#"$dir"/}"
+  - ${config#"$dir"/}$missing"
   fi
 done <<FOUND
 $(find "$dir" -mindepth 2 -maxdepth 3 \
@@ -75,4 +81,4 @@ FOUND
 [ -n "$list" ] || exit 0
 
 emit "agent-skills: Probity configs exist below this project but not at its root ($dir):$list
-Probity rules are NOT enforced in this session: the hook and config are read from the folder Claude Code was opened on. To enforce them, open Claude Code in that repository's folder instead."
+Each call inside one of these repositories is judged by that repository's own config (the plugin's Probity router). A repository whose packages are not installed denies every call inside it until npm ci runs there. Its other hooks (formatting, setup) don't run from here."
