@@ -58,6 +58,41 @@ cwd=$(printf '%s' "$input" | jq -r '.cwd // ""' 2>/dev/null)
 [ -n "$cwd" ] || cwd="${CLAUDE_PROJECT_DIR:-$PWD}"
 worktree=$(git -C "$cwd" rev-parse --show-toplevel 2>/dev/null) || worktree="$cwd"
 
+line=$(printf '%s' "$load" | jq -c \
+  --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --arg session "$session" \
+  --arg worktree "$worktree" \
+  '{time: $time, harness: "claude-code", session: $session, worktree: $worktree} + .' 2>/dev/null) || exit 0
+
+# AGENT_SKILLS_LOAD_DIR, when absolute, names a directory that outlives
+# the session (a cloud project's shared folder). Each session gets its own
+# file there, so threads writing at once never share one file. The
+# directory is created but never its parent, and it is not required to be
+# ours: a shared mount such as rclone reports another owner and ignores
+# chmod. A relative value is ignored, as XDG_STATE_HOME's is below.
+load_dir="${AGENT_SKILLS_LOAD_DIR:-}"
+case "$load_dir" in
+  /*)
+    load_dir="${load_dir%/}"
+    [ -L "$load_dir" ] && exit 0
+    [ -d "$(dirname "$load_dir")" ] || exit 0
+    [ -d "$load_dir" ] || mkdir "$load_dir" 2>/dev/null || exit 0
+    [ -d "$load_dir" ] && [ ! -L "$load_dir" ] || exit 0
+    chmod 700 "$load_dir" 2>/dev/null
+    case "$session" in
+      '' | *[!A-Za-z0-9_-]*) name=unknown-session ;;
+      *) name="$session" ;;
+    esac
+    file="$load_dir/$name.jsonl"
+    if [ -e "$file" ] || [ -L "$file" ]; then
+      [ -f "$file" ] && [ ! -L "$file" ] || exit 0
+    fi
+    printf '%s\n' "$line" >> "$file" 2>/dev/null
+    chmod 600 "$file" 2>/dev/null
+    exit 0
+    ;;
+esac
+
 # The XDG spec says to ignore a relative XDG_STATE_HOME; honouring it
 # would put the record inside the project, where it could be committed.
 state="${XDG_STATE_HOME:-}"
@@ -76,12 +111,6 @@ chmod 700 "$dir" 2>/dev/null || exit 0
 if [ -e "$file" ] || [ -L "$file" ]; then
   [ -f "$file" ] && [ ! -L "$file" ] && [ -O "$file" ] || exit 0
 fi
-
-line=$(printf '%s' "$load" | jq -c \
-  --arg time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  --arg session "$session" \
-  --arg worktree "$worktree" \
-  '{time: $time, harness: "claude-code", session: $session, worktree: $worktree} + .' 2>/dev/null) || exit 0
 
 printf '%s\n' "$line" >> "$file" 2>/dev/null
 chmod 600 "$file" 2>/dev/null
