@@ -20,6 +20,15 @@
             "timeout": 5
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "SCRIPT=\"${CLAUDE_PLUGIN_ROOT}/hooks/probity-session-record.mjs\"; [ -f \"$SCRIPT\" ] && node \"$SCRIPT\" || true",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [
@@ -28,6 +37,11 @@
           {
             "type": "command",
             "command": "SCRIPT=\"${CLAUDE_PLUGIN_ROOT}/hooks/skill-load-record.sh\"; [ -f \"$SCRIPT\" ] && bash \"$SCRIPT\" || true",
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "SCRIPT=\"${CLAUDE_PLUGIN_ROOT}/hooks/probity-session-record.mjs\"; [ -f \"$SCRIPT\" ] && node \"$SCRIPT\" || true",
             "timeout": 5
           }
         ]
@@ -40,6 +54,17 @@
           {
             "type": "command",
             "command": "SCRIPT=\"${CLAUDE_PLUGIN_ROOT}/hooks/probity-route.mjs\"; [ -f \"$SCRIPT\" ] || exit 0; exec node \"$SCRIPT\""
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "SCRIPT=\"${CLAUDE_PLUGIN_ROOT}/hooks/probity-session-record.mjs\"; [ -f \"$SCRIPT\" ] && node \"$SCRIPT\" || true",
+            "timeout": 5
           }
         ]
       }

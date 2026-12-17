@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.78
+
+**The history rules work in a claude.ai cloud project thread** ([#338](https://github.com/JJChill/agent-skills/issues/338)). A cloud project thread keeps the session transcript in the host, so the `transcript_path` Probity is given names a file that is never in the container. Every history rule saw an empty session: the green-test commit gate denied every commit, even right after a green run, and the TDD judge saw no failing test.
+
+- **Before:** with the transcript missing, the rules got no history.
+- **Now:** the agent-skills plugin (0.6.33) records each tool call, failed call and prompt, in the transcript's own format, to `<$CLAUDE_CONFIG_DIR or ~/.claude>/probity/session-record/<session_id>.jsonl` (a sub-agent to `<session_id>.agent-<agent_id>.jsonl`; `PROBITY_SESSION_RECORD_DIR` moves it), but only while the payload's transcript is missing. `probity-claude` reads that record when the transcript is missing. A commit still needs a green matching run after the last change, and a failed run recorded after a green one still counts as red. Where a transcript exists nothing changes. See [hooks/PROBITY-SESSION-RECORD.md](../PROBITY-SESSION-RECORD.md).
+- **Migration:** move the project to 0.4.78 and update the plugin to 0.6.33 (in claude.ai, "Check for updates" on the marketplace; a thread started before that keeps the old plugin). Without the plugin's record the rules behave as before.
+
 ## 0.4.77
 
 **`claudeJudge` can sign in with a judge-only credential** ([homelab#290](https://github.com/JJChill/homelab/issues/290)). A Claude Code cloud project thread keeps its sign-in in the host, so the `claude` the judge starts there is not signed in, and every judged write was denied.
