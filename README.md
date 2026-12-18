@@ -381,6 +381,8 @@ An install of this pack is complete when all of the following are true in the ta
 
 The Claude Code plugin records each skill load on your machine: one JSON line per Skill-tool call or typed `/agent-skills:` command, with the time, session id, worktree path and skill name, in `~/.local/state/agent-skills/skill-loads.jsonl` (or under `XDG_STATE_HOME`). Nothing is sent anywhere. It is on by default; set `AGENT_SKILLS_SKILL_LOADS=off` to turn it off, and delete the record with `rm -r ~/.local/state/agent-skills`. Details: [hooks/SKILL-LOAD-RECORD.md](hooks/SKILL-LOAD-RECORD.md).
 
+In a cloud session, Probity's decision log is on the container's disk and goes with it. Set `AGENT_SKILLS_DECISION_DIR` to a folder that persists (for a Claude project, `/mnt/project-files/probity-decisions`) and the plugin copies each session's decision lines there at the end of every turn, without paths or reason text, for `probity-judge-report` to read. Details: [hooks/PROBITY-DECISION-COPY.md](hooks/PROBITY-DECISION-COPY.md).
+
 ---
 
 ## Adoption
