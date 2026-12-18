@@ -83,6 +83,9 @@ jobs:
       - name: Test Probity session record hook
         run: node --test hooks/probity-session-record.test.mjs
 
+      - name: Test Probity decision copy hook
+        run: node --test hooks/probity-decision-copy.test.mjs
+
   validate-commands:
     name: Validate command parity and description sync
     runs-on: ubuntu-latest
