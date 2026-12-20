@@ -1,0 +1,13 @@
+{
+  "name": "agent-skills-workspace",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Development tooling for this repository: its own Probity hook and a test command that runs every JS/TS suite. Not part of the plugin or the npm package.",
+  "scripts": {
+    "test": "bash scripts/test-all.sh"
+  },
+  "devDependencies": {
+    "@jjchill/probity-rules": "^0.4.80",
+    "@nizos/probity": "^1.10.1"
+  }
+}

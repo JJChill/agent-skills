@@ -10,7 +10,15 @@ This repo is one project in the owner's personal workspace, [JJChill/hq](https:/
 
 - **When a session here ends**, update the card's "Next step" and "Last session" lines and append one line to its `log.md` (format in HQ's `_core/run-log.md`), on an HQ branch if HQ is checked out. If it isn't, say so in the final report.
 - **Boundary: public.** This repo is public, so nothing from the workspace comes in: no names of consuming projects (refer to "a consuming project"; `scripts/validate-neutral-names.js` checks some), no data, transcripts, judge logs or HQ notes. Findings flow the other way, as issues here.
-- **Sessions opened on HQ** may work here through a clone at `projects/agent-skills/repo/` (HQ's `scripts/repos.sh clone`). This repo has no Probity config of its own, so edits in the clone aren't judged; run the card's `Check:` line by hand before committing.
+- **Sessions opened on HQ** may work here through a clone at `projects/agent-skills/repo/` (HQ's `scripts/repos.sh clone`). The clone's edits and commands are judged by this repo's own Probity config (below), once its root `npm ci` has run.
+
+## Probity on this repo
+
+`probity.config.ts` at the root runs the published `@jjchill/probity-rules` (pinned in the root `package.json`, not the checkout, so a half-finished rule never judges the writes that finish it). It enforces TDD on the JS/TS source and tests under `hooks/probity/` (rules, presets, internal, scripts, `index.ts`), `hooks/*.mjs` and `scripts/**/*.js`, with a model call per judged write; no mocks of this repo's own modules; and a green root `npm test` before any commit that stages code there. Skills, agents, references, docs, evals and shell scripts are not judged: CI's validators, evals and hook tests are their gate.
+
+- Setup: `npm ci` at the root and `npm --prefix hooks/probity ci`. Until the root install runs, Probity denies every call in the repo.
+- After a probity-rules release, bump the root dependency to it in its own PR.
+- After changing the config's globs, run `npx probity-scope-report --config probity.config.ts --strict`.
 
 ## Project Structure
 
@@ -65,7 +73,7 @@ PRs target `main` on [`JJChill/agent-skills`](https://github.com/JJChill/agent-s
 
 - Before opening a PR, search this repository's open PRs and issues for work that touches the same files or rules. If any overlaps, coordinate (build on it, align your rules with it, or rebase after it merges) instead of opening a conflicting PR.
 - Prefer small, focused PRs over large refactors of widely shared files (for example, files under `scripts/`), which are more likely to collide with in-flight work.
-- Every merge into `main` that changes anything outside `docs/` and root-level Markdown carries a review record: `Reviewed-by-agent: code-reviewer (ran, N findings[, M fixed])` or `(skipped: <reason>)` in the last paragraph of the merge message, with any `Co-Authored-By:` or `Claude-Session:` lines in that same block (no blank line between). The `Review record` workflow checks each push to `main` (settings in `.github/review-record.config.ts`). GitHub's merge button writes no record, so merge from a terminal with `git merge --no-ff -m`, or through the REST API with the record in `commit_message`.
+- Every merge into `main` that changes anything outside `docs/` and root-level Markdown carries a review record: `Reviewed-by-agent: code-reviewer (ran, N findings[, M fixed])` or `(skipped: <reason>)` in the last paragraph of the merge message, with any `Co-Authored-By:` or `Claude-Session:` lines in that same block (no blank line between). The `Review record` workflow checks each push to `main` (settings in the `review` export of `probity.config.ts`, which also gates an agent's `git merge` into `main`). GitHub's merge button writes no record, so merge from a terminal with `git merge --no-ff -m`, or through the REST API with the record in `commit_message`.
 
 ## Boundaries
 
