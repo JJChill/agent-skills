@@ -139,6 +139,13 @@ export type JsPresetOptions = {
   /** Your runner's failure summary line. */
   commitFailurePattern?: RegExp
   /**
+   * Demand the green run only for a commit that stages a file whose
+   * repo-relative path matches (e.g. `/^(src|scripts)\//`), so a
+   * docs-only commit needs none. Unset, every commit needs it. A
+   * command too complex to read is gated anyway (fail safe).
+   */
+  commitEnforceForPaths?: RegExp
+  /**
    * Absolute path to the specs directory (e.g. `docs/specs`). OFF by
    * default — no behavior change until set. Setting it switches on
    * spec-to-test traceability, the same set the KMP/Kotlin presets
@@ -470,6 +477,7 @@ export function jsRuleEntries(options: JsPresetOptions = {}): RuleEntry[] {
       // vitest's `Errors  N error(s)` line (issue #252): unhandled
       // errors fail the run even when every test passed.
       failurePattern: options.commitFailurePattern ?? /\d+ failed|FAIL\s|^[ \t]*Errors[ \t]+[1-9]\d*[ \t]+errors?\b/m,
+      enforceForPaths: options.commitEnforceForPaths,
     }),
   )
 
