@@ -635,7 +635,12 @@ test('end to end: --config names the config the edit guard protects', (t) => {
   assert.match(run({ tool_name: 'Bash', tool_input: { command: 'ls' } }, ['--config', 'custom.config.ts']), /custom\.config\.ts failed to load/)
 })
 
-test('end to end: when the edit check cannot run, Probity still judges the edit', (t) => {
+// A read-only directory is the only portable way to stop the scratch copy,
+// and root ignores permission bits, so as root (a cloud container) the copy
+// is written and there is nothing to test (#330). CI runs it as a normal user.
+const asRoot = process.getuid?.() === 0
+
+test('end to end: when the edit check cannot run, Probity still judges the edit', { skip: asRoot && 'root ignores the read-only directory this needs (#330)' }, (t) => {
   const { dir, config, run } = configProject(t, LOADING_CONFIG)
   chmodSync(dir, 0o555) // no room for the scratch copy
   try {
