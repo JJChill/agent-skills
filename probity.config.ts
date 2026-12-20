@@ -36,10 +36,12 @@ const TDD = [
   'hooks/probity/scripts/**',
   'hooks/*.mjs',
   'scripts/**/*.js',
-]
+] as const
 
-// Commits staging any of these need a green `npm test` first.
-const CODE = /^(?:hooks|scripts)\/.*\.(?:[cm]?[jt]s|json)$|^(?:package(?:-lock)?\.json|probity\.config\.ts)$/
+// Commits staging any of these need a green `npm test` first: the code it
+// tests, and the files that say what a green run is and wire the hook.
+const CODE =
+  /^(?:hooks|scripts)\/.*\.(?:[cm]?[jt]s|json)$|^(?:package(?:-lock)?\.json|probity\.config\.ts|scripts\/test-all\.sh|\.claude\/settings\.json)$/
 
 // Merges changing anything but docs/ and root-level Markdown need a review
 // record. Skills are Markdown too, but they are what this repository
@@ -57,14 +59,15 @@ export default probityConfig({
       tddGlobs: TDD,
       // This repo's own tests only: the eval fixtures hold sample projects,
       // some written with mocks on purpose.
-      mockGlobs: ['hooks/probity/**/*.test.*', 'hooks/*.test.mjs', 'scripts/**/*-test.js'],
-      coreGlobs: [],
-      specGlobs: [],
+      mockGlobs: ['hooks/probity/**/*.test.{ts,mts,js,mjs}', 'hooks/*.test.mjs', 'scripts/**/*-test.js'],
+      // `[] as never`: these options are typed as non-empty lists.
+      coreGlobs: [] as never,
+      specGlobs: [] as never,
       drivingAdapterGlobs: [],
-      adapterGlobs: [],
-      fixedWaitGlobs: [],
-      // Root `npm test` runs node:test suites, which end with `# pass N`
-      // and `# fail N` lines.
+      adapterGlobs: [] as never,
+      fixedWaitGlobs: [] as never,
+      // Root `npm test` (scripts/test-all.sh) prints each suite's `# pass N`
+      // and `# fail N` lines, and `# fail 1` for a suite that exits non-zero.
       commitSuccessPattern: /^# pass [1-9]\d*$/m,
       commitFailurePattern: /^# fail [1-9]\d*$/m,
       commitEnforceForPaths: CODE,
