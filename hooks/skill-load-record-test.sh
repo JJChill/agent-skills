@@ -3,6 +3,12 @@
 
 set -euo pipefail
 
+# The hook reads these from the environment. A caller that has them set
+# (cloud project threads set AGENT_SKILLS_LOAD_DIR and
+# AGENT_SKILLS_DECISION_DIR) would send records to its own folder instead
+# of the fixtures below, failing the test and polluting that folder.
+unset AGENT_SKILLS_LOAD_DIR AGENT_SKILLS_DECISION_DIR AGENT_SKILLS_SKILL_LOADS
+
 script="$PWD/hooks/skill-load-record.sh"
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
