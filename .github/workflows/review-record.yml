@@ -15,6 +15,11 @@ name: Review record
 on:
   push:
     branches: [main]
+    # The same paths the config exempts; a push that changes only these
+    # needs no record, so it needs no run.
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
   workflow_dispatch:
 
 permissions:
@@ -24,10 +29,9 @@ jobs:
   review-record:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Never cancelled by a later push, which would leave a merge unchecked.
-    concurrency:
-      group: review-record-${{ github.ref }}
-      cancel-in-progress: false
+    # No concurrency group: GitHub keeps one pending run per group and cancels
+    # the older one, which would leave that push's merges unchecked. Runs are
+    # read-only and independent, so they can overlap.
     steps:
       - uses: actions/checkout@v6
         with:
