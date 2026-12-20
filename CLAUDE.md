@@ -65,7 +65,7 @@ PRs target `main` on [`JJChill/agent-skills`](https://github.com/JJChill/agent-s
 
 - Before opening a PR, search this repository's open PRs and issues for work that touches the same files or rules. If any overlaps, coordinate (build on it, align your rules with it, or rebase after it merges) instead of opening a conflicting PR.
 - Prefer small, focused PRs over large refactors of widely shared files (for example, files under `scripts/`), which are more likely to collide with in-flight work.
-- Every merge into `main` that changes anything outside `docs/` and root-level Markdown carries a review record: `Reviewed-by-agent: code-reviewer (ran, N findings[, M fixed])` or `(skipped: <reason>)` in the last paragraph of the merge message. The `Review record` workflow checks each push to `main` (settings in `.github/review-record.config.ts`). GitHub's merge button writes no record, so merge from a terminal with `git merge --no-ff -m`, or through the REST API with the record in `commit_message`.
+- Every merge into `main` that changes anything outside `docs/` and root-level Markdown carries a review record: `Reviewed-by-agent: code-reviewer (ran, N findings[, M fixed])` or `(skipped: <reason>)` in the last paragraph of the merge message, with any `Co-Authored-By:` or `Claude-Session:` lines in that same block (no blank line between). The `Review record` workflow checks each push to `main` (settings in `.github/review-record.config.ts`). GitHub's merge button writes no record, so merge from a terminal with `git merge --no-ff -m`, or through the REST API with the record in `commit_message`.
 
 ## Boundaries
 
