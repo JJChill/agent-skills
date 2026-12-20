@@ -2,11 +2,13 @@ name: Review record
 
 # Every merge into main carries a review record (Reviewed-by-agent: trailers
 # in the merge message's last paragraph), as in every project that consumes
-# these rules. Settings: .github/review-record.config.ts.
+# these rules. Settings: the `review` export of probity.config.ts, which the
+# merge gate reads too.
 #
 # Adapted from the job this repository ships in
-# hooks/probity/ci/github-actions.yml. It runs this checkout's own
-# probity-review-record, so the check is the one being merged.
+# hooks/probity/ci/github-actions.yml. It runs the published
+# probity-review-record the root package.json pins, so a merge can't loosen
+# the checker that judges it.
 #
 # Merging: GitHub's merge button writes no record and fails this job. Merge
 # from a terminal (`git merge --no-ff … -m …`), or through the REST API with
@@ -41,10 +43,8 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-          cache-dependency-path: hooks/probity/package-lock.json
 
-      - run: npm --prefix hooks/probity ci --no-audit --no-fund
-      - run: npm --prefix hooks/probity run build
+      - run: npm ci --no-audit --no-fund
 
       - name: Each commit pushed to main carries a review record
         env:
@@ -57,5 +57,5 @@ jobs:
         run: |
           BASE="$BEFORE"
           if [ -z "$BASE" ] || echo "$BASE" | grep -q '^0*$' || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then BASE="$HEAD_SHA^1"; fi
-          node hooks/probity/dist/scripts/review-record.js --range "$BASE..$HEAD_SHA" --routed-range "$BASE..$HEAD_SHA" \
-            --all-first-parent --config .github/review-record.config.ts
+          npx probity-review-record --range "$BASE..$HEAD_SHA" --routed-range "$BASE..$HEAD_SHA" \
+            --all-first-parent --config probity.config.ts

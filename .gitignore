@@ -9,3 +9,6 @@ evals/results/
 evals/plugin/results/
 __pycache__/
 hooks/probity/dist/
+
+# Root test output (scripts/test-all.sh)
+.probity/
