@@ -463,3 +463,44 @@ test('writing into a configured hooks directory enforces the gate', async (t) =>
   await expectEach('violation', ['cp hook.sh .husky/pre-commit && git add README.md && git commit -m x'])
   await expectEach('pass', ['git add README.md && git commit -m x'])
 })
+
+// Issue #345: a commit whose files can't be read was denied with the same
+// "run the test suite" reason as a code commit, so the agent couldn't tell
+// its command shape caused the deny and ran the whole suite instead.
+test('a commit whose files cannot be read says why, and names the flat form', async (t) => {
+  const root = repo(t)
+  write(root, 'docs/guide.md', '# guide v2\n')
+  const result = await judge('git add docs && git commit -m "Adds `x.md`"')
+  assert.equal(result.kind, 'violation')
+  const reason = result.kind === 'violation' ? result.reason : ''
+  assert.match(reason, /Couldn't tell which files this commit records \(backtick\)/)
+  assert.match(reason, /git add <paths> && git commit -m/)
+  assert.match(reason, /in its own call/)
+})
+
+test('a readable code commit keeps the plain run-the-suite reason', async (t) => {
+  const root = repo(t)
+  write(root, 'ui/palace/src/world/x.ts', 'export const x = 2\n')
+  const result = await judge('git add ui/palace/src/world/x.ts && git commit -m m')
+  assert.equal(result.kind, 'violation')
+  assert.doesNotMatch(result.kind === 'violation' ? result.reason : '', /Couldn't tell/)
+})
+
+// Issue #345, part 2: a new branch at HEAD leaves the tree and index alone,
+// and creating it in the commit command is a common habit.
+test('creating a branch at HEAD in the commit command keeps the files readable', async (t) => {
+  const root = repo(t)
+  write(root, 'docs/guide.md', '# guide v2\n')
+  await expectEach('pass', [
+    'git switch -c topic && git add docs && git commit -m m',
+    'git switch --create topic && git add docs && git commit -m m',
+    'git checkout -b topic && git add docs && git commit -m m',
+  ])
+  await expectEach('violation', [
+    'git switch -c topic main && git add docs && git commit -m m',
+    'git switch -c topic --discard-changes && git add docs && git commit -m m',
+    'git checkout -b topic -f && git add docs && git commit -m m',
+    'git checkout -fb topic && git add docs && git commit -m m',
+    'git switch --orphan topic && git add docs && git commit -m m',
+  ])
+})

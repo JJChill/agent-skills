@@ -24,7 +24,11 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 const CONFIG_NAMES = ['ts', 'mts', 'js', 'mjs'].map((ext) => `probity.config.${ext}`)
-const INSTALL = /^\s*(?:cd\s+\S+\s*(?:&&|;)\s*)?(?:npm\s+(?:ci|install|i)|pnpm\s+(?:install|i)|yarn(?:\s+install)?|bun\s+install)(?:\s+-[\w-]+(?:=\S+)?)*\s*$/
+// An install, alone or after a `cd`, with flags (`--prefix <dir>` may take
+// its value after a space, #346). A bare `cd <dir>` is allowed too, so the
+// install can run in a later call from there.
+const INSTALL =
+  /^\s*(?:cd\s+\S+\s*$|(?:cd\s+\S+\s*(?:&&|;)\s*)?(?:npm\s+(?:ci|install|i)|pnpm\s+(?:install|i)|yarn(?:\s+install)?|bun\s+install)(?:\s+(?:--prefix\s+[^\s;&|]+|-[\w-]+(?:=\S+)?))*\s*$)/
 
 const isLive = (dir) =>
   CONFIG_NAMES.some((name) => existsSync(join(dir, name))) &&
@@ -115,7 +119,8 @@ function main() {
       process.stdout.write(
         deny(
           `Probity: ${repo} has a Probity config, but its packages aren't installed, so its rules can't judge this call. ` +
-            `Run npm ci in ${repo} first (that command is allowed).`,
+            `Install them first, in a call of its own: \`npm ci --prefix ${repo}\` or \`cd ${repo} && npm ci\` ` +
+            '(with nothing else chained after it) is allowed.',
         ),
       )
       return
