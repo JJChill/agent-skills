@@ -1,0 +1,57 @@
+name: Review record
+
+# Every merge into main carries a review record (Reviewed-by-agent: trailers
+# in the merge message's last paragraph), as in every project that consumes
+# these rules. Settings: .github/review-record.config.ts.
+#
+# Adapted from the job this repository ships in
+# hooks/probity/ci/github-actions.yml. It runs this checkout's own
+# probity-review-record, so the check is the one being merged.
+#
+# Merging: GitHub's merge button writes no record and fails this job. Merge
+# from a terminal (`git merge --no-ff … -m …`), or through the REST API with
+# the record in `commit_message`.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  review-record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Never cancelled by a later push, which would leave a merge unchecked.
+    concurrency:
+      group: review-record-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # the merges' diffs and first parents are needed
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: hooks/probity/package-lock.json
+
+      - run: npm --prefix hooks/probity ci --no-audit --no-fund
+      - run: npm --prefix hooks/probity run build
+
+      - name: Each commit pushed to main carries a review record
+        env:
+          BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        # Checks only what this push brought in. A new branch, a force push or
+        # a manual run has no usable before-SHA, so the head commit alone is
+        # checked. --all-first-parent also judges direct commits to main, so
+        # code reaches main only through a reviewed merge.
+        run: |
+          BASE="$BEFORE"
+          if [ -z "$BASE" ] || echo "$BASE" | grep -q '^0*$' || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then BASE="$HEAD_SHA^1"; fi
+          node hooks/probity/dist/scripts/review-record.js --range "$BASE..$HEAD_SHA" --routed-range "$BASE..$HEAD_SHA" \
+            --all-first-parent --config .github/review-record.config.ts
