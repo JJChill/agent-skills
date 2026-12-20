@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.79
+
+**The commit gate says when it couldn't read a commit's files** ([#345](https://github.com/JJChill/agent-skills/issues/345)). With `enforceForPaths`, a commit command the gate can't read (a `||`, a backtick, a second repository, a message file written in the same call) enforces the gate, as before. Its deny was the same "Run the test suite" reason a code commit gets, so an agent ran a whole suite to get a docs-only commit through (homelab#325).
+
+- **Before:** "Run the test suite after the last change before committing…"
+- **Now:** "Couldn't tell which files this commit records (<why>), so the test suite is required. If the commit holds no code the suite covers, commit with a flat command in its own call (`git add <paths> && git commit -m "…"`…)". A readable commit of scoped code keeps the old reason.
+- **Also:** `git switch -c <name>` and `git checkout -b <name>` with nothing else no longer count as changing the tree, so creating the branch in the commit command keeps a wide pathspec (`git add docs`) readable. A start point or another flag still counts.
+- **Migration:** none.
+
 ## 0.4.78
 
 **The history rules work in a claude.ai cloud project thread** ([#338](https://github.com/JJChill/agent-skills/issues/338)). A cloud project thread keeps the session transcript in the host, so the `transcript_path` Probity is given names a file that is never in the container. Every history rule saw an empty session: the green-test commit gate denied every commit, even right after a green run, and the TDD judge saw no failing test.

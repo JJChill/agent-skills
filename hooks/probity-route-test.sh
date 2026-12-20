@@ -78,6 +78,17 @@ expect_has "that deny says how to install it" "npm ci" "$out"
 expect_has "that deny names the repository" "$repo_b" "$out"
 expect_none "installing that repository's packages is allowed" \
   "$(route "$parent" Bash "$parent" command "cd $repo_b && npm ci")"
+# Issue #346: the space form of --prefix was denied, and the deny named no form.
+expect_none "npm ci --prefix <repo> is allowed" \
+  "$(route "$parent" Bash "$parent" command "npm ci --prefix $repo_b")"
+expect_none "npm ci --prefix=<repo> is allowed" \
+  "$(route "$parent" Bash "$parent" command "npm ci --prefix=$repo_b")"
+expect_none "cd <repo> on its own is allowed" \
+  "$(route "$parent" Bash "$parent" command "cd $repo_b")"
+expect_has "the deny names the accepted install commands" "npm ci --prefix $repo_b" "$out"
+expect_has "the deny names the cd form" "cd $repo_b && npm ci" "$out"
+out="$(route "$parent" Bash "$parent" command "cd $repo_b && npm ci && git commit -m x")"
+expect_has "an install chained with more work is still denied" '"permissionDecision":"deny"' "$out"
 
 expect_ran "git -C <repo> runs in that repository" "$repo_a" \
   "$(route "$parent" Bash "$parent" command "git -C $repo_a commit -m x")"
