@@ -4,6 +4,14 @@ This is the agent-skills project — a collection of production-grade engineerin
 
 > **Scope:** This file configures agents working on this repository itself, not other projects. Don't copy it into another project or a global agent configuration; the reusable assets are the skills in `skills/`.
 
+## Where this repo sits
+
+This repo is one project in the owner's personal workspace, [JJChill/hq](https://github.com/JJChill/hq) (private). The code, skills, Probity package, CI and code-level issues stay here. HQ holds the project's card (`projects/agent-skills/PROJECT.md`), its run log, a map of this repo (`projects/agent-skills/references/map.md`) and the owner's decisions about direction (HQ issues labelled `project:agent-skills`).
+
+- **When a session here ends**, update the card's "Next step" and "Last session" lines and append one line to its `log.md` (format in HQ's `_core/run-log.md`), on an HQ branch if HQ is checked out. If it isn't, say so in the final report.
+- **Boundary: public.** This repo is public, so nothing from the workspace comes in: no names of consuming projects (refer to "a consuming project"; `scripts/validate-neutral-names.js` checks some), no data, transcripts, judge logs or HQ notes. Findings flow the other way, as issues here.
+- **Sessions opened on HQ** may work here through a clone at `projects/agent-skills/repo/` (HQ's `scripts/repos.sh clone`). This repo has no Probity config of its own, so edits in the clone aren't judged; run the card's `Check:` line by hand before committing.
+
 ## Project Structure
 
 ```
