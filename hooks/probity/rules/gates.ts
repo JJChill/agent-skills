@@ -14,7 +14,7 @@ import {
   splitTopLevelCommands,
   worktreeRoots,
 } from './commit-target.js'
-import { commitFiles } from './commit-files.js'
+import { commitFiles, UnreadableCommitPaths } from './commit-files.js'
 import { withJudgeTask } from './judge-task.js'
 import { sessionCwd } from './shell-writes.js'
 import { JUDGE_FAILURE_REASON, PROVIDER_UNAVAILABLE, isJudgeUnavailable, isUnjudgedDeny, judgeOutput } from './trace-forms.js'
@@ -715,6 +715,7 @@ export function requireGreenTestRun(options: {
     if (!isGitCommit(action.command)) return { kind: 'pass' }
     // Scope the gate to commits that stage code the suite validates.
     // On any error listing files, fall through and enforce (fail safe).
+    let unreadableWhy: string | undefined
     if (options.enforceForPaths) {
       const pattern = options.enforceForPaths
       // A commit inside a git tree nested in the project (a linked
@@ -730,8 +731,9 @@ export function requireGreenTestRun(options: {
         } else {
           files = commitFiles(action.command, session, isTestCommand)
         }
-      } catch {
+      } catch (error) {
         files = undefined
+        if (error instanceof UnreadableCommitPaths) unreadableWhy = error.message
       }
       if (files && !files.some((file) => pattern.test(file))) {
         return { kind: 'pass' }
@@ -770,6 +772,19 @@ export function requireGreenTestRun(options: {
     )
     const extra = options.reason ? ` ${options.reason}` : ''
     if (runs.length === 0) {
+      if (unreadableWhy !== undefined) {
+        // Issue #345: say the command's shape caused the deny, so a
+        // docs-only commit can be retried flat instead of running the suite.
+        return {
+          kind: 'violation',
+          reason:
+            `Couldn't tell which files this commit records (${unreadableWhy}), so the test suite is required. ` +
+            'If the commit holds no code the suite covers, commit with a flat command in its own call ' +
+            '(`git add <paths> && git commit -m "…"`, no `||`, backticks, subshells, other repositories, ' +
+            'or branch and message-file steps beyond `git switch -c <name>`) so the path scope can apply. ' +
+            `Otherwise run the suite, then commit.${extra}`,
+        }
+      }
       return {
         kind: 'violation',
         reason:

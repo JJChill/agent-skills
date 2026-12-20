@@ -65,6 +65,17 @@ const PLAIN_WORD = /^[A-Za-z_][A-Za-z0-9_]*$/
 // The commit-message idiom `"$(cat <<'EOF' … EOF\n)"`, read inside double quotes.
 const MESSAGE_SUBSTITUTION = /^\$\(cat <<-?[ \t]*'([A-Za-z_][A-Za-z0-9_]*)'\n/
 
+/**
+ * `git switch -c <name>` or `git checkout -b <name>` with nothing else:
+ * a branch made at HEAD, which leaves the working tree and index as they
+ * were (#345). A start point, a flag or a pathspec may change the tree.
+ */
+function newBranchAtHead(subcommand: string, rest: string[]): boolean {
+  if (rest.length !== 2 || rest[1]!.startsWith('-')) return false
+  const flags = subcommand === 'switch' ? ['-c', '-C', '--create', '--force-create'] : subcommand === 'checkout' ? ['-b', '-B'] : []
+  return flags.includes(rest[0]!)
+}
+
 /** git reads a long option from any prefix of its name (`--upd` is `--update`). */
 const abbreviates = (name: string, ...full: string[]) => name.length > 2 && full.some((option) => option.startsWith(name))
 
@@ -367,7 +378,7 @@ function walk(command: string, sessionDir: string, isTest: (command: string) => 
         ['update-index', 'read-tree', 'restore', 'reset', 'merge', 'pull', 'am'].includes(subcommand)
       if (indexWrite) unreadable(`git ${subcommand}`)
       if (!TREE_CHANGING_GIT.has(subcommand)) unreadable(`git ${subcommand} (an alias or unknown subcommand)`)
-      changedTree = true
+      if (!newBranchAtHead(subcommand, rest)) changedTree = true
     }
     changedTree ||= writes
   }
