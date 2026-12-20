@@ -87,6 +87,10 @@ expect_none "cd <repo> on its own is allowed" \
   "$(route "$parent" Bash "$parent" command "cd $repo_b")"
 expect_has "the deny names the accepted install commands" "npm ci --prefix $repo_b" "$out"
 expect_has "the deny names the cd form" "cd $repo_b && npm ci" "$out"
+for cmd in "cd a;touch x" "cd \$(touch x)" "npm ci --prefix \`id\`" "npm ci --prefix \$(id)" "npm ci --prefix >$repo_b/x" "npm ci --prefix=a;id" "cd $repo_b && npm ci --prefix=\$(id)"; do
+  out="$(route "$parent" Bash "$repo_b" command "$cmd")"
+  expect_has "an install-looking command with shell syntax in a value is denied: $cmd" '"permissionDecision":"deny"' "$out"
+done
 out="$(route "$parent" Bash "$parent" command "cd $repo_b && npm ci && git commit -m x")"
 expect_has "an install chained with more work is still denied" '"permissionDecision":"deny"' "$out"
 

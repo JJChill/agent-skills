@@ -27,8 +27,12 @@ const CONFIG_NAMES = ['ts', 'mts', 'js', 'mjs'].map((ext) => `probity.config.${e
 // An install, alone or after a `cd`, with flags (`--prefix <dir>` may take
 // its value after a space, #346). A bare `cd <dir>` is allowed too, so the
 // install can run in a later call from there.
-const INSTALL =
-  /^\s*(?:cd\s+\S+\s*$|(?:cd\s+\S+\s*(?:&&|;)\s*)?(?:npm\s+(?:ci|install|i)|pnpm\s+(?:install|i)|yarn(?:\s+install)?|bun\s+install)(?:\s+(?:--prefix\s+[^\s;&|]+|-[\w-]+(?:=\S+)?))*\s*$)/
+// Every value (a cd target, a --prefix, an =value) is a plain path word, so
+// no `;`, `$`, backtick, redirect or quote can smuggle another command in.
+const WORD = String.raw`[\w./~@+:,=-]+`
+const INSTALL = new RegExp(
+  String.raw`^\s*(?:cd\s+${WORD}\s*$|(?:cd\s+${WORD}\s*(?:&&|;)\s*)?(?:npm\s+(?:ci|install|i)|pnpm\s+(?:install|i)|yarn(?:\s+install)?|bun\s+install)(?:\s+(?:--prefix\s+${WORD}|-[\w-]+(?:=${WORD})?))*\s*$)`,
+)
 
 const isLive = (dir) =>
   CONFIG_NAMES.some((name) => existsSync(join(dir, name))) &&
