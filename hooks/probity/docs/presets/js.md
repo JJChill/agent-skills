@@ -15,7 +15,7 @@ Back to the [overview](../../../PROBITY.md). Other presets: [Kotlin and KMP](kot
 - **The Language Test** on spec files (`specGlobs`: `specs/**`, `acceptance/**`, `**/*.feature`).
 - **Thin driving adapters** (`drivingAdapterGlobs`: `src/ui/**`, `src/components/**`, `src/**/*.tsx`, minus tests and stories). The free discriminant screen is off until `domainDiscriminants` is set.
 - **No fixed waits** in acceptance code (`fixedWaitGlobs`).
-- **A green test run before every commit.** The default command counts `npm`/`pnpm`/`yarn`/`bun` `test` or `run test[:…]`, or `vitest`/`jest` directly or through `npx` (`isJsTestInvocation`). A custom `commitCommand` is used as given, so anchor it.
+- **A green test run before every commit.** The default command counts `npm`/`pnpm`/`yarn`/`bun` `test` or `run test[:…]`, or `vitest`/`jest` directly or through `npx` (`isJsTestInvocation`). A custom `commitCommand` is used as given, so anchor it. Set `commitEnforceForPaths` (a regex over repo-relative paths) to demand the run only for commits that stage matching files, so a docs-only commit needs none.
 - **The shell-write screen** and **judge prompt compaction**, as in every preset.
 
 Each rule is described in the [rule catalogue](../rules.md); the shared options are in the [options reference](../options.md).

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.80
+
+**An empty glob option switches its rules off** ([#354](https://github.com/JJChill/agent-skills/issues/354)). Every preset appends its `excludeGlobs` negations to each block's `files`, and Probity reads a list of negations alone as `**` minus them.
+
+- **Before:** `coreGlobs: []` put core purity (and the boundary judge's model call) on every file; `specGlobs: []` put the Language Test on every file.
+- **Now:** a block whose `files` is empty stays empty and matches nothing, as `drivingAdapterGlobs: []` already did.
+- **Migration:** none. A config that set a glob option to `[]` to turn it off now gets that.
+
+**The JS preset's commit gate can skip commits of other files** (`commitEnforceForPaths`). With it set, a commit needs a green run only when it stages a file whose repo-relative path matches; unset, every commit needs one, as before. A command the gate can't read is gated anyway.
+
+- **Migration:** none.
+
+**A test that can't run as root says so** ([#330](https://github.com/JJChill/agent-skills/issues/330)). The `probity-claude` test for an edit check that cannot run needs a read-only directory, which root ignores; it is skipped as root (a cloud container) instead of failing there. CI still runs it.
+
 ## 0.4.79
 
 **The commit gate says when it couldn't read a commit's files** ([#345](https://github.com/JJChill/agent-skills/issues/345)). With `enforceForPaths`, a commit command the gate can't read (a `||`, a backtick, a second repository, a message file written in the same call) enforces the gate, as before. Its deny was the same "Run the test suite" reason a code commit gets, so an agent ran a whole suite to get a docs-only commit through (homelab#325).
