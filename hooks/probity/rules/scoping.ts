@@ -138,18 +138,21 @@ export function anchorEntries(
  * empty `excludeGlobs` list is a no-op — the "disable it" escape
  * hatch a preset option exposes by accepting `[]`.
  *
- * A block whose `files` is empty (a glob option set to `[]`) matches
- * nothing and stays empty: Probity reads a list of negations alone as
- * `**` minus them, so appending them would scope the block to every file.
+ * A block whose `files` is empty (a glob option set to `[]`) is dropped,
+ * so its rules are off. Probity reads a list of negations alone as `**`
+ * minus them, so appending them would scope the block to every file, and
+ * its config loader turns an empty list into `[undefined]`, which throws
+ * on every write.
  */
 export function withExcludeGlobs(
   entries: readonly RuleEntry[],
   excludeGlobs: readonly string[],
 ): RuleEntry[] {
-  if (excludeGlobs.length === 0) return [...entries]
+  const kept = entries.filter((entry) => !(isRuleBlock(entry) && entry.files && entry.files.length === 0))
+  if (excludeGlobs.length === 0) return kept
   const negations = excludeGlobs.map((glob) => (glob.startsWith('!') ? glob : `!${glob}`))
-  return entries.map((entry) => {
-    if (!isRuleBlock(entry) || !entry.files || entry.files.length === 0) return entry
+  return kept.map((entry) => {
+    if (!isRuleBlock(entry) || !entry.files) return entry
     const [first, ...rest] = [...entry.files, ...negations]
     return { ...entry, files: [first!, ...rest] as const }
   })

@@ -294,18 +294,28 @@ test('jsRuleEntries: a build/ write is excluded from the TDD block by default, i
   )
 })
 
-test('jsRuleEntries: coreGlobs: [] and specGlobs: [] switch core purity and the Language Test off', () => {
-  const write = '/repo/scripts/tool.js'
-  const entries = jsRuleEntries({ coreGlobs: [], specGlobs: [] })
-  for (const name of ['forbidNewAmbientEffects', 'enforcePortsBoundary', 'enforceAcceptanceLanguage']) {
-    const block = findBlockContaining(entries, name)
-    const files = block?.files ?? []
-    // Probity reads a list of negations alone as `**` minus them, so the
-    // exclusions must not turn an empty list into "every file".
-    const applies = files.length > 0 && buildMatcher(files.map((g) => anchorGlob(g, '/repo')))(write)
-    assert.equal(applies, false, `${name} should not apply to ${write}`)
-  }
-})
+// An empty glob option must leave no block behind: with the exclusions
+// appended, Probity reads negations alone as `**` minus them (every file),
+// and its loader turns an empty list into `[undefined]`, which throws on
+// every write (#354).
+const NO_CORE = [
+  ['jsRuleEntries', () => jsRuleEntries({ coreGlobs: [] as never, specGlobs: [] as never }), ['forbidNewAmbientEffects', 'enforcePortsBoundary', 'enforceAcceptanceLanguage']],
+  ['jsRuleEntries with excludeGlobs: []', () => jsRuleEntries({ coreGlobs: [] as never, excludeGlobs: [] }), ['forbidNewAmbientEffects', 'enforcePortsBoundary']],
+  ['kotlinRuleEntries', () => kotlinRuleEntries('/repo', { coreGlobs: [] as never }), ['forbidNewAmbientEffects']],
+  ['kmpRuleEntries', () => kmpRuleEntries('/repo', { coreGlobs: [] as never }), ['forbidNewAmbientEffects']],
+] as const
+
+for (const [preset, build, names] of NO_CORE) {
+  test(`${preset}: an empty glob option leaves no block for its rules`, () => {
+    const entries = build()
+    for (const name of names) {
+      assert.equal(findBlockContaining(entries, name), undefined, `${name} should be off`)
+    }
+    for (const entry of entries) {
+      if (isRuleBlock(entry)) assert.ok(entry.files?.some((g) => !g.startsWith('!')), 'every block keeps an include glob')
+    }
+  })
+}
 
 test('jsRuleEntries: commitEnforceForPaths lets a commit of other files through without a test run', async () => {
   const gate = findRule(jsRuleEntries({ commitEnforceForPaths: /^src\// }), 'requireGreenTestRun')?.rule
@@ -321,6 +331,9 @@ test('jsRuleEntries: commitEnforceForPaths lets a commit of other files through 
     assert.equal(docs.kind, 'pass')
     const code = await gate!({ kind: 'command', command: 'git add src/x.js && git commit -m x' }, ctx)
     assert.equal(code.kind, 'violation')
+    // A command the gate can't read is gated, whatever it stages.
+    const unreadable = await gate!({ kind: 'command', command: 'git add notes/x.md && git commit -m x || true' }, ctx)
+    assert.equal(unreadable.kind, 'violation')
   } finally {
     process.chdir(before)
     rmSync(repo, { recursive: true, force: true })

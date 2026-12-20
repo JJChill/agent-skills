@@ -5,8 +5,8 @@
 **An empty glob option switches its rules off** ([#354](https://github.com/JJChill/agent-skills/issues/354)). Every preset appends its `excludeGlobs` negations to each block's `files`, and Probity reads a list of negations alone as `**` minus them.
 
 - **Before:** `coreGlobs: []` put core purity (and the boundary judge's model call) on every file; `specGlobs: []` put the Language Test on every file.
-- **Now:** a block whose `files` is empty stays empty and matches nothing, as `drivingAdapterGlobs: []` already did.
-- **Migration:** none. A config that set a glob option to `[]` to turn it off now gets that.
+- **Now:** a block whose `files` is empty is dropped, so its rules are off, as `drivingAdapterGlobs: []` already did. (With `excludeGlobs: []` too, the empty block used to reach Probity's loader, which made it `[undefined]` and blocked every write.) This covers the Kotlin and KMP presets as well.
+- **Migration:** none. A config that set a glob option to `[]` to turn it off now gets that. `coreGlobs` and `specGlobs` are typed as non-empty lists, so a type-checked config writes `[] as never`.
 
 **The JS preset's commit gate can skip commits of other files** (`commitEnforceForPaths`). With it set, a commit needs a green run only when it stages a file whose repo-relative path matches; unset, every commit needs one, as before. A command the gate can't read is gated anyway.
 
