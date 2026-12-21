@@ -8,7 +8,7 @@
 - **Now:** device and inode are compared as BigInt, so each file is read once and only a real second path to the same file counts as repeated.
 - **Migration:** none.
 
-**A lighter disposition check: `requireFindingDispositions: 'unfixed'`.** `true` asks for severity tallies on every reviewer line with findings as well as a `Review-finding:` line for each finding not fixed. `'unfixed'` asks only for the lines, so a record says what happened to each finding left unfixed (deferred to an issue, or rejected with a reason) without classing every finding. The gate and `probity-review-record` both read it; the deny shows only the `Review-finding:` template.
+**A lighter disposition check: `requireFindingDispositions: 'unfixed'`.** `true` asks for severity tallies on every reviewer line with findings as well as a `Review-finding:` line for each finding not fixed. `'unfixed'` asks only for the lines, so a record says what happened to each finding left unfixed (deferred to an issue, or rejected with a reason) without classing every finding. The gate and `probity-review-record` both read it; the deny shows only the `Review-finding:` template. Without tallies every finding counts, FYI notes included, so leave them out of the count or tally them. Any other value of the option is now refused when the config loads, rather than read as `true`.
 
 - **Migration:** none. `true` and `false` behave as before. To turn it on, set `record: { requireFindingDispositions: 'unfixed' }` in the `review` export, and start a CI `--range` at the commit that turns it on.
 
