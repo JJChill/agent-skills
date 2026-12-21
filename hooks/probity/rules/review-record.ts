@@ -96,14 +96,18 @@ export const RECORD_TEMPLATE = [
   'Reviewed-by-agent: <agent> (skipped: <reason>)',
 ].join('\n')
 
-export const DISPOSITION_TEMPLATE = [
-  'Reviewed-by-agent: <agent> (ran, <N> findings: <count> <severity>, …; <M> fixed)',
+const TALLY_TEMPLATE = 'Reviewed-by-agent: <agent> (ran, <N> findings: <count> <severity>, …; <M> fixed)'
+
+/** The `Review-finding:` lines alone, which `requireFindingDispositions: 'unfixed'` asks for. */
+const FINDING_TEMPLATE = [
   `Review-finding: <agent> <severity>[/<class>] deferred <${ISSUE_FORMS}>`,
   'Review-finding: <agent> <severity>[/<class>] rejected: <reason>',
   'Review-finding: <agent> <severity>/<class> fixed',
   `(severity: ${SEVERITIES.join(', ')}; one Review-finding line per finding not fixed, except fyi; a critical one cannot be deferred; ` +
     'an optional kebab-case class may follow any severity, `optional/error-handling`; a fixed line is optional and needs a class)',
 ].join('\n')
+
+export const DISPOSITION_TEMPLATE = `${TALLY_TEMPLATE}\n${FINDING_TEMPLATE}`
 
 /** The only error of a message with no review trailers at all. */
 export const NO_RECORD = 'no Reviewed-by-agent trailer in the last paragraph of the message'
@@ -547,14 +551,20 @@ function glabMerge(args: string[]): { mr?: string; repo?: string; message?: stri
   return out
 }
 
-function violation(target: string, problems: string[], dispositions = false): RuleResult {
+function violation(target: string, problems: string[], dispositions: boolean | 'unfixed' = false): RuleResult {
+  const required =
+    dispositions === 'unfixed'
+      ? `\nThis project also requires a disposition for each finding not fixed:\n${FINDING_TEMPLATE}`
+      : dispositions
+        ? `\nThis project also requires severities and dispositions:\n${DISPOSITION_TEMPLATE}`
+        : ''
   return {
     kind: 'violation',
     reason:
       `Merging into ${target} needs a review record (code-review-and-quality, "Review Record"). ` +
       'Put one trailer per reviewer you considered, ran or skipped, in the LAST paragraph of the merge ' +
       'message (git merge -m/-F, gh pr merge --body, glab mr merge -m), in the same block as any Co-Authored-By line:' +
-      `\n${RECORD_TEMPLATE}${dispositions ? `\nThis project also requires severities and dispositions:\n${DISPOSITION_TEMPLATE}` : ''}` +
+      `\n${RECORD_TEMPLATE}${required}` +
       `\nProblems: ${problems.join('; ')}.`,
   }
 }
@@ -669,9 +679,11 @@ export function findingLine(finding: FindingDisposition): string {
  * `Review-finding:` line, so a later report can say what
  * happened to each finding, not only how many were fixed. `fixed` lines
  * are optional; they may not outnumber the fixed count, and with the
- * unfixed lines may not outnumber a severity's tally.
+ * unfixed lines may not outnumber a severity's tally. With `tallies`
+ * false (`requireFindingDispositions: 'unfixed'`), a reviewer line need
+ * not carry tallies; any it gives are still checked.
  */
-export function findingDispositionProblems(record: ReviewRecord): string[] {
+export function findingDispositionProblems(record: ReviewRecord, { tallies = true }: { tallies?: boolean } = {}): string[] {
   const problems = record.findingErrors.map(({ error }) => error)
   const agents = new Map(record.agents.map((entry) => [entry.agent, entry]))
   for (const agent of new Set([...record.findings, ...record.findingErrors].flatMap((line) => line.agent ?? []))) {
@@ -702,7 +714,7 @@ export function findingDispositionProblems(record: ReviewRecord): string[] {
       )
       continue
     }
-    if (findings > 0 && !entry.severities) {
+    if (tallies && findings > 0 && !entry.severities) {
       problems.push(
         `\`${agent}\` ran with ${findings} ${noun(findings)} but gives no severity tallies; write ` +
           `\`(ran, ${findings} ${noun(findings)}: <count> <severity>, …[; <M> fixed])\``,
@@ -720,7 +732,10 @@ export function findingDispositionProblems(record: ReviewRecord): string[] {
       problems.push(
         `\`${agent}\` has ${unfixed} unfixed ${noun(unfixed)} (${findings} found, ${fyi > 0 ? `${fyi} fyi, ` : ''}${fixed} fixed) but ` +
           `${lines.length} deferred or rejected Review-finding ${lines.length === 1 ? 'line' : 'lines'}${malformed > 0 ? `, ${malformed} malformed` : ''}; ` +
-          'give each finding not fixed, other than FYI notes, one line, deferred to an issue or rejected with a reason',
+          'give each finding not fixed, other than FYI notes, one line, deferred to an issue or rejected with a reason' +
+          (entry.severities
+            ? ''
+            : `; with no tallies every finding counts, so leave FYI notes out of the count or tally them (\`(ran, ${findings} ${noun(findings)}: <count> fyi, …; ${fixed} fixed)\`)`),
       )
     }
     for (const severity of SEVERITIES) {
@@ -827,7 +842,9 @@ export function requireReviewRecord(
   /** Record errors, plus routed agents it misses when requireRoutedAgents is on. */
   const problems = (record: ReviewRecord, route: () => Routing): string[] => {
     if (record.errors.length > 0) return record.errors
-    const dispositions = options.requireFindingDispositions ? findingDispositionProblems(record) : []
+    const dispositions = options.requireFindingDispositions
+      ? findingDispositionProblems(record, { tallies: options.requireFindingDispositions !== 'unfixed' })
+      : []
     if (!(requireRouted || options.requireObligations)) return dispositions
     if (options.requireObligations && !deps.obligationsFrom) {
       return [

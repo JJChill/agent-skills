@@ -154,6 +154,7 @@ Review-finding: code-reviewer nit rejected: matches the formatter the project al
   - a `Review-finding:` line is malformed (a class that isn't kebab-case, a `fixed` line with no class or with text after it), names a reviewer that has no line or was skipped, has severity `fyi` (FYI notes need no disposition, and are never fixed), or defers a `critical` finding (a critical finding blocks the merge: fix it, or reject it with a reason if the reviewer was wrong).
 
   The message names the reviewer and the counts.
+- **`requireFindingDispositions: 'unfixed'`** is the lighter form: it asks only for the `Review-finding:` lines, so a reviewer line without tallies passes (`(ran, 3 findings, 1 fixed)` plus two lines). Tallies a line does give are still checked, and every other check above still applies. Without tallies every finding counts toward the lines needed, FYI notes included, so leave FYI notes out of `<N> findings` or tally them (`(ran, 3 findings: 1 fyi, 2 optional; 1 fixed)`). Any value other than `true`, `false` or `'unfixed'` is refused when the config loads.
 - **With it off** (the default), `Review-finding:` lines are not judged, so every record that was valid before stays valid.
 - **In CI** the option applies to every commit in `--range`, because it reads only the record. Start the range where you turned it on.
 

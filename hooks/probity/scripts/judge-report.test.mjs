@@ -676,6 +676,38 @@ test('the reading of files is checked again on each descriptor: a member gone af
   assert.deepEqual(skips.sort(), ['unreadable', 'unreadable'], 'gone (ENOENT) and swapped for a link (ELOOP) are both unreadable')
 })
 
+test('should read every member of a folder whose inode numbers are above 2^53, as on a network mount, instead of counting them as repeated', async (t) => {
+  const { openSources } = await import('./judge-sources.ts')
+  const dir = temp(t, 'judge-report-big-inode-')
+  for (const name of ['a.jsonl', 'b.jsonl', 'c.jsonl']) writeFileSync(join(dir, name), 'x\n')
+  const fs = await import('node:fs')
+  // Inodes as a mount reports them: 2^63 + n. As a Number they all round to the same value, as fstatSync gives them without { bigint: true }.
+  // Keyed by descriptor, set on each open: a closed descriptor's number is reused for the next file.
+  const inodes = new Map()
+  let opened = 0
+  const mount = {
+    readdir: fs.readdirSync,
+    lstat: fs.lstatSync,
+    open: (path, flags) => {
+      const fd = fs.openSync(path, flags)
+      inodes.set(fd, 9223372036854775808n + BigInt(52 + opened++))
+      return fd
+    },
+    fstat: (fd, options) => {
+      const ino = inodes.get(fd)
+      return options?.bigint ? { isFile: () => true, dev: 54n, ino } : { isFile: () => true, dev: 54, ino: Number(ino) }
+    },
+    close: fs.closeSync,
+  }
+  const skips = []
+  let read = 0
+  for (const { fd } of openSources([{ path: dir, folder: true, shown: dir }], { isErrorsFile: () => false, fs: mount, skip: (why) => skips.push(why) })) {
+    read++
+    fs.closeSync(fd)
+  }
+  assert.deepEqual([read, skips], [3, []])
+})
+
 test('the script fails with one line when the appender module is missing from the package (finding 23)', (t) => {
   const root = temp(t, 'judge-report-broken-')
   const pkg = join(root, 'pkg')
