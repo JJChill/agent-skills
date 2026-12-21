@@ -122,7 +122,8 @@ for (const commit of firstParentCommits(args.range!)) {
   checked++
   const record = parseReviewRecord(git('log', '-1', '--format=%B', commit))
   const problems = [...record.errors]
-  if (problems.length === 0 && review.record?.requireFindingDispositions) problems.push(...findingDispositionProblems(record))
+  const dispositions = review.record?.requireFindingDispositions
+  if (problems.length === 0 && dispositions) problems.push(...findingDispositionProblems(record, { tallies: dispositions !== 'unfixed' }))
   if (problems.length === 0 && routed.has(commit)) {
     try {
       const input = collectDiff(top, { base: `${commit}^1`, head: commit })
