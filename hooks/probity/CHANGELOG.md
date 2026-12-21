@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.81
+
+**`probity-judge-report` reads every file in a folder on a network mount.** It skips a file it has already read by its device and inode. Node gives those as Numbers, and a mount such as an rclone share reports inodes above 2^53, where many files round to the same Number. All but the first file in such a folder were counted under `repeatedFiles` and left out.
+
+- **Before:** on a mount, a folder of per-session decision logs gave the counts of one file, with the rest under `repeatedFiles`.
+- **Now:** device and inode are compared as BigInt, so each file is read once and only a real second path to the same file counts as repeated.
+- **Migration:** none.
+
 ## 0.4.80
 
 **An empty glob option switches its rules off** ([#354](https://github.com/JJChill/agent-skills/issues/354)). Every preset appends its `excludeGlobs` negations to each block's `files`, and Probity reads a list of negations alone as `**` minus them.
