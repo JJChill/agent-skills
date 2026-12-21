@@ -547,14 +547,20 @@ function glabMerge(args: string[]): { mr?: string; repo?: string; message?: stri
   return out
 }
 
-function violation(target: string, problems: string[], dispositions = false): RuleResult {
+function violation(target: string, problems: string[], dispositions: boolean | 'unfixed' = false): RuleResult {
+  const required =
+    dispositions === 'unfixed'
+      ? `\nThis project also requires a disposition for each finding not fixed:\n${DISPOSITION_TEMPLATE.split('\n').slice(1).join('\n')}`
+      : dispositions
+        ? `\nThis project also requires severities and dispositions:\n${DISPOSITION_TEMPLATE}`
+        : ''
   return {
     kind: 'violation',
     reason:
       `Merging into ${target} needs a review record (code-review-and-quality, "Review Record"). ` +
       'Put one trailer per reviewer you considered, ran or skipped, in the LAST paragraph of the merge ' +
       'message (git merge -m/-F, gh pr merge --body, glab mr merge -m), in the same block as any Co-Authored-By line:' +
-      `\n${RECORD_TEMPLATE}${dispositions ? `\nThis project also requires severities and dispositions:\n${DISPOSITION_TEMPLATE}` : ''}` +
+      `\n${RECORD_TEMPLATE}${required}` +
       `\nProblems: ${problems.join('; ')}.`,
   }
 }
@@ -669,9 +675,11 @@ export function findingLine(finding: FindingDisposition): string {
  * `Review-finding:` line, so a later report can say what
  * happened to each finding, not only how many were fixed. `fixed` lines
  * are optional; they may not outnumber the fixed count, and with the
- * unfixed lines may not outnumber a severity's tally.
+ * unfixed lines may not outnumber a severity's tally. With `tallies`
+ * false (`requireFindingDispositions: 'unfixed'`), a reviewer line need
+ * not carry tallies; any it gives are still checked.
  */
-export function findingDispositionProblems(record: ReviewRecord): string[] {
+export function findingDispositionProblems(record: ReviewRecord, { tallies = true }: { tallies?: boolean } = {}): string[] {
   const problems = record.findingErrors.map(({ error }) => error)
   const agents = new Map(record.agents.map((entry) => [entry.agent, entry]))
   for (const agent of new Set([...record.findings, ...record.findingErrors].flatMap((line) => line.agent ?? []))) {
@@ -702,7 +710,7 @@ export function findingDispositionProblems(record: ReviewRecord): string[] {
       )
       continue
     }
-    if (findings > 0 && !entry.severities) {
+    if (tallies && findings > 0 && !entry.severities) {
       problems.push(
         `\`${agent}\` ran with ${findings} ${noun(findings)} but gives no severity tallies; write ` +
           `\`(ran, ${findings} ${noun(findings)}: <count> <severity>, …[; <M> fixed])\``,
@@ -827,7 +835,9 @@ export function requireReviewRecord(
   /** Record errors, plus routed agents it misses when requireRoutedAgents is on. */
   const problems = (record: ReviewRecord, route: () => Routing): string[] => {
     if (record.errors.length > 0) return record.errors
-    const dispositions = options.requireFindingDispositions ? findingDispositionProblems(record) : []
+    const dispositions = options.requireFindingDispositions
+      ? findingDispositionProblems(record, { tallies: options.requireFindingDispositions !== 'unfixed' })
+      : []
     if (!(requireRouted || options.requireObligations)) return dispositions
     if (options.requireObligations && !deps.obligationsFrom) {
       return [
