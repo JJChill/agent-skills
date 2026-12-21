@@ -20,7 +20,7 @@ export type SourceFs = {
   readdir: (path: string) => string[]
   lstat: (path: string) => { isFile(): boolean }
   open: (path: string, flags: number) => number
-  fstat: (fd: number) => { isFile(): boolean; dev: number; ino: number }
+  fstat: (fd: number, options: { bigint: true }) => { isFile(): boolean; dev: bigint; ino: bigint }
   close: (fd: number) => void
 }
 const nodeFs: SourceFs = { readdir: (path) => readdirSync(path), lstat: lstatSync, open: openSync, fstat: fstatSync, close: closeSync }
@@ -67,9 +67,10 @@ export function* openSources(
   const errorsName = (name: string) => isErrorsFile(name.toLowerCase())
   /** The descriptor when `fd` is a regular file not read yet, else null, closed and counted. */
   const kept = (fd: number, shown: string, member: boolean): number | null => {
-    let stats: { isFile(): boolean; dev: number; ino: number }
+    let stats: { isFile(): boolean; dev: bigint; ino: bigint }
     try {
-      stats = fs.fstat(fd)
+      // As BigInt: a network mount's inodes can pass 2^53, where Numbers round many files to one key.
+      stats = fs.fstat(fd, { bigint: true })
     } catch (error) {
       fs.close(fd)
       if (!member) throw new SourceError(shown, codeOf(error))
