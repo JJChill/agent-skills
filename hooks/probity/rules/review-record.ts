@@ -96,14 +96,18 @@ export const RECORD_TEMPLATE = [
   'Reviewed-by-agent: <agent> (skipped: <reason>)',
 ].join('\n')
 
-export const DISPOSITION_TEMPLATE = [
-  'Reviewed-by-agent: <agent> (ran, <N> findings: <count> <severity>, …; <M> fixed)',
+const TALLY_TEMPLATE = 'Reviewed-by-agent: <agent> (ran, <N> findings: <count> <severity>, …; <M> fixed)'
+
+/** The `Review-finding:` lines alone, which `requireFindingDispositions: 'unfixed'` asks for. */
+const FINDING_TEMPLATE = [
   `Review-finding: <agent> <severity>[/<class>] deferred <${ISSUE_FORMS}>`,
   'Review-finding: <agent> <severity>[/<class>] rejected: <reason>',
   'Review-finding: <agent> <severity>/<class> fixed',
   `(severity: ${SEVERITIES.join(', ')}; one Review-finding line per finding not fixed, except fyi; a critical one cannot be deferred; ` +
     'an optional kebab-case class may follow any severity, `optional/error-handling`; a fixed line is optional and needs a class)',
 ].join('\n')
+
+export const DISPOSITION_TEMPLATE = `${TALLY_TEMPLATE}\n${FINDING_TEMPLATE}`
 
 /** The only error of a message with no review trailers at all. */
 export const NO_RECORD = 'no Reviewed-by-agent trailer in the last paragraph of the message'
@@ -550,7 +554,7 @@ function glabMerge(args: string[]): { mr?: string; repo?: string; message?: stri
 function violation(target: string, problems: string[], dispositions: boolean | 'unfixed' = false): RuleResult {
   const required =
     dispositions === 'unfixed'
-      ? `\nThis project also requires a disposition for each finding not fixed:\n${DISPOSITION_TEMPLATE.split('\n').slice(1).join('\n')}`
+      ? `\nThis project also requires a disposition for each finding not fixed:\n${FINDING_TEMPLATE}`
       : dispositions
         ? `\nThis project also requires severities and dispositions:\n${DISPOSITION_TEMPLATE}`
         : ''
@@ -728,7 +732,10 @@ export function findingDispositionProblems(record: ReviewRecord, { tallies = tru
       problems.push(
         `\`${agent}\` has ${unfixed} unfixed ${noun(unfixed)} (${findings} found, ${fyi > 0 ? `${fyi} fyi, ` : ''}${fixed} fixed) but ` +
           `${lines.length} deferred or rejected Review-finding ${lines.length === 1 ? 'line' : 'lines'}${malformed > 0 ? `, ${malformed} malformed` : ''}; ` +
-          'give each finding not fixed, other than FYI notes, one line, deferred to an issue or rejected with a reason',
+          'give each finding not fixed, other than FYI notes, one line, deferred to an issue or rejected with a reason' +
+          (entry.severities
+            ? ''
+            : `; with no tallies every finding counts, so leave FYI notes out of the count or tally them (\`(ran, ${findings} ${noun(findings)}: <count> fyi, …; ${fixed} fixed)\`)`),
       )
     }
     for (const severity of SEVERITIES) {

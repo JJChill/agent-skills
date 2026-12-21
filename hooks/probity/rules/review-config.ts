@@ -138,6 +138,10 @@ function quote(text: string): string {
  * leaves the config loading and the merge gate working (#287).
  */
 export function validateReviewConfig(config: ReviewConfig): void {
+  const dispositions: unknown = config.record?.requireFindingDispositions
+  if (dispositions !== undefined && dispositions !== true && dispositions !== false && dispositions !== 'unfixed') {
+    throw new Error(`Invalid review config: record.requireFindingDispositions must be true, false or 'unfixed', not ${JSON.stringify(dispositions)}`)
+  }
   for (const list of ['always', 'fallback'] as const) {
     for (const agent of config[list] ?? []) {
       if (TEXT_OUTPUT_BREAK.test(agent)) {
