@@ -45,12 +45,14 @@ const CODE =
 
 // Merges changing anything but docs/ and root-level Markdown need a review
 // record. Skills are Markdown too, but they are what this repository
-// ships, so they stay in.
+// ships, so they stay in. Each finding left unfixed needs a Review-finding
+// line, deferred to an issue or rejected with a reason ('unfixed': no
+// severity tallies needed; 0.4.81+).
 const SHIPPED = /^(?!docs\/)(?![^/]+\.md$)/
 
 export const review = reviewConfig({
   always: ['agent-skills:code-reviewer'],
-  record: { enforceForPaths: SHIPPED },
+  record: { enforceForPaths: SHIPPED, requireFindingDispositions: 'unfixed' },
 })
 
 export default probityConfig({
