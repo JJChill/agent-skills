@@ -1066,6 +1066,36 @@ for (const [name, message, reason, refusedByDefault] of refused) {
   })
 }
 
+// requireFindingDispositions: 'unfixed' asks for a line per unfixed finding, without severity tallies on the reviewer line.
+const judgeUnfixed = (message: string) => judgeMessage(message, { requireFindingDispositions: 'unfixed' })
+const UNTALLIED = 'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 3 findings, 1 fixed)'
+
+test("should pass, with requireFindingDispositions 'unfixed', untallied findings whose unfixed ones each have a line", async () => {
+  const message = `${UNTALLIED}\nReview-finding: code-reviewer optional deferred #12\nReview-finding: code-reviewer nit rejected: house style`
+  assert.equal((await judgeUnfixed(message)).kind, 'pass')
+})
+
+test("should still check, with requireFindingDispositions 'unfixed', tallies a line gives and a deferred critical", async () => {
+  const overTally = await judgeUnfixed('Merge b\n\nReviewed-by-agent: code-reviewer (ran, 2 findings: 1 nit, 1 optional)\nReview-finding: code-reviewer nit rejected: style\nReview-finding: code-reviewer nit deferred #3')
+  assert.match(overTally.reason ?? '', /`code-reviewer` has 2 unfixed `nit` findings but its tallies count 1/)
+  const critical = await judgeUnfixed('Merge b\n\nReviewed-by-agent: code-reviewer (ran, 1 finding)\nReview-finding: code-reviewer critical deferred #3')
+  assert.match(critical.reason ?? '', /a critical finding blocks the merge/)
+})
+
+test("should say, when an untallied 'unfixed' count is short, how to leave FYI notes out", async () => {
+  const result = await judgeUnfixed('Merge b\n\nReviewed-by-agent: code-reviewer (ran, 2 findings, 1 fixed)')
+  assert.equal(result.kind, 'violation')
+  assert.match(result.reason ?? '', /`code-reviewer` has 1 unfixed finding .*; with no tallies every finding counts, so leave FYI notes out of the count or tally them \(`\(ran, 2 findings: <count> fyi, …; 1 fixed\)`\)/)
+})
+
+test("should show the Review-finding lines but no tally template when 'unfixed' refuses", async () => {
+  const result = await judgeUnfixed(`${UNTALLIED}\nReview-finding: code-reviewer optional deferred #12`)
+  assert.equal(result.kind, 'violation')
+  assert.match(result.reason ?? '', /`code-reviewer` has 2 unfixed findings \(3 found, 1 fixed\) but 1 deferred or rejected Review-finding line/)
+  assert.match(result.reason ?? '', /Review-finding: <agent> <severity>\[\/<class>\] rejected: <reason>/)
+  assert.doesNotMatch(result.reason ?? '', /severity tallies|<count> <severity>/)
+})
+
 test('should show the disposition template when the opt-in refuses', async () => {
   const result = await judgeStrict('Merge b\n\nReviewed-by-agent: code-reviewer (ran, 1 finding: 1 nit)')
   assert.match(result.reason ?? '', /Review-finding: <agent> <severity>\[\/<class>\] deferred <#123, group\/repo#123, group\/repo!123, PROJ-123 or a URL>/)

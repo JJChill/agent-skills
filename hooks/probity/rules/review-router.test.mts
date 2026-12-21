@@ -292,6 +292,12 @@ for (const [label, config, expected] of badAgent) {
   })
 }
 
+test("should refuse a requireFindingDispositions value other than true, false or 'unfixed', instead of reading a typo as the full check", () => {
+  const typo = { record: { requireFindingDispositions: 'unfix' } } as unknown as ReviewConfig
+  assert.throws(() => validateReviewConfig(typo), /^Error: Invalid review config: record\.requireFindingDispositions must be true, false or 'unfixed', not "unfix"/)
+  validateReviewConfig(reviewConfig({ record: { requireFindingDispositions: 'unfixed' } }))
+})
+
 // A route's why is display text: the config loads and the merge gate
 // routes as before; only the commands that print it as text refuse it.
 const badWhy: [string, string, RegExp][] = [

@@ -297,6 +297,23 @@ test('should refuse an unfixed finding with no disposition when requireFindingDi
   assert.equal(complete.status, 0, complete.out)
 })
 
+test("should check dispositions without asking for tallies when requireFindingDispositions is 'unfixed'", (t) => {
+  const { dir, base, merge, git } = repo(t)
+  writeFileSync(join(dir, 'probity.config.mjs'), DISPOSITIONS_CONFIG.replace('requireFindingDispositions: true', "requireFindingDispositions: 'unfixed'"))
+  git('add', '.')
+  git('commit', '-q', '-m', 'config')
+  const untallied = 'Reviewed-by-agent: code-reviewer (ran, 2 findings, 1 fixed)'
+  merge('a', 'src/a.kt', `Merge a\n\n${untallied}`)
+  const missing = check(dir, `${base}..HEAD`)
+  assert.equal(missing.status, 1, missing.out)
+  assert.match(missing.out, /`code-reviewer` has 1 unfixed finding .* but 0 deferred or rejected Review-finding lines/)
+  assert.doesNotMatch(missing.out, /severity tallies/)
+  merge('b', 'src/b.kt', `Merge b\n\n${untallied}\nReview-finding: code-reviewer nit deferred #7`)
+  const last = git('rev-parse', 'HEAD~1')
+  const complete = check(dir, `${last}..HEAD`)
+  assert.equal(complete.status, 0, complete.out)
+})
+
 test('should refuse a --range that git would read as an option, and a --root with no directory', (t) => {
   const { dir } = repo(t)
   const option = check(dir, '-n1')

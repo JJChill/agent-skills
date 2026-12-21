@@ -35,8 +35,9 @@ export type ReviewRecordOptions = {
   requireObligations?: boolean
   /** Also require a severity tally on every reviewer line with findings,
    *  and one `Review-finding:` line, deferred to an issue or rejected
-   *  with a reason, for every finding not fixed (#263). Default false. */
-  requireFindingDispositions?: boolean
+   *  with a reason, for every finding not fixed (#263). `'unfixed'` asks
+   *  only for the `Review-finding:` lines, not the tallies. Default false. */
+  requireFindingDispositions?: boolean | 'unfixed'
 }
 
 /**
@@ -137,6 +138,10 @@ function quote(text: string): string {
  * leaves the config loading and the merge gate working (#287).
  */
 export function validateReviewConfig(config: ReviewConfig): void {
+  const dispositions: unknown = config.record?.requireFindingDispositions
+  if (dispositions !== undefined && dispositions !== true && dispositions !== false && dispositions !== 'unfixed') {
+    throw new Error(`Invalid review config: record.requireFindingDispositions must be true, false or 'unfixed', not ${JSON.stringify(dispositions)}`)
+  }
   for (const list of ['always', 'fallback'] as const) {
     for (const agent of config[list] ?? []) {
       if (TEXT_OUTPUT_BREAK.test(agent)) {
