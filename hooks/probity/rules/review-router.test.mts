@@ -1,7 +1,6 @@
 // Issue #181: deterministic review routing. A diff maps to the review
 // agents it warrants by configured greps, with zero model tokens. The
-// routes below are ported from a consuming project's shell router, so these
-// tests double as the parity check against that script.
+// routes below were ported from a consuming project's shell router.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -121,13 +120,13 @@ test('should route nothing for a docs- or config-only diff', () => {
   assert.deepEqual(agentsOf(input), [])
 })
 
-// A bug in that router:YAML/Markdown hit code triggers (timeout-minutes fired resilience).
+// Regression: YAML/Markdown hit code triggers (timeout-minutes fired resilience).
 test('should keep non-code files out of content greps', () => {
   const input = diff({ '.github/workflows/ci.yml': ['timeout-minutes: 10'], 'a/src/main/A.kt': ['val x = 1'] })
   assert.deepEqual(agentsOf(input), ['code-reviewer', 'silent-failure-hunter'])
 })
 
-// A bug in that router:stray untracked curator reports triggered routes.
+// Regression: stray untracked curator reports triggered routes.
 test('should drop ignored paths entirely', () => {
   const input = diff({ '.claude/curator/REPORT-1.md': ['oauth'], '.claude/curator/x.kt': ['runCatching {}'] })
   assert.deepEqual(agentsOf(input), [])

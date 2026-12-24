@@ -754,7 +754,7 @@ Two fixes for the JS/TS preset (#150, #166).
   - **Unchanged:** a custom `commitCommand` is used as given; its doc
     now says to anchor it.
 - **The JS/TS TDD judge allows a type-only fix for a type-check
-  failure (#166).** vitest doesn't type-check. In the Tax repo, a green
+  failure (#166).** vitest doesn't type-check. In a consuming project, a green
   step widened a union, and `tsc --noEmit` then failed in an existing
   test. Every type-only fix was refused as "not driven by a failing
   test": narrowing a return type, splitting the type, and restating the

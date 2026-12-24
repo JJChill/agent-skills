@@ -19,8 +19,8 @@
 // session and nothing matches across sessions.
 //
 // <repository> is the lower-cased name of the origin remote of the clone the
-// log belongs to, found among
-// the git checkouts under $CLAUDE_PROJECT_DIR; else the log's own label.
+// log belongs to, found among the git checkouts under $CLAUDE_PROJECT_DIR;
+// else the log's own label.
 //
 // It prints nothing, never blocks, and always exits 0.
 import { createHash } from 'node:crypto'
