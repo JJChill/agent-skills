@@ -185,6 +185,11 @@ To cut a release:
    shim tests, the 48-step eval, and a pack dry run; if the version is not
    yet on the registry it publishes. If the version is already published,
    the workflow succeeds without publishing.
+   `npm test` has a 5-minute `--test-timeout`: Node 24 then names the test
+   that hung, Node 22 only its file. On Node 24 a child process a test
+   left running can still hold the run open until the job's 10-minute
+   limit. Don't add `--test-force-exit` for that: it dropped over 50 of the
+   suite's tests from the run while still passing (#356).
 6. Tag the plugin release on the merge commit (`git tag 0.6.14 && git push
    origin 0.6.14`), so the next release's check sees it.
 

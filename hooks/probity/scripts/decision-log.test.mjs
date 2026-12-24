@@ -510,7 +510,8 @@ test('a FIFO with a reader at the log path gets nothing', { timeout: 15000 }, as
   while (!output.includes('ready')) await once(reader.stdout, 'data')
   const { problem, ms } = appendInChild(target)
   reader.stdin.end()
-  await once(reader, 'exit')
+  // 'close', not 'exit': its last output can arrive after 'exit' (#360).
+  await once(reader, 'close')
   assert.equal(problem, 'log file: not a regular file')
   assert.ok(ms < 1000, `took ${ms} ms`)
   assert.match(output, /read 0$/)
@@ -752,7 +753,7 @@ async function eightWriters(script, target) {
     const child = spawn(process.execPath, ['--input-type=module', '-e', script, JSON.stringify(target), String(writer), String(start)], { stdio: ['ignore', 'pipe', 'inherit'] })
     let output = ''
     child.stdout.setEncoding('utf8').on('data', (chunk) => (output += chunk))
-    return once(child, 'exit').then(([code]) => ({ code, output }))
+    return once(child, 'close').then(([code]) => ({ code, output }))
   })
   for (const { code, output } of await Promise.all(children)) assert.deepEqual({ code, output }, { code: 0, output: '0' })
 }

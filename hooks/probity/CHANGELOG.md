@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.82
+
+**The GitHub CI template's `review-record` job no longer skips a push** ([#353](https://github.com/JJChill/agent-skills/issues/353)). The job was in a concurrency group. GitHub keeps one pending run per group and cancels the older one, even with `cancel-in-progress: false`, so with three pushes in quick succession the second push's merges were never checked.
+
+- **Before:** `ci/github-actions.yml` gave the job `concurrency: { group: probity-review-record-…, cancel-in-progress: false }`.
+- **Now:** the job is in no group, and its runs can overlap. They are read-only and independent. The GitLab template never had the problem.
+- **Migration:** if you copied the template, delete the `concurrency:` block from the `review-record` job in your workflow. Check that the workflow itself has no `concurrency:` group shared by pushes to the default branch.
+
 ## 0.4.81
 
 **`probity-judge-report` reads every file in a folder on a network mount.** It skips a file it has already read by its device and inode. Node gives those as Numbers, and a mount such as an rclone share reports inodes above 2^53, where many files round to the same Number. All but the first file in such a folder were counted under `repeatedFiles` and left out.

@@ -809,6 +809,30 @@ function runHook(dir, { env = hookEnv(), payload = {}, args = [] } = {}) {
 }
 
 /**
+ * Starts the wrapper on a Bash call without waiting for it, for a test
+ * that signals it. `ended()` gives its exit code and signal, and fails
+ * after 15 seconds rather than waiting for ever. A wrapper still running
+ * when the test ends is killed, or it would keep this file's process, and
+ * so the whole suite, waiting on it (#356).
+ */
+function startWrapper(t, dir, { env = hookEnv(), command = 'ls', stdout = 'ignore' } = {}) {
+  const wrapper = spawn(process.execPath, [WRAPPER], { cwd: dir, env, stdio: ['pipe', stdout, 'ignore'] })
+  t.after(() => wrapper.kill('SIGKILL'))
+  const closed = once(wrapper, 'close')
+  wrapper.stdin.end(JSON.stringify({ session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: dir, tool_name: 'Bash', tool_input: { command } }))
+  const ended = async () => {
+    let timer
+    const end = await Promise.race([closed, new Promise((done) => (timer = setTimeout(done, 15_000)))])
+    clearTimeout(timer)
+    // Killed here too: an earlier clean-up that throws skips the one above.
+    if (!end) wrapper.kill('SIGKILL')
+    assert.ok(end, 'the wrapper was still running after 15 seconds')
+    return end
+  }
+  return { wrapper, ended }
+}
+
+/**
  * {@link runHook} with the host's deadline `ms` after the wrapper's own
  * clock, read inside its process once its modules have loaded: a deadline
  * the test set from its clock could pass while a busy machine started the
@@ -1044,11 +1068,10 @@ test('a SIGTERM to the wrapper stops the Probity child and what it started (#289
     t,
     "record(process.pid); record(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }).pid); await sleep()",
   )
-  const wrapper = spawn(process.execPath, [WRAPPER], { cwd: dir, env: hookEnv(), stdio: ['pipe', 'ignore', 'ignore'] })
-  wrapper.stdin.end(JSON.stringify({ session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: dir, tool_name: 'Bash', tool_input: { command: 'ls' } }))
+  const { wrapper, ended } = startWrapper(t, dir)
   assert.ok(await waitFor(() => recorded(dir).length === 2, 15_000), 'the rule never ran')
   wrapper.kill('SIGTERM')
-  const [, signal] = await once(wrapper, 'exit')
+  const [, signal] = await ended()
   assert.equal(signal, 'SIGTERM')
   await assertGone(recorded(dir))
 })
@@ -1388,47 +1411,43 @@ test('the wrapper reads hundreds of KiB of unclosed response starts within 3 s o
 const STUBBORN = "process.on('SIGTERM', () => {}); record(process.pid); await sleep()"
 
 /** Starts the wrapper, sends it `signals` at the given times after the rule ran, and waits for it to end. */
-async function signalWrapper(dir, env, signals) {
-  const wrapper = spawn(process.execPath, [WRAPPER], { cwd: dir, env, stdio: ['pipe', 'ignore', 'ignore'] })
-  wrapper.stdin.end(JSON.stringify({ session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: dir, tool_name: 'Bash', tool_input: { command: 'ls' } }))
-  const exited = once(wrapper, 'exit')
+async function signalWrapper(t, dir, env, signals) {
+  const { wrapper, ended } = startWrapper(t, dir, { env })
   const started = Date.now()
   assert.ok(await waitFor(() => recorded(dir).length > 0, 15_000), 'the rule never ran')
   for (const [at, signal] of signals) {
     await new Promise((done) => setTimeout(done, Math.max(0, started + at - Date.now())))
     wrapper.kill(signal)
   }
-  return exited
+  return ended()
 }
 
 test('a SIGTERM just after the deadline still stops a child that ignores SIGTERM (#289)', { skip: !POSIX }, async (t) => {
   const dir = ruleProject(t, STUBBORN)
   // The deadline counts from the wrapper's start, about when the rule records.
-  await signalWrapper(dir, hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }), [[2300, 'SIGTERM']])
+  await signalWrapper(t, dir, hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }), [[2300, 'SIGTERM']])
   assert.equal(recorded(dir).length, 1, slowStart(`${recorded(dir).length} pids recorded`))
   await assertGone(recorded(dir))
 })
 
 test('two SIGTERMs 50 ms apart still stop a child that ignores SIGTERM (#289)', { skip: !POSIX }, async (t) => {
   const dir = ruleProject(t, STUBBORN)
-  await signalWrapper(dir, hookEnv(), [[300, 'SIGTERM'], [350, 'SIGTERM']])
+  await signalWrapper(t, dir, hookEnv(), [[300, 'SIGTERM'], [350, 'SIGTERM']])
   assert.equal(recorded(dir).length, 1)
   await assertGone(recorded(dir))
 })
 
 /** Starts the wrapper and, once the rule recorded a pid, sends `signals`, each `[ms after the previous one, signal]`. */
-async function signalAfterRule(dir, signals) {
-  const wrapper = spawn(process.execPath, [WRAPPER], { cwd: dir, env: hookEnv(), stdio: ['pipe', 'pipe', 'ignore'] })
+async function signalAfterRule(t, dir, signals) {
+  const { wrapper, ended } = startWrapper(t, dir, { stdout: 'pipe' })
   let stdout = ''
   wrapper.stdout.on('data', (chunk) => (stdout += chunk))
-  wrapper.stdin.end(JSON.stringify({ session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: dir, tool_name: 'Bash', tool_input: { command: 'ls' } }))
-  const exited = once(wrapper, 'close')
   assert.ok(await waitFor(() => recorded(dir).length > 0, 15_000), 'the rule never ran')
   for (const [after, signal] of signals) {
     await new Promise((done) => setTimeout(done, after))
     wrapper.kill(signal)
   }
-  const [code, signal] = await exited
+  const [code, signal] = await ended()
   return { code, signal, stdout }
 }
 
@@ -1441,7 +1460,7 @@ test('a SIGTERM gives the child the grace period to stop a judge it started in a
     t,
     "const g = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: true }); process.on('SIGTERM', () => setTimeout(() => { process.kill(-g.pid, 'SIGKILL'); process.exit(143) }, 100)); record(g.pid); await sleep()",
   )
-  const { signal } = await signalAfterRule(dir, [[300, 'SIGTERM']])
+  const { signal } = await signalAfterRule(t, dir, [[300, 'SIGTERM']])
   assert.equal(signal, 'SIGTERM')
   await assertGone(recorded(dir))
 })
@@ -1451,7 +1470,7 @@ test('a second SIGTERM after the child died cannot cut short the stop of what is
   // its handler is in place, and only then is its pid recorded, so the signals come after it (#308).
   const started = "process.on('SIGTERM', () => {}); require('fs').writeFileSync(require('path').join(process.argv[1], 'ready'), ''); setInterval(() => {}, 1000)"
   const dir = ruleProject(t, `const g = spawn(process.execPath, ['-e', ${JSON.stringify(started)}, ROOT], { stdio: 'ignore' }); while (!existsSync(join(ROOT, 'ready'))) await new Promise((done) => setTimeout(done, 10)); record(g.pid); await sleep()`)
-  const { signal } = await signalAfterRule(dir, [[300, 'SIGTERM'], [200, 'SIGTERM']])
+  const { signal } = await signalAfterRule(t, dir, [[300, 'SIGTERM'], [200, 'SIGTERM']])
   assert.equal(signal, 'SIGTERM')
   await assertGone(recorded(dir))
 })
@@ -1461,7 +1480,7 @@ test('a SIGINT to the wrapper reaches the child as SIGINT (#289)', { skip: !POSI
     t,
     "for (const name of ['SIGINT', 'SIGTERM']) process.on(name, () => { appendFileSync(join(ROOT, 'got'), name); process.exit(1) }); record(process.pid); await sleep()",
   )
-  const { signal } = await signalAfterRule(dir, [[300, 'SIGINT']])
+  const { signal } = await signalAfterRule(t, dir, [[300, 'SIGINT']])
   assert.equal(signal, 'SIGINT')
   assert.equal(readFileSync(join(dir, 'got'), 'utf8'), 'SIGINT')
 })
@@ -1469,7 +1488,7 @@ test('a SIGINT to the wrapper reaches the child as SIGINT (#289)', { skip: !POSI
 test('a wrapper ended by a forwarded signal prints nothing to stdout (#289)', { skip: !POSIX }, async (t) => {
   // The child dies on the SIGTERM forwarded to it: no deny may blame Probity for the host's signal.
   const dir = ruleProject(t, 'record(process.pid); await sleep()')
-  const { signal, stdout } = await signalAfterRule(dir, [[300, 'SIGTERM']])
+  const { signal, stdout } = await signalAfterRule(t, dir, [[300, 'SIGTERM']])
   assert.equal(signal, 'SIGTERM')
   assert.equal(stdout, '')
   await assertGone(recorded(dir))
@@ -1627,14 +1646,12 @@ export default { rules: [async function hangs() {
   rmSync(join(sibling, 'probity.config.ts'))
   writeFileSync(join(sibling, 'probity.config.mjs'), hangs.replace('"PIDS"', JSON.stringify(pids)))
   symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
-  const payload = { session_id: 's', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: project, tool_name: 'Bash', tool_input: { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` } }
-  const wrapper = spawn(process.execPath, [WRAPPER], { cwd: project, env: hookEnv(), stdio: ['pipe', 'ignore', 'ignore'] })
-  wrapper.stdin.end(JSON.stringify(payload))
+  const { wrapper, ended } = startWrapper(t, project, { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` })
   assert.ok(await waitFor(() => recorded(project).length === 2, 15_000), 'the rules never ran')
   // Let the project tree finish and close its pipes.
   await new Promise((done) => setTimeout(done, 500))
   wrapper.kill('SIGTERM')
-  await once(wrapper, 'exit')
+  await ended()
   await assertGone(recorded(project))
 })
 

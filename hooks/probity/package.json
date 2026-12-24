@@ -1,6 +1,6 @@
 {
   "name": "@jjchill/probity-rules",
-  "version": "0.4.81",
+  "version": "0.4.82",
   "description": "Versioned Probity rule presets and CLI tooling for the agent-skills catalog (test-driven-development, ports-and-adapters, acceptance-testing, spec-test parity, ubiquitous-language) — see hooks/PROBITY.md.",
   "license": "MIT",
   "repository": {
@@ -69,7 +69,7 @@
     "build": "tsc -p tsconfig.json",
     "clean": "rm -rf dist",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test rules/*.test.mts presets/*.test.mts scripts/*.test.mjs evals/*.test.mts",
+    "test": "tsx --test --test-timeout=300000 rules/*.test.mts presets/*.test.mts scripts/*.test.mjs evals/*.test.mts",
     "test:kiro": "for f in kiro/*.test.py; do PROBITY_DECISION_LOG=off python3 \"$f\" || exit 1; done",
     "eval": "tsx evals/workflow-eval.ts && tsx evals/workflow-eval.ts --concurrent-judges",
     "eval:judge-set": "tsx evals/judge-set.ts",
