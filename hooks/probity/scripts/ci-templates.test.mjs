@@ -29,6 +29,15 @@ for (const template of ['ci/github-actions.yml', 'ci/gitlab-ci.yml']) {
   })
 }
 
+test("the GitHub template's review-record job is in no concurrency group, whose queue would drop a push (#353)", () => {
+  // GitHub keeps one pending run per group: a newer push cancels the one waiting, and its merges are never checked.
+  const text = readFileSync(here('ci/github-actions.yml'), 'utf8')
+  const job = text.slice(text.indexOf('\n  review-record:\n'))
+  assert.match(job, /probity-review-record --range/)
+  assert.doesNotMatch(job, /^\s*concurrency:/m)
+  assert.doesNotMatch(text, /^concurrency:/m)
+})
+
 test('the CI templates ship in the package', () => {
   assert.ok(pkg.files.includes('ci/github-actions.yml'))
   assert.ok(pkg.files.includes('ci/gitlab-ci.yml'))

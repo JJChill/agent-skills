@@ -52,10 +52,10 @@ jobs:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Never cancelled by a later push, which would leave a merge unchecked.
-    concurrency:
-      group: probity-review-record-${{ github.ref }}
-      cancel-in-progress: false
+    # Give this job no concurrency group: GitHub keeps one pending run per
+    # group and cancels the older one, even with cancel-in-progress: false,
+    # which would leave that push's merges unchecked. Runs are read-only
+    # and independent, so they can overlap.
     steps:
       - uses: actions/checkout@v6
         with:
