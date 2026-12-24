@@ -28,7 +28,7 @@
 
 ## 0.4.79
 
-**The commit gate says when it couldn't read a commit's files** ([#345](https://github.com/JJChill/agent-skills/issues/345)). With `enforceForPaths`, a commit command the gate can't read (a `||`, a backtick, a second repository, a message file written in the same call) enforces the gate, as before. Its deny was the same "Run the test suite" reason a code commit gets, so an agent ran a whole suite to get a docs-only commit through (homelab#325).
+**The commit gate says when it couldn't read a commit's files** ([#345](https://github.com/JJChill/agent-skills/issues/345)). With `enforceForPaths`, a commit command the gate can't read (a `||`, a backtick, a second repository, a message file written in the same call) enforces the gate, as before. Its deny was the same "Run the test suite" reason a code commit gets, so an agent ran a whole suite to get a docs-only commit through.
 
 - **Before:** "Run the test suite after the last change before committing…"
 - **Now:** "Couldn't tell which files this commit records (<why>), so the test suite is required. If the commit holds no code the suite covers, commit with a flat command in its own call (`git add <paths> && git commit -m "…"`…)". A readable commit of scoped code keeps the old reason.
@@ -45,7 +45,7 @@
 
 ## 0.4.77
 
-**`claudeJudge` can sign in with a judge-only credential** ([homelab#290](https://github.com/JJChill/homelab/issues/290)). A Claude Code cloud project thread keeps its sign-in in the host, so the `claude` the judge starts there is not signed in, and every judged write was denied.
+**`claudeJudge` can sign in with a judge-only credential**. A Claude Code cloud project thread keeps its sign-in in the host, so the `claude` the judge starts there is not signed in, and every judged write was denied.
 
 - **Before:** the judge's Claude Code had only the session's environment to sign in with.
 - **Now:** when `PROBITY_JUDGE_OAUTH_TOKEN` or `PROBITY_JUDGE_API_KEY` is set, the judge's Claude Code gets it as `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`, and the `PROBITY_JUDGE_*` name is left out of its environment. With neither set, nothing changes. See [docs/options.md](docs/options.md#claudejudgeoptions).
@@ -272,22 +272,22 @@
 
 ## 0.4.76
 
-**A stale `--allow-empty` flag fails `probity-scope-report --strict`** ([#252](https://github.com/JJChill/agent-skills/issues/252), seen in JJChill/homelab). Once a block marked `--allow-empty` gained files, the report only printed "still marked --allow-empty …; drop the flag" next to it and raised no warning, so `--strict` stayed green with a flag that did nothing, and the flag would silently allow the scope again if it ever emptied. The hint also printed on every other block that listed the same glob but had files of its own, even while an empty block still needed the flag.
+**A stale `--allow-empty` flag fails `probity-scope-report --strict`** ([#252](https://github.com/JJChill/agent-skills/issues/252), seen in a consuming project). Once a block marked `--allow-empty` gained files, the report only printed "still marked --allow-empty …; drop the flag" next to it and raised no warning, so `--strict` stayed green with a flag that did nothing, and the flag would silently allow the scope again if it ever emptied. The hint also printed on every other block that listed the same glob but had files of its own, even while an empty block still needed the flag.
 
 - **Now:** a flag whose glob is listed only by blocks that all match files is a warning ("`--allow-empty <glob>` is stale: block N … now matches files; drop the flag"), so `--strict` fails until the flag is removed. A flag still allowing at least one empty block raises nothing, and blocks that share the glob but have files no longer carry a hint.
 - **Migration:** drop any `--allow-empty` flag the report calls stale.
 
-**A vitest run with unhandled errors no longer counts as green** ([#252](https://github.com/JJChill/agent-skills/issues/252), seen in JJChill/homelab). vitest exits 1 when a run has unhandled errors, but its summary still reads `Test Files  1 passed (1)` and `Tests  2 passed (2)`, with a separate `Errors  1 error` line. The JS preset's commit gate looked only for `failed` or `FAIL`, so it took that run as green and let the commit through.
+**A vitest run with unhandled errors no longer counts as green** ([#252](https://github.com/JJChill/agent-skills/issues/252), seen in a consuming project). vitest exits 1 when a run has unhandled errors, but its summary still reads `Test Files  1 passed (1)` and `Tests  2 passed (2)`, with a separate `Errors  1 error` line. The JS preset's commit gate looked only for `failed` or `FAIL`, so it took that run as green and let the commit through.
 
 - **Now:** the JS preset's default `commitFailurePattern` also treats vitest's `Errors  N error(s)` summary line as a failure (a count of zero, or the word in a test name, doesn't count). Commit only after a run with no unhandled errors.
 - **Migration:** none with the default pattern. A config that sets its own `commitFailurePattern` keeps it; add `|^[ \t]*Errors[ \t]+[1-9]\d*[ \t]+errors?\b` (with the `m` flag) to catch the same case.
 
-**The glossary drift check applies to the configured glossary only** ([#252](https://github.com/JJChill/agent-skills/issues/252), seen in JJChill/homelab). In the JS preset, `surfaceGlossaryTermBreakage` was scoped to every file named like the glossary (`**/GLOSSARY.md`), so any second `GLOSSARY.md` in a monorepo got the rule, and `glossaryPath` could not narrow it. The Kotlin preset had the opposite gap: it kept the check on `docs/GLOSSARY.md` even when `glossaryPath` named another file, so a custom glossary was never checked.
+**The glossary drift check applies to the configured glossary only** ([#252](https://github.com/JJChill/agent-skills/issues/252), seen in a consuming project). In the JS preset, `surfaceGlossaryTermBreakage` was scoped to every file named like the glossary (`**/GLOSSARY.md`), so any second `GLOSSARY.md` in a monorepo got the rule, and `glossaryPath` could not narrow it. The Kotlin preset had the opposite gap: it kept the check on `docs/GLOSSARY.md` even when `glossaryPath` named another file, so a custom glossary was never checked.
 
 - **Now:** both presets check exactly the file `glossaryPath` names (JS: with `specsDir` also set, as before). Without `glossaryPath`, the JS preset still has no drift check and the Kotlin preset still checks `docs/GLOSSARY.md`. The KMP preset already followed `glossaryPath`, and the Swift preset has no such option.
 - **Migration:** none. A project that relied on other `GLOSSARY.md` files being checked should point `glossaryPath` at the one that holds its terms.
 
-**The JS/TS core screens catch browser I/O, non-`from` imports and module subpaths** ([#251](https://github.com/JJChill/agent-skills/issues/251), seen in JJChill/homelab). Scoping the JS preset to a three.js client showed the two free screens on `coreGlobs` missing common ways browser and TypeScript code reaches the outside world. `JS_AMBIENT_EFFECT_PATTERNS` knew only the clock, `Math.random()`, `randomUUID()` and `process.env`, so `fetch(…)`, `localStorage` and `document.` got through, as did `performance.now()` and an uncalled `const now = Date.now`. `KNOWN_INFRASTRUCTURE_IMPORTS` matched only `from '<x>'` with the module name closed by its quote, so `require('fs')`, `import('fs')`, `import 'fs'` and `from 'fs/promises'` all passed. Only the boundary judge, which is probabilistic, stood behind them.
+**The JS/TS core screens catch browser I/O, non-`from` imports and module subpaths** ([#251](https://github.com/JJChill/agent-skills/issues/251), seen in a consuming project). Scoping the JS preset to a three.js client showed the two free screens on `coreGlobs` missing common ways browser and TypeScript code reaches the outside world. `JS_AMBIENT_EFFECT_PATTERNS` knew only the clock, `Math.random()`, `randomUUID()` and `process.env`, so `fetch(…)`, `localStorage` and `document.` got through, as did `performance.now()` and an uncalled `const now = Date.now`. `KNOWN_INFRASTRUCTURE_IMPORTS` matched only `from '<x>'` with the module name closed by its quote, so `require('fs')`, `import('fs')`, `import 'fs'` and `from 'fs/promises'` all passed. Only the boundary judge, which is probabilistic, stood behind them.
 
 - **Now, the ambient screen:** it also blocks net-new:
   - `fetch(…)`, including `fetch?.(…)` and `fetch!(…)`;
@@ -321,14 +321,14 @@
   - A local that shadows `fetch`, `performance` or a storage global (`const fetch = …`) is flagged. Rename it.
   - A core file that already used the global `document.` (or `window.`, `navigator.`) and now gains a domain local of that name still blocks on that write. Rename the local, or move the global access behind a port first.
 
-**`enforceLayeredImports` reads JS/TS imports, and the JS/TS preset has a `layers` option** ([#253](https://github.com/JJChill/agent-skills/issues/253), [#251](https://github.com/JJChill/agent-skills/issues/251), seen in JJChill/homelab). The rule read only Kotlin references and Swift `import` lines, and it skips string literals so text in a string isn't taken for code. A TypeScript import's path is a string literal (`import { x } from '../adapters/x'`), so the rule never saw one and let every JS/TS layer violation through: a `domain/` file importing `../adapters/x` passed. The JS/TS preset didn't offer the rule either, so homelab wrote its own regex screen, which couldn't see path aliases or `require()`.
+**`enforceLayeredImports` reads JS/TS imports, and the JS/TS preset has a `layers` option** ([#253](https://github.com/JJChill/agent-skills/issues/253), [#251](https://github.com/JJChill/agent-skills/issues/251), seen in a consuming project). The rule read only Kotlin references and Swift `import` lines, and it skips string literals so text in a string isn't taken for code. A TypeScript import's path is a string literal (`import { x } from '../adapters/x'`), so the rule never saw one and let every JS/TS layer violation through: a `domain/` file importing `../adapters/x` passed. The JS/TS preset didn't offer the rule either, so a consuming project wrote its own regex screen, which couldn't see path aliases or `require()`.
 
 - **Now:** in `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts` and `.cts` files the rule reads the path of `import … from`, `export … from`, `import 'x'`, `import('x')`, `require('x')`, `import x = require('x')` and `/// <reference path="x" />`. `import type` counts, since a type is still a dependency on its layer. Paths in comments, in other strings and in template literals don't count, and neither does an `import()` or `require()` whose argument is built up rather than one fixed string (a template literal with no `${…}` counts as fixed). A relative path resolves against the importing file and is placed in a layer by the layer's `paths` globs. Each path is tried as written, with each JS/TS extension (so `./x.js` finds `x.ts`), and as a folder's `index` file. A package name (`react`, or a `baseUrl`-style `domain/x`) belongs to no layer unless an alias maps it. A layer's `packages` is now optional, since JS/TS layers need only `paths`.
 - **New option:** `jsRuleEntries({ layers })` turns the rule on, ahead of the TDD judge. It covers the JS/TS files under every layer's `paths`, so `.vue` and `.svelte` files are left out. Tests, stories, mocks and fixtures are left out too: `*.test.*`, `*.spec.*`, `*.stories.*`, `__tests__/`, `__mocks__/`, `__fixtures__/` and `fixtures/`. Pass the layers, lowest first (`[{ name: 'domain', paths: ['src/domain/**'] }, { name: 'adapters', paths: ['src/adapters/**'] }]`). Or pass the rule's full options to add `aliases`, `strict` or `hint`. Aliases can be copied from tsconfig `paths` (`{ '@/*': 'src/*' }`, and an array target uses its first entry) or written as prefixes (`{ '@/': 'src/' }`); tsconfig itself isn't read. Write layer globs relative to the project root; a bare directory (`src/domain`) means the files under it. The rule also takes `root`, the directory that relative `paths` globs and alias targets start from. By default it's the directory of the nearest `probity.config.*` above the working directory, where Probity anchors its own globs; pass `root: import.meta.dirname` to be explicit. Off when not given, so existing JS/TS configs are unchanged.
 - **Swift configs with relative `paths` now block:** a Swift layer glob that doesn't start with `**` or `/` (say `Sources/Atoms/**`) never matched before, because a write carries an absolute path. A layer order written that way enforced nothing. Now the glob starts from `root`, so the rule blocks new upward imports in those files. **Check your layer order before upgrading.** Globs starting with `**/` behave as before, and Kotlin is unchanged.
-- **Migration:** Swift projects with relative `paths` globs, see the item above. JS/TS projects with a hand-written layer screen, like homelab's regex over `from '../adapters/…'`, can drop it for the `layers` option, which also catches aliases, `require()`, dynamic and side-effect imports.
+- **Migration:** Swift projects with relative `paths` globs, see the item above. JS/TS projects with a hand-written layer screen, like a regex over `from '../adapters/…'`, can drop it for the `layers` option, which also catches aliases, `require()`, dynamic and side-effect imports.
 
-**A path-scoped commit gate no longer passes a commit that stages its files in the same command** ([#250](https://github.com/JJChill/agent-skills/issues/250), seen in JJChill/homelab). With `enforceForPaths` set, `requireGreenTestRun` decided whether a commit was in scope from git's staged files only. The hook runs before any part of the command, so in `git add ui/palace/x.ts && git commit -m …` nothing was staged yet, and `git commit -m … ui/palace/x.ts` (a pathspec commit) never stages first. Both saw an empty list and went through with no test run, in every preset's scoped gate. `git commit -am` and commits of already-staged files were blocked as they should be.
+**A path-scoped commit gate no longer passes a commit that stages its files in the same command** ([#250](https://github.com/JJChill/agent-skills/issues/250), seen in a consuming project). With `enforceForPaths` set, `requireGreenTestRun` decided whether a commit was in scope from git's staged files only. The hook runs before any part of the command, so in `git add ui/palace/x.ts && git commit -m …` nothing was staged yet, and `git commit -m … ui/palace/x.ts` (a pathspec commit) never stages first. Both saw an empty list and went through with no test run, in every preset's scoped gate. `git commit -am` and commits of already-staged files were blocked as they should be.
 
 - **Now:** for a flat command (simple commands joined by `&&`, `;` or newlines), the commit's files also include what the command stages or names: the operands of `git add`, `git stage`, `git rm` and `git mv`, and pathspecs after `git commit` (including after `--`, `-o`/`--only` and `-i`/`--include`). Each pathspec is resolved through git to the files git may stage under it: changed and untracked files for `-A`, `.`, a directory or a glob; changed tracked files only for `-u` and commit pathspecs; ignored files too with `-f`. `git add -p`/`-i`/`-e` and `git commit -p` with no pathspec count as the whole tree. The command starts in the session's working directory and follows its `cd`s and `git -C`, so a commit in a nested worktree is matched against that worktree's files.
 - **Anything more complex than a flat list enforces the gate.** That covers subshells, groups, loops, conditionals, functions, `eval`, `trap`, `xargs`, background `&`, `||`, `$(…)` other than the `"$(cat <<'EOF' … EOF)"` commit-message form, `${…}`, brace expansion, `pushd`/`popd` and `CDPATH`. Comments and heredoc messages still work. A flat command also enforces the gate when it stages paths the gate can't read (`"$FILE"`, `--pathspec-from-file`, `git -c alias.…`, `sh -c '…'`). The same goes for a command that writes the index another way (`git apply --cached`, `reset`, `restore`, `stash`, `checkout -- path`, `merge`, `pull`, `am` and similar), or that stages `-A`, `.`, a directory or a glob after a command that may have changed the tree (`cp x ui/palace/y.ts && git add -A`; the gate's own test command doesn't count). A git error while listing also enforces it. Enforcing costs one test run; a wrong guess would let the commit through untested.
@@ -339,7 +339,7 @@
 
 ## 0.4.75
 
-**`probity-scope-report --strict` no longer flags a core glob for the directories it names** ([#245](https://github.com/JJChill/agent-skills/issues/245), seen in JJChill/homelab). The core-purity check warned when any segment of a claimed file's path was `adapter(s)`, `infra(structure)`, `ui` or `di`, including the literal base of the glob that claimed it. A client kept under `ui/<app>/` with its core in `ui/<app>/src/domain/**` could never pass `--strict`, and no flag silenced it.
+**`probity-scope-report --strict` no longer flags a core glob for the directories it names** ([#245](https://github.com/JJChill/agent-skills/issues/245), seen in a consuming project). The core-purity check warned when any segment of a claimed file's path was `adapter(s)`, `infra(structure)`, `ui` or `di`, including the literal base of the glob that claimed it. A client kept under `ui/<app>/` with its core in `ui/<app>/src/domain/**` could never pass `--strict`, and no flag silenced it.
 
 - **Now:** in the claiming glob's literal base (the part before its first wildcard), the container above the last `src/` or `Sources/` is skipped, so `ui/palace/` in `ui/palace/src/domain/**` no longer counts. Everything from that source root down is still checked: `src/adapters/**`, `src/adapters/http/**` and an `infrastructure/` folder under the base are flagged, as is a `ui` segment a wildcard matched. A base with no source root (`ui/palace/domain/**`), a glob naming a single file, and a `**/…` glob skip nothing, as before.
 - **New flag:** `--allow-core <glob>` (repeatable) confirms that the files it matches really are core, for layouts the source-root rule can't tell apart. Like `--allow-empty`, a flag matching no file is a warning, so a typo fails `--strict`.
@@ -458,7 +458,7 @@
 
 ## 0.4.69
 
-`requireReviewRecord` reads `$'…'` messages and names a message file it can't read ([timesheet-tracker#191](https://github.com/JJChill/timesheet-tracker/issues/191)).
+`requireReviewRecord` reads `$'…'` messages and names a message file it can't read.
 
 - **Before:**
   - `gh pr merge --body $'summary\n\nReviewed-by-agent: …'` was denied with "no Reviewed-by-agent trailer in the last paragraph", because the shell parser kept the `\n` escapes as literal text.
@@ -754,7 +754,7 @@ Two fixes for the JS/TS preset (#150, #166).
   - **Unchanged:** a custom `commitCommand` is used as given; its doc
     now says to anchor it.
 - **The JS/TS TDD judge allows a type-only fix for a type-check
-  failure (#166).** vitest doesn't type-check. In the Tax repo, a green
+  failure (#166).** vitest doesn't type-check. In a consuming project, a green
   step widened a union, and `tsc --noEmit` then failed in an existing
   test. Every type-only fix was refused as "not driven by a failing
   test": narrowing a return type, splitting the type, and restating the
@@ -1907,8 +1907,8 @@ it. On by default (#79).
   write actions only. A file changed from the shell (`sed -i`,
   `cat > file <<EOF`, a `python3 - <<'EOF' … open(p, 'w')` script)
   reached Probity as a command and passed unjudged. Seen in
-  timesheet-tracker on 0.4.16, and on 0.4.20 through kiro-cli in
-  a consuming project: a green step on a scoped `jvmMain` file made by a
+  one consuming project on 0.4.16, and on 0.4.20 through kiro-cli in
+  another: a green step on a scoped `jvmMain` file made by a
   Python heredoc passed, while the same session's write-tool edits
   were judged and blocked 3 times.
 - **Now:** `forbidShellWritesToScopedFiles` (in `rules/shell-writes.ts`)

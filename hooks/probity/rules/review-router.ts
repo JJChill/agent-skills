@@ -215,7 +215,7 @@ const lines = (text: string) => text.split('\n').map((line) => line.trim()).filt
  * The diff to route, from git. With `head`: the committed change from
  * `base` to `head` only. Without: `base` against the working tree plus
  * the index, and untracked non-ignored files unless `includeUntracked`
- * is false (as homelab's review-router.sh did).
+ * is false.
  */
 export function collectDiff(
   top: string,

@@ -875,7 +875,7 @@ test('should list merge files and fast-forward from the switched-to branch, not 
   assert.deepEqual(heads, ['files:main', 'files:main', 'ff:main'])
 })
 
-test('should deny the exact homelab command against a real repository (#195)', async () => {
+test('should deny the exact reported command against a real repository (#195)', async () => {
   const { execFileSync } = await import('node:child_process')
   const { mkdirSync } = await import('node:fs')
   const dir = mkdtempSync(join(tmpdir(), 'review-record-switch-'))

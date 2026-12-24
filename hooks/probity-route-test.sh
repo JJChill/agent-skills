@@ -23,13 +23,13 @@ FAKE
 parent="$tmp_dir/parent"
 repo_a="$parent/repo-a"
 repo_b="$parent/repo-b"
-hq="$parent/hq"
-nested="$hq/projects/x/repo"
+workspace="$parent/workspace"
+nested="$workspace/projects/x/repo"
 outside="$tmp_dir/outside"
-mkdir -p "$repo_a/.git" "$repo_a/src" "$repo_b/.git" "$hq/.git" "$hq/notes" "$nested/.git" "$outside/.git" "$parent/notes"
-for repo in "$repo_a" "$repo_b" "$hq" "$nested" "$outside"; do touch "$repo/probity.config.ts"; done
+mkdir -p "$repo_a/.git" "$repo_a/src" "$repo_b/.git" "$workspace/.git" "$workspace/notes" "$nested/.git" "$outside/.git" "$parent/notes"
+for repo in "$repo_a" "$repo_b" "$workspace" "$nested" "$outside"; do touch "$repo/probity.config.ts"; done
 fake_probity "$repo_a"
-fake_probity "$hq"
+fake_probity "$workspace"
 fake_probity "$nested"
 fake_probity "$outside"
 
@@ -63,8 +63,8 @@ expect_ran "a relative path resolves from the session's cwd" "$repo_a" \
   "$(route "$parent" Edit "$parent" file_path "repo-a/src/A.kt")"
 expect_ran "a write in a repository cloned inside another runs the inner one's Probity" "$nested" \
   "$(route "$parent" Write "$parent" file_path "$nested/src/B.kt")"
-expect_ran "a write in the outer repository runs the outer one's Probity" "$hq" \
-  "$(route "$parent" Write "$parent" file_path "$hq/notes/n.md")"
+expect_ran "a write in the outer repository runs the outer one's Probity" "$workspace" \
+  "$(route "$parent" Write "$parent" file_path "$workspace/notes/n.md")"
 expect_none "a write outside every repository passes" \
   "$(route "$parent" Write "$parent" file_path "$parent/notes/n.md")"
 expect_none "a write outside the opened project passes" \

@@ -4,7 +4,7 @@
 // probity-claude keeps a decision log (one short line per hook call, no code)
 // under ~/.local/state/probity/decisions/<repository key>/. In a cloud
 // session that folder is on the container's disk and goes when the session
-// ends, so cloud denials never reached a weekly review (hq#33).
+// ends, so cloud denials never reached a weekly review.
 //
 // When AGENT_SKILLS_DECISION_DIR names an absolute folder that persists (a
 // Claude project's shared folder, /mnt/project-files/probity-decisions), this
@@ -19,8 +19,8 @@
 // session and nothing matches across sessions.
 //
 // <repository> is the lower-cased name of the origin remote of the clone the
-// log belongs to (as HQ's Mac evidence export names its files), found among
-// the git checkouts under $CLAUDE_PROJECT_DIR; else the log's own label.
+// log belongs to, found among the git checkouts under $CLAUDE_PROJECT_DIR;
+// else the log's own label.
 //
 // It prints nothing, never blocks, and always exits 0.
 import { createHash } from 'node:crypto'
@@ -153,7 +153,7 @@ export function copy(payload, env = process.env) {
   if (!isRealDir(out)) return []
   const project = env.CLAUDE_PROJECT_DIR || payload.cwd || process.cwd()
   const names = namesByKey(project)
-  // Two checkouts of one repository (a clone and an HQ copy) share one file.
+  // Two checkouts of one repository (a clone and a copy nested in a workspace) share one file.
   const byName = new Map()
   for (const [key, lines] of found) {
     const name = nameOf(key, names)
