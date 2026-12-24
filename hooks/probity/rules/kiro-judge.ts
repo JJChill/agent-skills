@@ -764,7 +764,7 @@ export function claudeJudge(options: ClaudeJudgeOptions = {}): NamedJudge {
 /**
  * Judge-only credentials, and the variable each one signs Claude Code in
  * with. A Claude Code cloud project thread keeps its sign-in in the host,
- * so a claude the judge starts there is not signed in (homelab#290). A
+ * so a claude the judge starts there is not signed in. A
  * credential stored under one of these names signs in the judge's claude
  * alone; the session and other commands never read it under the name
  * Claude Code uses.

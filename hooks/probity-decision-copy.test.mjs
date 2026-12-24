@@ -1,4 +1,4 @@
-// Tests for the Probity decision copy hook (hq#33). Run: node --test hooks/probity-decision-copy.test.mjs
+// Tests for the Probity decision copy hook. Run: node --test hooks/probity-decision-copy.test.mjs
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -34,21 +34,21 @@ const line = (extra = {}) => ({
   ...extra,
 })
 
-/** A project with one clone (`Homelab`, origin JJChill/homelab) and its decision log holding `lines`. */
+/** A project with one clone (`My-App`, origin example/my-app) and its decision log holding `lines`. */
 function setup(t, lines = [line()]) {
   const dir = mkdtempSync(join(tmpdir(), 'probity-copy-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const project = join(dir, 'project')
-  const repo = join(project, 'Homelab')
+  const repo = join(project, 'My-App')
   mkdirSync(join(repo, '.git'), { recursive: true })
-  writeFileSync(join(repo, '.git', 'config'), '[remote "origin"]\n\turl = https://github.com/JJChill/homelab.git\n')
+  writeFileSync(join(repo, '.git', 'config'), '[remote "origin"]\n\turl = https://github.com/example/my-app.git\n')
   const state = join(dir, 'state')
-  const log = join(state, 'probity', 'decisions', keyOf('Homelab', join(repo, '.git')))
+  const log = join(state, 'probity', 'decisions', keyOf('My-App', join(repo, '.git')))
   mkdirSync(log, { recursive: true })
   writeFileSync(join(log, '2026-12.jsonl'), lines.map((l) => (typeof l === 'string' ? l : JSON.stringify(l))).join('\n') + '\n')
   mkdirSync(join(dir, 'shared'))
   const env = { XDG_STATE_HOME: state, AGENT_SKILLS_DECISION_DIR: join(dir, 'shared', 'probity-decisions'), CLAUDE_PROJECT_DIR: project }
-  return { dir, project, env, out: join(dir, 'shared', 'probity-decisions', 'homelab', 'session-1.jsonl') }
+  return { dir, project, env, out: join(dir, 'shared', 'probity-decisions', 'my-app', 'session-1.jsonl') }
 }
 
 const read = (path) => readFileSync(path, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
@@ -91,18 +91,18 @@ test('should give one path the same stand-in within a session, so a rewrite of a
 
 test('should name a repository it cannot match by its log label, lower-cased', (t) => {
   const { env, dir } = setup(t)
-  const other = join(env.XDG_STATE_HOME, 'probity', 'decisions', 'Tax-0badc0de')
+  const other = join(env.XDG_STATE_HOME, 'probity', 'decisions', 'Notes-0badc0de')
   mkdirSync(other)
   writeFileSync(join(other, '2026-12.jsonl'), JSON.stringify(line()) + '\n')
   copy(stop(), env)
-  assert.ok(existsSync(join(dir, 'shared', 'probity-decisions', 'tax', 'session-1.jsonl')))
+  assert.ok(existsSync(join(dir, 'shared', 'probity-decisions', 'notes', 'session-1.jsonl')))
 })
 
 test('should put two checkouts of one repository in one file', (t) => {
   const { env, out, project } = setup(t)
-  const clone = join(project, 'hq', 'projects', 'homelab', 'repo')
+  const clone = join(project, 'workspace', 'projects', 'my-app', 'repo')
   mkdirSync(join(clone, '.git'), { recursive: true })
-  writeFileSync(join(clone, '.git', 'config'), '[remote "origin"]\n\turl = git@github.com:JJChill/homelab.git\n')
+  writeFileSync(join(clone, '.git', 'config'), '[remote "origin"]\n\turl = git@github.com:example/my-app.git\n')
   const log = join(env.XDG_STATE_HOME, 'probity', 'decisions', keyOf('repo', join(clone, '.git')))
   mkdirSync(log)
   writeFileSync(join(log, '2026-12.jsonl'), JSON.stringify(line({ id: 'bbbbbbbbbbbbbbbb' })) + '\n')
@@ -119,7 +119,7 @@ test('should skip lines that are not JSON', (t) => {
 test('should write nothing when the session has no decision lines', (t) => {
   const { env, dir } = setup(t, [line({ session: 'other' })])
   assert.deepEqual(copy(stop(), env), [])
-  assert.ok(!existsSync(join(dir, 'shared', 'probity-decisions', 'homelab')))
+  assert.ok(!existsSync(join(dir, 'shared', 'probity-decisions', 'my-app')))
 })
 
 test('should write nothing when the copy folder is unset or relative', (t) => {

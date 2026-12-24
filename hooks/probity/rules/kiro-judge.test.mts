@@ -495,7 +495,7 @@ test('installedClaude prefers the binary running this Claude Code session, then 
 })
 
 // A Claude Code cloud project thread keeps its sign-in in the host, so a
-// claude the judge starts is not signed in (homelab#290). A credential kept
+// claude the judge starts is not signed in. A credential kept
 // under a judge-only name signs in the judge alone, not the session.
 test('claudeJudge signs its claude in with the judge-only credential, and passes no env without one', async () => {
   await withEnv({ PROBITY_JUDGE_OAUTH_TOKEN: 'oat-judge', PROBITY_JUDGE_API_KEY: undefined, CLAUDE_CODE_OAUTH_TOKEN: undefined }, async () => {

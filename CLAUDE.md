@@ -6,11 +6,12 @@ This is the agent-skills project — a collection of production-grade engineerin
 
 ## Where this repo sits
 
-This repo is one project in the owner's personal workspace, [JJChill/hq](https://github.com/JJChill/hq) (private). The code, skills, Probity package, CI and code-level issues stay here. HQ holds the project's card (`projects/agent-skills/PROJECT.md`), its run log, a map of this repo (`projects/agent-skills/references/map.md`) and the owner's decisions about direction (HQ issues labelled `project:agent-skills`).
+This repo is one project in the owner's private workspace repository ("the workspace" below). The code, skills, Probity package, CI and code-level issues stay here. The workspace holds the project's card (`projects/agent-skills/PROJECT.md`), its run log, a map of this repo (`projects/agent-skills/references/map.md`) and the owner's decisions about direction.
 
-- **When a session here ends**, update the card's "Next step" and "Last session" lines and append one line to its `log.md` (format in HQ's `_core/run-log.md`), on an HQ branch if HQ is checked out. If it isn't, say so in the final report.
-- **Boundary: public.** This repo is public, so nothing from the workspace comes in: no names of consuming projects (refer to "a consuming project"; `scripts/validate-neutral-names.js` checks some), no data, transcripts, judge logs or HQ notes. Findings flow the other way, as issues here.
-- **Sessions opened on HQ** may work here through a clone at `projects/agent-skills/repo/` (HQ's `scripts/repos.sh clone`). The clone's edits and commands are judged by this repo's own Probity config (below), once its root `npm ci` has run.
+- **When a session here ends**, update the card's "Next step" and "Last session" lines and append one line to its `log.md` (format in the workspace's `_core/run-log.md`), on a workspace branch if it is checked out. If it isn't, say so in the final report.
+- **Boundary: public.** This repo is public, so nothing from the workspace comes in: no names of consuming projects (refer to "a consuming project"), no data, transcripts, judge logs or workspace notes. Findings flow the other way, as issues here.
+- **No personal information.** No names of people the work is for (say "the owner"), email addresses, paths from a real machine (write `/Users/me/…` or `~/…`), device names, or links to private repositories, issues or project threads. This covers files, commit messages, branch names, issues, pull requests and comments, so leave any "Requested by" line out of pull request descriptions here. `scripts/validate-neutral-names.js` checks tracked files in CI; nothing checks the rest, so read issue and pull request text for these before posting it. Commits use a GitHub `noreply` address.
+- **Sessions opened on the workspace** may work here through a clone at `projects/agent-skills/repo/` (its `scripts/repos.sh clone`). The clone's edits and commands are judged by this repo's own Probity config (below), once its root `npm ci` has run.
 
 ## Probity on this repo
 
