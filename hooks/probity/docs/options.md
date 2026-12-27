@@ -140,6 +140,28 @@ export const review = reviewConfig({ record: { enforceForPaths: CODE, requireMer
 
 It needs GitLab 19.1 or later, where [`auto_merge` sends the merge request to the train](https://docs.gitlab.com/api/merge_requests/#merge-a-merge-request); before that, such a request could merge directly. The gate sees only an agent's commands, not GraphQL, `curl` or the web interface. It also misses a flag held in a variable (`glab mr merge 42 $FLAGS`), an endpoint whose `/merge` ending is in one, and an endpoint that `xargs` adds. To stop all of those, set [merge train enforcement](https://docs.gitlab.com/ci/pipelines/merge_trains/) in the GitLab project (GitLab 19.3 or later).
 
+<a id="paired-specs"></a>**Specs in their own repository (`record.pairedSpecs`, off by default).** Some projects keep their executable specifications in a second repository, as a submodule of the code. If a new scenario reaches specs main before the code that covers it, the spec parity check fails on every branch cut from specs main in between ([#390](https://github.com/JJChill/agent-skills/issues/390)). This option makes the code go first:
+
+```ts
+export const review = reviewConfig({
+  record: {
+    pairedSpecs: {
+      specsProject: 'group/specs',
+      codeProject: 'group/code',
+      submodulePath: 'specs', // where the code project has the submodule
+      // codeBranch: 'main',  // the default
+    },
+  },
+})
+```
+
+- **What it holds.** `glab mr merge` into a protected branch of `specsProject`, run from either checkout, is refused until the submodule on the code project's `codeBranch` points at a commit that contains the specs merge request's head. It compares commits, so branch names don't matter. The code merge request can merge first because CI fetches the submodule by commit, which only has to exist on a pushed specs branch.
+- **Squash and rebase are refused,** including squashing set on the merge request, because they land a different commit from the one the code points at. Keep the specs project's merge method on a merge commit.
+- **A specs change that needs no code,** such as a wording fix, says so on its own line of the merge message: `Paired-code: none (<reason>)`. The gate takes the reason as given. The same line is needed when specs main was merged into the specs branch after its code landed, because the head is then a newer commit than the one the code points at. Updating the specs branch before the code merges avoids that.
+- **It applies whatever files change,** and is separate from the review record, which `enforceForPaths` still decides.
+- **When a lookup fails, the merge is refused.** With the option on, every `glab mr merge` into a protected branch is looked up, to learn its project. `glab` needs read access to both projects on the same host.
+- **Not seen:** a merge through `glab api`, `git merge` followed by a push, or the web interface; a repository named with `GITLAB_REPO=…` in front of the command (use `-R`); and a push or checkout earlier in the same command, so run the merge on its own.
+
 **The CI backstop.** `npx probity-review-record --range <base>..HEAD` checks every first-parent merge in the range whose own diff touches `enforceForPaths`, and exits 1 naming each commit with a missing or malformed record. It is the only check that sees merges made outside an agent session (a web UI, a person at a shell).
 
 - Start the range where you adopted the record, so earlier merges aren't judged.
