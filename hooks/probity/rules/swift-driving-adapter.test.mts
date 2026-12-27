@@ -227,7 +227,7 @@ test('listPublishedApi reads .swiftinterface files and directories', () => {
 
 function blockIndex(entries: readonly RuleEntry[], name: string): number {
   return entries.findIndex(
-    (entry) => isRuleBlock(entry) && (entry.rules ?? []).some((r: Rule) => r.name === name),
+    (entry) => isRuleBlock(entry) && (entry.rules ?? []).some((r: Rule) => r.name === name || r.name === `probeExemption(${name})`),
   )
 }
 

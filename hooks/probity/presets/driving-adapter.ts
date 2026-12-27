@@ -11,6 +11,7 @@ import type { RuleEntry } from '@nizos/probity'
 import type { NamedPattern } from '../rules/gates.js'
 import { withContradictionRetry, withJudgeFailureDiagnostics } from '../rules/gates.js'
 import { withMechanicalEditFastPath } from '../rules/kotlin.js'
+import { withProbeExemption } from '../rules/round-trips.js'
 import {
   enforceThinDrivingAdapter,
   forbidNewDomainDiscriminantChecks,
@@ -42,6 +43,10 @@ export type DrivingAdapterBlockOptions = {
   /** Pass a `.kt` or `.kts` write that changes no code without the
    *  judge (`withMechanicalEditFastPath`). The Kotlin presets set it. */
   skipMechanicalKotlinEdits?: boolean
+  /** Files in which a `probity: mutation-probe` marker skips the judge
+   *  (`withProbeExemption`): those the preset's `enforceProbeReversion`
+   *  scans. Unset: a marker exempts nothing. */
+  probeFiles?: RegExp
 }
 
 export function drivingAdapterBlock(options: DrivingAdapterBlockOptions): RuleEntry | undefined {
@@ -63,6 +68,9 @@ export function drivingAdapterBlock(options: DrivingAdapterBlockOptions): RuleEn
       }),
     ),
   )
+  // Outside the judge, so a skipped write costs no judge call at all. The
+  // discriminant screen is its own rule and still sees every write.
+  const mechanical = options.skipMechanicalKotlinEdits ? withMechanicalEditFastPath(judge) : judge
   return {
     files: [first!, ...rest],
     rules: [
@@ -75,9 +83,7 @@ export function drivingAdapterBlock(options: DrivingAdapterBlockOptions): RuleEn
             }),
           ]
         : []),
-      // Outermost, so a skipped write costs no judge call at all. The
-      // discriminant screen is its own rule and still sees every write.
-      options.skipMechanicalKotlinEdits ? withMechanicalEditFastPath(judge) : judge,
+      options.probeFiles ? withProbeExemption(mechanical, { filePattern: options.probeFiles }) : mechanical,
     ],
   }
 }

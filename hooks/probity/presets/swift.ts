@@ -43,6 +43,7 @@ import {
   enforceAdapterObservability,
   enforcePortsBoundary,
 } from '../rules/ports-and-adapters.js'
+import { withProbeExemption } from '../rules/round-trips.js'
 import {
   enforceSpecTestParity,
   requireSpecBackedAcceptanceTest,
@@ -213,7 +214,7 @@ function swiftEntries(root: string, options: SwiftPresetOptions): RuleEntry[] {
   const tddFiles = [tddGlobs[0], ...tddGlobs.slice(1), ...vendorAdapterExclusions(options.vendorAdapterGlobs)] as Globs
   const coreGlobs: Globs = options.coreGlobs ?? ['App/Sources/Modules/**', 'App/Sources/Utilities/Providers/**']
   const adapterGlobs: Globs = options.adapterGlobs ?? SWIFT_ADAPTER_GLOBS
-  const vendorAdapter = vendorAdapterBlock(options.vendorAdapterGlobs)
+  const vendorAdapter = vendorAdapterBlock(options.vendorAdapterGlobs, SWIFT_PROBE_FILE_PATTERN)
   const viewExclusions = (options.drivingAdapterGlobs ?? [])
     .filter((glob) => !glob.startsWith('!'))
     .map((glob) => `!${glob}`)
@@ -234,6 +235,7 @@ function swiftEntries(root: string, options: SwiftPresetOptions): RuleEntry[] {
       ? { paths: options.coreApiPaths, format: SWIFT_INTERFACE, root }
       : undefined,
     instructions: (defaults) => defaults + SWIFT_DRIVING_ADAPTER_ADDENDUM,
+    probeFiles: SWIFT_PROBE_FILE_PATTERN,
   })
 
   // Rule ordering principle: Probity stops at the first violation, so
@@ -405,7 +407,7 @@ function swiftEntries(root: string, options: SwiftPresetOptions): RuleEntry[] {
     // application-owned provider ports).
     {
       files: core,
-      rules: [enforcePortsBoundary({ glossaryPath: glossary })],
+      rules: [withProbeExemption(enforcePortsBoundary({ glossaryPath: glossary }), { filePattern: SWIFT_PROBE_FILE_PATTERN })],
     },
 
     // Adapters must be thin, but not blind: a new adapter path doing
@@ -415,16 +417,19 @@ function swiftEntries(root: string, options: SwiftPresetOptions): RuleEntry[] {
     {
       files: adapterGlobs,
       rules: [
-        withTelemetryFastPath(
-          enforceAdapterObservability({
-            conventionHint:
-              'This codebase uses SudoLogging (a Logger built by the ' +
-              'app logger factories — one structured, greppable ' +
-              'line per boundary call/outcome), and/or a recording ' +
-              'port-tap decorator wired where the app composes its ' +
-              'dependencies.',
-          }),
-          { patterns: SWIFT_TELEMETRY_LINES, filePattern: /\.swift$/ },
+        withProbeExemption(
+          withTelemetryFastPath(
+            enforceAdapterObservability({
+              conventionHint:
+                'This codebase uses SudoLogging (a Logger built by the ' +
+                'app logger factories — one structured, greppable ' +
+                'line per boundary call/outcome), and/or a recording ' +
+                'port-tap decorator wired where the app composes its ' +
+                'dependencies.',
+            }),
+            { patterns: SWIFT_TELEMETRY_LINES, filePattern: /\.swift$/ },
+          ),
+          { filePattern: SWIFT_PROBE_FILE_PATTERN },
         ),
       ],
     },

@@ -55,6 +55,7 @@ import {
   enforceAdapterObservability,
   enforcePortsBoundary,
 } from '../rules/ports-and-adapters.js'
+import { DEFAULT_PROBE_FILE_PATTERN, withProbeExemption } from '../rules/round-trips.js'
 import { requireSpecBackedAcceptanceTest } from '../rules/spec-test-parity.js'
 import type { Globs } from '../rules/scoping.js'
 import { withExcludeGlobs } from '../rules/scoping.js'
@@ -232,7 +233,7 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
   const tddGlobs = tddSplit.globs as unknown as Globs
   const adapterGlobs: Globs = options.adapterGlobs ?? KOTLIN_ADAPTER_GLOBS
   const excludeGlobs = options.excludeGlobs ?? ['spikes/**', '**/build/**']
-  const vendorAdapter = vendorAdapterBlock(options.vendorAdapterGlobs)
+  const vendorAdapter = vendorAdapterBlock(options.vendorAdapterGlobs, DEFAULT_PROBE_FILE_PATTERN)
   const harnessExclusions = (options.harnessGlobs ?? []).map((glob) => (glob.startsWith('!') ? glob : `!${glob}`))
 
   // Driving adapters must be thin (issues #72, #76). Opt-in: listed
@@ -251,6 +252,7 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
       : undefined,
     instructions: (defaults) => defaults + KOTLIN_DRIVING_ADAPTER_ADDENDUM,
     skipMechanicalKotlinEdits: true,
+    probeFiles: DEFAULT_PROBE_FILE_PATTERN,
   })
 
   const tddFiles = [tddGlobs[0], ...tddGlobs.slice(1), ...harnessExclusions, ...vendorAdapterExclusions(options.vendorAdapterGlobs)] as Globs
@@ -370,12 +372,14 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
     {
       files: coreGlobs,
       rules: [
-        withMechanicalEditFastPath(
-          enforcePortsBoundary({
-            instructions: (defaults) => defaults + KOTLIN_BOUNDARY_ADDENDUM,
-            glossaryPath: glossary,
-          }),
-          { judgeImportChanges: true },
+        withProbeExemption(
+          withMechanicalEditFastPath(
+            enforcePortsBoundary({
+              instructions: (defaults) => defaults + KOTLIN_BOUNDARY_ADDENDUM,
+              glossaryPath: glossary,
+            }),
+            { judgeImportChanges: true },
+          ),
         ),
       ],
     },
@@ -389,9 +393,11 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
     {
       files: adapterGlobs,
       rules: [
-        withTelemetryFastPath(
-          withMechanicalEditFastPath(
-            enforceAdapterObservability({ conventionHint: options.conventionHint }),
+        withProbeExemption(
+          withTelemetryFastPath(
+            withMechanicalEditFastPath(
+              enforceAdapterObservability({ conventionHint: options.conventionHint }),
+            ),
           ),
         ),
       ],

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.91
+
+**A marked mutation probe skips the architecture judges too** ([#395](https://github.com/JJChill/agent-skills/issues/395)). A write marked `// probity: mutation-probe` skipped only the TDD gate, so a break that put a domain rule in an adapter was refused, although that is often the break that proves the test. In the Kotlin, KMP and Swift presets:
+
+- **Skipped while marked:** the ports-boundary, thin-driving-adapter, forwarding-only and adapter-observability judges. Deterministic screens still apply, and `git commit` is still blocked while a marker is on disk.
+- **Judged when the marker goes:** those judges compare the write that removes the last marker with the last commit, not the file on disk, so a break left behind counts as added code.
+- **The commit block looks in more folders:** it skipped every folder named `build`, `out` or `dist`, so a marker in a package such as `src/main/kotlin/shop/adapter/out` was never found. Below a `src` or `Sources` folder those names are now scanned. This applies to characterization markers too.
+
+For your own config, `withProbeExemption(rule, { filePattern })` wraps a judge. Use it only with `enforceProbeReversion`, and give both the same `filePattern`.
+
 ## 0.4.90
 
 **`record.pairedSpecs` holds a specs merge until its code has landed** ([#390](https://github.com/JJChill/agent-skills/issues/390)). It is off by default, for GitLab projects that keep their executable specifications in a submodule. With it on, `glab mr merge` into a protected branch of the specs project is refused:
