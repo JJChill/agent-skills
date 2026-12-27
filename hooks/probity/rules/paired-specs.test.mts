@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { PairedSpecs } from './review-config.ts'
-import { defaultGlab, requireReviewRecord, typeReviewRecordGit } from './review-record.ts'
+import { defaultGlab, requireReviewRecord, type ReviewRecordGit } from './review-record.ts'
 
 const RECORD_LINE = 'Reviewed-by-agent: code-reviewer (ran, 0 findings)'
 const RECORD = `-m "Merge b\n\n${RECORD_LINE}"`
@@ -147,6 +147,7 @@ test('should reject a pairedSpecs setting it cannot use', () => {
 test('should tell a refused agent what to do next', async () => {
   const reason = async (git: ReviewRecordGit) => (await judge(`glab mr merge 42 -y ${RECORD}`, git)).reason ?? ''
   assert.match(await reason(fakeGitLab('old')), /in a separate command once it has landed/)
+  assert.match(await reason(fakeGitLab('old')), /If its code has already landed and only the target branch was merged in since/)
   const squashes = fakeGitLab('new', { mrHead: () => ({ project: 'group/specs', commit: 'new', squash: true }) })
   assert.match(await reason(squashes), /on the merge request or in the project's settings/)
   const offline = fakeGitLab('new', {

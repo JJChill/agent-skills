@@ -1308,7 +1308,7 @@ export function requireReviewRecord(
     }
     const landed = glab.submoduleCommit(codeProject, submodulePath, codeBranch, dir)
     if (glab.containsCommit(specsProject, landed, head.commit, dir)) return undefined
-    return `${codeProject} ${codeBranch} has not landed this specs merge request yet: its \`${submodulePath}\` submodule points at ${landed.slice(0, 12)}, which doesn't contain the merge request's head ${head.commit.slice(0, 12)}. Merge the code merge request that points at that commit first, then this one in a separate command once it has landed. If the head adds nothing that needs code, such as a wording fix or the target branch merged in, say so on a line of the merge message: \`Paired-code: none (<reason>)\`.`
+    return `${codeProject} ${codeBranch} has not landed this specs merge request yet: its \`${submodulePath}\` submodule points at ${landed.slice(0, 12)}, which doesn't contain the merge request's head ${head.commit.slice(0, 12)}. Merge the code merge request that points at that commit first, then this one in a separate command once it has landed. If its code has already landed and only the target branch was merged in since, or the change needs no code, such as a wording fix, say so on a line of the merge message: \`Paired-code: none (<reason>)\`.`
   }
 
   /** Judged only for the merge train: the record check doesn't read API merges. */
