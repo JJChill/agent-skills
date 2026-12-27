@@ -640,6 +640,7 @@ test('#148 review 2: a script the shell expands before python runs is refused', 
   await assertBlocked(['python3 - <<EOF', W, payload, 'EOF'].join('\n'), F)
   await assertBlocked(['python3 - <<EOF', W, `\`printf 'open("%s", "w").write("x")' ${F}\``, 'EOF'].join('\n'), F)
   await assertBlocked(`python3 - <<< "${W}\n${payload}"`, F)
+  await assertBlocked(`python3 - <<< "${W}\n$CODE # ${F}"`, F)
   await assertBlocked(`python3 -c "${W}\n${payload}"`, F)
 })
 

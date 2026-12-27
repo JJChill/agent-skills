@@ -686,7 +686,7 @@ test('should gate the glab mr accept alias and --auto-merge merges', async () =>
 
 test('should pass glab mr merge that only asks for help (#380)', async () => {
   const git = fakeGlab()
-  for (const command of ['glab mr merge --help', 'glab mr merge -h', 'glab mr accept --help', 'glab mr merge 42 --help', 'glab mr merge --help 2>&1 | head -60', "cd /tmp/repo && glab mr merge --help | grep -i 'auto-merge'"]) {
+  for (const command of ['x=$(glab mr merge --help 2>&1); echo "$x"', 'glab -R group/repo mr merge --help', 'gh pr -R group/repo merge --help', 'glab mr merge --help', 'glab mr merge -h', 'glab mr accept --help', 'glab mr merge 42 --help', 'glab mr merge --help 2>&1 | head -60', "cd /tmp/repo && glab mr merge --help | grep -i 'auto-merge'"]) {
     assert.equal((await judge(command, git)).kind, 'pass', command)
   }
 })
@@ -726,6 +726,137 @@ test('should still gate a merge whose help flag does not make it a help call (#3
     "glab mr merge --help | less '+!glab mr merge 42 -y'", // less runs it
     'glab mr merge --help | head -5; glab mr merge 42 -y',
     'glab mr merge --help\nglab mr merge 42 -y',
+  ]) {
+    assert.equal((await judge(command, git)).kind, 'violation', command)
+  }
+})
+
+test('should gate glab mr merge with a flag before the subcommand, in the repository it names (#382)', async () => {
+  const git = fakeGlab({ mrBase: (mr, repo) => (mr === '42' && repo === 'group/repo' ? 'main' : 'release') })
+  for (const command of ['glab -R group/repo mr merge 42 -y', 'glab mr --repo group/repo merge 42 -y', 'glab --repo=group/repo mr accept 42 -y']) {
+    assert.equal((await judge(command, git)).kind, 'violation', command)
+    assert.equal((await judge(`${command} -m ${VALID}`, git)).kind, 'pass', command)
+  }
+})
+
+test('should look a pull request up in the repository -R names, wherever the flag is (#382)', async () => {
+  const git = fakeGit({ prBase: (pr, _dir, repo) => (pr === '12' && repo === 'group/repo' ? 'main' : 'release') })
+  for (const command of ['gh pr merge 12 --merge -R group/repo', 'gh -R group/repo pr merge 12 --merge', 'gh pr --repo=group/repo merge 12 --merge']) {
+    assert.equal((await judge(command, git)).kind, 'violation', command)
+    assert.equal((await judge(`${command} --body ${VALID}`, git)).kind, 'pass', command)
+  }
+})
+
+test('should route a pull request from the repository -R names (#382)', async () => {
+  const routed: unknown[] = []
+  const rule = requireReviewRecord({ record: { requireRoutedAgents: true } }, {
+    git: fakeGit(),
+    routePr: (pr, _dir, repo) => {
+      routed.push([pr, repo])
+      return routedDesign()
+    },
+  })
+  await rule(action(`gh pr merge 12 --merge -R group/repo --body ${VALID}`))
+  assert.deepEqual(routed, [['12', 'group/repo']])
+})
+
+test('should read a repository written against its -R flag (#382)', async () => {
+  const git = fakeGlab({
+    mrBase: (_mr, repo) => (repo === 'group/repo' ? 'main' : 'release'),
+    prBase: (_pr, _dir, repo) => (repo === 'group/repo' ? 'main' : 'release'),
+  })
+  for (const command of ['glab mr merge 42 -y -Rgroup/repo', 'glab -R=group/repo mr merge 42 -y', 'gh pr merge 12 --merge -Rgroup/repo']) {
+    assert.equal((await judge(command, git)).kind, 'violation', command)
+  }
+})
+
+test('should judge a merge inside a command substitution (#382)', async () => {
+  const git = fakeGlab()
+  for (const command of [
+    'out=$(glab mr merge 42 -y 2>&1); echo "$out"',
+    'echo "$(gh pr merge 12 --merge)"',
+    'echo `glab mr merge 42 -y`',
+    'cat <<EOF\n$(git merge --no-ff b -m "Merge b")\nEOF',
+    'echo "$(echo "$(glab mr merge 42 -y)")"',
+  ]) {
+    assert.equal((await judge(command, git)).kind, 'violation', command)
+  }
+  for (const command of [`out=$(glab mr merge 42 -y -m ${VALID})`, "glab mr note 42 -m 'then run $(glab mr merge 42)'"]) {
+    assert.equal((await judge(command, git)).kind, 'pass', command)
+  }
+})
+
+test('should deny a merge run through xargs, whose arguments the gate cannot see (#382)', async () => {
+  const git = fakeGlab({ mrBase: () => 'release', prBase: () => 'release' }) // of the current branch, not the one piped in
+  for (const command of [
+    `echo 42 | xargs glab mr merge -y -m ${VALID}`,
+    'echo 42 | xargs -n 1 -I {} glab mr merge {} -y',
+    'echo 42 | xargs -0n 1 glab mr merge -y',
+    'echo 12 | xargs -r gh pr merge --merge',
+    'echo b | xargs git merge --no-ff -m "Merge b"',
+    'echo "--no-squash b" | xargs git merge --squash',
+  ]) {
+    const result = await judge(command, git)
+    assert.equal(result.kind, 'violation', command)
+    assert.match(result.reason ?? '', /xargs/, command)
+  }
+  for (const command of ['echo merge | xargs grep', 'git ls-files | xargs grep -n "git merge"', 'echo 42 | xargs glab mr view']) {
+    assert.equal((await judge(command, git)).kind, 'pass', command)
+  }
+})
+
+test('should pass a quoted message that mentions a merge in backticks after an unbalanced bracket (#382)', async () => {
+  const body = "\"$(cat <<'EOF'\nfix: two gaps\n\n1) a flag first\n2) `glab mr merge 42` in xargs\nEOF\n)\""
+  for (const command of [`git commit -m ${body}`, `gh pr create --title x --body ${body}`]) {
+    const result = await judge(command, fakeGlab())
+    assert.equal(result.kind, 'pass', `${command}: ${result.reason}`)
+  }
+})
+
+test('should pass a heredoc that mentions a merge in escaped backticks (#382)', async () => {
+  for (const command of [
+    'gh issue comment 1 --body-file - <<EOF\nBefore \\`gh pr merge 12\\`, check $X.\nEOF',
+    'git commit -F - <<EOF\nrun \\$(git merge b) for $X\nEOF',
+  ]) {
+    const result = await judge(command, fakeGlab())
+    assert.equal(result.kind, 'pass', `${command}: ${result.reason}`)
+  }
+})
+
+test('should read short flags written together, as gh and glab do (#382)', async () => {
+  const git = fakeGlab({
+    mrBase: (mr, repo) => (mr === '42' && repo === 'o/r' ? 'main' : 'release'),
+    prBase: (pr, _dir, repo) => (pr === '42' && repo === 'o/r' ? 'main' : 'release'),
+  })
+  for (const command of ['gh pr merge -R o/r -d=t 42', 'glab mr merge 42 -yR o/r','glab mr merge -ydRo/r 42', 'gh pr merge 42 -mR o/r', 'gh pr merge -mdR=o/r 42']) {
+    assert.equal((await judge(command, git)).kind, 'violation', command)
+  }
+  for (const command of [`glab mr merge 42 -R o/r -ym ${VALID}`, `gh pr merge 42 -R o/r -mb ${VALID}`]) {
+    assert.equal((await judge(command, git)).kind, 'pass', command)
+  }
+})
+
+test('should judge the body gh pr merge would use (#382)', async () => {
+  for (const command of [
+    `gh pr merge 42 -m --body ${VALID} --body ""`,
+    `gh pr merge 42 -b ${VALID} -mb x`,
+    `gh pr merge 42 -m -t --body=${VALID}`, // the subject: -t takes the next word
+  ]) {
+    assert.equal((await judge(command)).kind, 'violation', command)
+  }
+})
+
+test('should pass a merge on a feature branch after xargs restores files (#382)', async () => {
+  const git = fakeGit({ currentBranch: () => 'topic' })
+  assert.equal((await judge('git diff --name-only | xargs git checkout -- ; git merge main', git)).kind, 'pass')
+})
+
+test('should not take a switch or cd that xargs runs for one the shell ran (#382)', async () => {
+  const git = fakeGit({ currentBranch: (dir) => (dir === process.cwd() ? 'main' : 'topic') })
+  for (const command of [
+    'echo main | xargs -I{} git switch {} && git merge --no-ff b -m x',
+    'ls | xargs -I{} git checkout {}; git merge --no-ff b -m x',
+    'echo x | xargs cd /other; git merge --no-ff b -m x',
   ]) {
     assert.equal((await judge(command, git)).kind, 'violation', command)
   }

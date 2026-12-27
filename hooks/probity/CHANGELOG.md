@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.88
+
+**The merge gate finds merges written in more ways** ([#382](https://github.com/JJChill/agent-skills/issues/382)). Each of these merged without a check for a review record.
+
+- **A flag before the subcommand:** `glab -R group/repo mr merge 42`, `glab mr -R group/repo merge 42`, and the same for `gh pr merge`.
+- **A command substitution:** `out=$(glab mr merge 42 -y)`, and backticks. This covers `git merge` too.
+- **`xargs`:** `echo 42 | xargs glab mr merge -y` is denied even with a record, because the gate can't see what `xargs` adds. Run the merge on its own and name the merge request. `git merge` through `xargs` is denied on a protected branch.
+- **The repository in `-R`:** `gh pr merge -R` was checked against the current repository's pull request of that number. It is now checked in the repository named. Short flags written together (`-yR group/repo`, `-Rgroup/repo`, `-mb "…"`) are read as `gh` and `glab` read them.
+- **The body `gh` uses:** with several `--body` or `--body-file` flags the last one is checked, as in `gh`, and one that is another flag's value isn't taken for the body.
+- **The commit gates** no longer take an escaped `` \` `` or `\$(` in an unquoted heredoc, or anything in a single-quoted here-string, for a command. A `$(…)` in a here-string now makes a commit's files unreadable, like any other `$(…)`, so the whole suite is required.
+- **Custom adapters:** `prBase`, `prFiles` and `routePr` get the repository as an optional third argument.
+
 ## 0.4.87
 
 **A test run that Kiro moved to the background counts once it ends** ([#344](https://github.com/JJChill/agent-skills/issues/344), [#371](https://github.com/JJChill/agent-skills/issues/371), [#375](https://github.com/JJChill/agent-skills/issues/375)). kiro-cli 3.x turns a shell call that runs past 60 seconds into a background job, and its own result then says only "Still running". The shim passed that on, so a green run didn't open the commit gate, and a red run didn't release a characterization marker.

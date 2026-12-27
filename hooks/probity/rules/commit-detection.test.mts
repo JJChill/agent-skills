@@ -53,6 +53,13 @@ test('should count a commit in backticks after escaped backticks in an unquoted 
   assert.equal(isGitCommit('cat > n.md <<EOF\nUse \\`foo\\` and `git commit -m x`\nEOF'), true)
 })
 
+test('should read a here-string by its own quoting (#382)', () => {
+  // The shell prints a backslash here, then runs the substitution.
+  assert.equal(isGitCommit('cat <<< "\\\\$(git commit -m x)"'), true)
+  assert.equal(isGitCommit('cat <<< "$(git commit -m x)"'), true)
+  assert.equal(isGitCommit("cat <<< 'then run $(git commit -m x)'"), false)
+})
+
 for (const [name, command] of commits) {
   test(`should count as a commit: ${name}`, () => {
     assert.equal(isGitCommit(command), true, command)
