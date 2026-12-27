@@ -6,7 +6,7 @@ import { basename, isAbsolute, resolve } from 'node:path'
 import type { Rule, RuleEntry, RuleResult } from '@nizos/probity'
 
 import { gitSubcommand } from './commit-target.js'
-import { DEFAULT_PROTECTED_BRANCHES, type ReviewConfig, routedAgentsRequired, validateReviewConfig } from './review-config.js'
+import { DEFAULT_PROTECTED_BRANCHES, type PairedSpecs, type ReviewConfig, routedAgentsRequired, validateReviewConfig } from './review-config.js'
 import { obligationsOf, type ReviewedExemption } from './review-obligations.js'
 import { bareAgent, collectDiff, gitTop, parsePatch, routeReview, type DiffInput, type RoutedAgent, type Routing } from './review-router.js'
 import { COMMAND_PREFIXES, parseShell, substitutionsIn, type SimpleCommand } from './shell-writes.js'
@@ -372,6 +372,12 @@ export type ReviewRecordGit = {
   mrMergeMethod?(mr: string | undefined, repo: string | undefined, dir: string): string
   /** #380: whether the MR has a pipeline; without one, glab merges at once. */
   mrHasPipeline?(mr: string | undefined, repo: string | undefined, dir: string): boolean
+  /** #390: the MR's project (full path), head commit and squash setting. */
+  mrHead?(mr: string | undefined, repo: string | undefined, dir: string): MrHead
+  /** #390: the commit `project`'s submodule at `path` points at on `ref`. */
+  submoduleCommit?(project: string, path: string, ref: string, dir: string): string
+  /** #390: whether `commit` in `project` is, or descends from, `inside`. */
+  containsCommit?(project: string, commit: string, inside: string, dir: string): boolean
   /** #227: the full ref `<branch>@{upstream}` names (`refs/remotes/origin/main`). */
   upstreamRef?(dir: string, branch: string): string
   /** #227: the full ref a merge argument names (`git rev-parse --symbolic-full-name`). */
@@ -480,7 +486,28 @@ export const defaultGlab = {
   },
   // `pipeline`, not `head_pipeline`: the field `glab mr merge` reads.
   mrHasPipeline: (mr: string | undefined, repo: string | undefined, dir: string) => Boolean(mrView(mr, repo, dir).pipeline),
+  mrHead(mr: string | undefined, repo: string | undefined, dir: string): MrHead {
+    const view = mrView(mr, repo, dir) as { sha: string; squash?: boolean; squash_on_merge?: boolean; references: { full: string } }
+    return { project: view.references.full.split('!')[0]!, commit: view.sha, squash: Boolean(view.squash || view.squash_on_merge) }
+  },
+  // GitLab's files API doesn't serve submodules; the tree lists each with its commit.
+  submoduleCommit(project: string, path: string, ref: string, dir: string): string {
+    const parent = path.split('/').slice(0, -1).join('/')
+    for (let page = 1; ; page++) {
+      const query = `path=${encodeURIComponent(parent)}&ref=${encodeURIComponent(ref)}&per_page=100&page=${page}`
+      const entries = glabGet(`projects/${encodeURIComponent(project)}/repository/tree?${query}`, dir) as { type: string; path: string; id: string }[]
+      const found = entries.find((entry) => entry.type === 'commit' && entry.path === path)
+      if (found) return found.id
+      if (entries.length < 100) throw new Error(`${project} has no submodule at ${path} on ${ref}`)
+    }
+  },
+  containsCommit(project: string, commit: string, inside: string, dir: string): boolean {
+    const refs = [commit, inside].map((ref) => `refs%5B%5D=${encodeURIComponent(ref)}`).join('&')
+    return (glabGet(`projects/${encodeURIComponent(project)}/repository/merge_base?${refs}`, dir) as { id: string }).id === inside
+  },
 }
+
+const glabGet = (endpoint: string, dir: string): unknown => JSON.parse(run('glab', ['api', endpoint], dir))
 
 /**
  * Repo-relative files a raw git patch (`glab mr diff --raw`) touches, in
@@ -759,10 +786,12 @@ function ghTarget(argv: string[]): { pr?: string; repo?: string } {
 }
 
 /** The MR (id or branch), -R repo and -m message of a `glab mr merge` argv,
- *  and the auto-merge flag as written when it isn't plainly on. */
-function glabMerge(argv: string[]): { mr?: string; repo?: string; message?: string; mergesNow?: string } {
+ *  the auto-merge flag as written when it isn't plainly on, and whether it
+ *  squashes or rebases. */
+function glabMerge(argv: string[]): { mr?: string; repo?: string; message?: string; mergesNow?: string; rewrites: boolean } {
   const args = separateFlags(argv, GLAB_VALUE)
-  const out: { mr?: string; repo?: string; message?: string; mergesNow?: string } = {}
+  const isTrue = (value: string | undefined) => value === undefined || /^(?:1|t|T|TRUE|true|True)$/.test(value)
+  const out: { mr?: string; repo?: string; message?: string; mergesNow?: string; rewrites: boolean } = { rewrites: false }
   for (let k = 1; k < args.length; k++) {
     const arg = args[k]!
     const eq = arg.indexOf('=')
@@ -771,11 +800,14 @@ function glabMerge(argv: string[]): { mr?: string; repo?: string; message?: stri
     if (flag === '-m' || flag === '--message') out.message = unwrap(value ?? '')
     else if (flag === '-R' || flag === '--repo') out.repo = value
     else if (flag === '--auto-merge' || flag === '--when-pipeline-succeeds') {
-      out.mergesNow = value === undefined || /^(?:1|t|T|TRUE|true|True)$/.test(value) ? undefined : arg
-    } else if (!arg.startsWith('-') && out.mr === undefined) out.mr = arg
+      out.mergesNow = isTrue(value) ? undefined : arg
+    } else if (/^(?:-s|--squash|-r|--rebase)$/.test(flag)) out.rewrites ||= isTrue(value)
+    else if (!arg.startsWith('-') && out.mr === undefined) out.mr = arg
   }
   return out
 }
+
+export type MrHead = { project: string; commit: string; squash: boolean }
 
 /** #380: GitLab's merge endpoint, any part before `/merge` perhaps in a
  *  variable or a substitution. */
@@ -1116,6 +1148,9 @@ export function requireReviewRecord(
     mrFiles: git.mrFiles ?? defaultGlab.mrFiles,
     mrMergeMethod: git.mrMergeMethod ?? defaultGlab.mrMergeMethod,
     mrHasPipeline: git.mrHasPipeline ?? defaultGlab.mrHasPipeline,
+    mrHead: git.mrHead ?? defaultGlab.mrHead,
+    submoduleCommit: git.submoduleCommit ?? defaultGlab.submoduleCommit,
+    containsCommit: git.containsCommit ?? defaultGlab.containsCommit,
   }
   const options = review.record ?? {}
   const protectedBranches = options.protectedBranches ?? DEFAULT_PROTECTED_BRANCHES
@@ -1263,6 +1298,19 @@ export function requireReviewRecord(
     return found.length > 0 ? violation(target, found, options.requireFindingDispositions) : undefined
   }
 
+  /** #390: why a specs MR can't merge yet, if it can't. */
+  function unpairedSpecs(paired: PairedSpecs, rewrites: boolean, mr: string | undefined, repo: string | undefined, dir: string): string | undefined {
+    const { specsProject, codeProject, submodulePath, codeBranch = 'main' } = paired
+    const head = glab.mrHead(mr, repo, dir)
+    if (head.project.toLowerCase() !== specsProject.toLowerCase()) return undefined
+    if (rewrites || head.squash) {
+      return `${codeProject} points at a commit of this specs merge request, and a squash or rebase lands a new commit in its place. Merge it without --squash or --rebase, and with squashing turned off on the merge request or in the project's settings.`
+    }
+    const landed = glab.submoduleCommit(codeProject, submodulePath, codeBranch, dir)
+    if (glab.containsCommit(specsProject, landed, head.commit, dir)) return undefined
+    return `${codeProject} ${codeBranch} has not landed this specs merge request yet: its \`${submodulePath}\` submodule points at ${landed.slice(0, 12)}, which doesn't contain the merge request's head ${head.commit.slice(0, 12)}. Merge the code merge request that points at that commit first, then this one in a separate command once it has landed. If its code has already landed and only the target branch was merged in since, or the change needs no code, such as a wording fix, say so on a line of the merge message: \`Paired-code: none (<reason>)\`.`
+  }
+
   /** Judged only for the merge train: the record check doesn't read API merges. */
   function judgeGlabApiMerge({ dir, args }: Merge): RuleResult | undefined {
     if (!options.requireMergeTrain) return undefined
@@ -1291,7 +1339,7 @@ export function requireReviewRecord(
 
   function judgeGlabMerge({ dir, args, xargs }: Merge): RuleResult | undefined {
     if (xargs) return violation('a protected branch', [THROUGH_XARGS])
-    const { mr, repo, message, mergesNow } = glabMerge(args)
+    const { mr, repo, message, mergesNow, rewrites } = glabMerge(args)
     let base: string | undefined
     try {
       base = glab.mrBase(mr, repo, dir)
@@ -1301,6 +1349,17 @@ export function requireReviewRecord(
     if (base !== undefined && !protectedBranches.includes(base)) return undefined
     const skips = options.requireMergeTrain ? skipsMergeTrain(mergesNow, () => glab.mrHasPipeline(mr, repo, dir)) : undefined
     if (skips) return trainViolation(base, skips)
+    const noCode = /^Paired-code: none \([^)\n]*\S[^\n]*\)[ \t]*$/m.test(message ?? '')
+    if (options.pairedSpecs && !noCode) {
+      let unpaired: string | undefined
+      try {
+        unpaired = unpairedSpecs(options.pairedSpecs, rewrites, mr, repo, dir)
+      } catch (error) {
+        const { specsProject, codeProject } = options.pairedSpecs
+        unpaired = `The gate couldn't check whether this is a ${specsProject} merge request that ${codeProject} has landed (${error instanceof Error ? error.message : String(error)}). Name the merge request by its number, check that \`glab\` can read both projects, and run this again.`
+      }
+      if (unpaired) return { kind: 'violation', reason: unpaired }
+    }
     if (!touchesEnforced(() => glab.mrFiles(mr, repo, dir))) return undefined
     const target = base ?? 'a protected branch'
     let method: string | undefined

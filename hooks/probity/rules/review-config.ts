@@ -42,6 +42,21 @@ export type ReviewRecordOptions = {
    *  project's merge train, whatever files it changes (#380). For projects
    *  with merge trains, on GitLab 19.1 or later. Default false. */
   requireMergeTrain?: boolean
+  /** Hold a GitLab merge into a protected branch of a specs repository until
+   *  the code repository, which has it as a submodule, has landed the same
+   *  commit (#390). Applies whatever files the merge changes. */
+  pairedSpecs?: PairedSpecs
+}
+
+export type PairedSpecs = {
+  /** The specs project's full path (`group/specs`). */
+  specsProject: string
+  /** The code project's full path (`group/code`). */
+  codeProject: string
+  /** Where the code project has the submodule (`specs`). */
+  submodulePath: string
+  /** The code project's branch that must have landed the commit. Default 'main'. */
+  codeBranch?: string
 }
 
 /**
@@ -149,6 +164,20 @@ export function validateReviewConfig(config: ReviewConfig): void {
   const train: unknown = config.record?.requireMergeTrain
   if (train !== undefined && typeof train !== 'boolean') {
     throw new Error(`Invalid review config: record.requireMergeTrain must be true or false, not ${JSON.stringify(train)}`)
+  }
+  const paired = config.record?.pairedSpecs
+  if (paired !== undefined) {
+    for (const field of ['specsProject', 'codeProject', 'submodulePath', 'codeBranch'] as const) {
+      const value: unknown = paired[field]
+      if (field === 'codeBranch' && value === undefined) continue
+      if (typeof value !== 'string' || value === '') {
+        throw new Error(`Invalid review config: record.pairedSpecs.${field} must be a non-empty string, not ${JSON.stringify(value)}`)
+      }
+      // A URL or a .git name would match no project, and turn the check off.
+      if (field.endsWith('Project') && !/^[\w.-]+(?:\/[\w.-]+)+(?<!\.git)$/.test(value)) {
+        throw new Error(`Invalid review config: record.pairedSpecs.${field} must be a full project path such as group/project, not ${JSON.stringify(value)}`)
+      }
+    }
   }
   for (const list of ['always', 'fallback'] as const) {
     for (const agent of config[list] ?? []) {

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.90
+
+**`record.pairedSpecs` holds a specs merge until its code has landed** ([#390](https://github.com/JJChill/agent-skills/issues/390)). It is off by default, for GitLab projects that keep their executable specifications in a submodule. With it on, `glab mr merge` into a protected branch of the specs project is refused:
+
+- until the code project's submodule, on its main branch, points at a commit that contains the specs merge request's head;
+- when it would squash or rebase, which lands a different commit from the one the code points at;
+- when the gate can't look either of those up.
+
+A `Paired-code: none (<reason>)` line in the merge message lets a specs change that needs no code through. A custom git adapter can supply `mrHead`, `submoduleCommit` and `containsCommit`. See [options.md](docs/options.md#paired-specs).
+
 ## 0.4.89
 
 **`record.requireMergeTrain` refuses GitLab merges that skip the merge train** ([#380](https://github.com/JJChill/agent-skills/issues/380)). It is off by default, for projects that use merge trains on GitLab 19.1 or later. With it on, a merge into a protected branch is refused, whatever files it changes, when it is:
