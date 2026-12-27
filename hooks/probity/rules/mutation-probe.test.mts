@@ -5,14 +5,106 @@
 // `// probity: mutation-probe` marker; a denial that reads like that
 // case names it, so the agent finds the route in either harness.
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
 
 import type { Action, Rule, RuleContext, RuleResult } from '@nizos/probity'
 
+import * as roundTrips from './round-trips.ts'
 import { enforceProbeReversion, withMutationProbe } from './kotlin.ts'
+
+// #395: the judges of where code belongs refused a marked break too.
+test('a marked break passes a judge of where code belongs without asking it', async () => {
+  assert.equal(typeof roundTrips.withProbeExemption, 'function')
+  const { calls, rule } = denying('a domain rule in an adapter')
+  const result = await roundTrips.withProbeExemption(rule)(write('fun total() = 2 // probity: mutation-probe\n'), ctx)
+  assert.equal(result.kind, 'pass')
+  assert.equal(calls.length, 0)
+})
+
+// The judges read only what a write adds, so against the file on disk a
+// removed marker is a comment change, and a break left behind goes unseen.
+test('the write that removes the marker is judged against the last commit', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'probe-exemption-'))
+  try {
+    const path = join(root, 'Total.kt')
+    writeFileSync(path, 'fun total() = 1\n')
+    const git = (...args: string[]) => execFileSync('git', ['-C', root, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args])
+    git('init', '-q')
+    git('add', '.')
+    git('commit', '-q', '-m', 'x')
+    writeFileSync(path, 'fun total() = 2 // probity: mutation-probe\n')
+    const seen: unknown[] = []
+    const rule: Rule = async (action, context) => {
+      seen.push(await context?.readFile?.((action as { path: string }).path))
+      return { kind: 'pass' }
+    }
+    const disk = { readFile: async (file: string) => ({ kind: 'present', content: readFileSync(file, 'utf8') }) } as RuleContext
+    await roundTrips.withProbeExemption(rule)({ kind: 'write', path, content: 'fun total() = 2\n' }, disk)
+    assert.deepEqual(seen, [{ kind: 'present', content: 'fun total() = 1\n' }])
+    // Never committed: all of it is new.
+    const added = join(root, 'Added.kt')
+    writeFileSync(added, 'fun added() = 2 // probity: mutation-probe\n')
+    await roundTrips.withProbeExemption(rule)({ kind: 'write', path: added, content: 'fun added() = 2\n' }, disk)
+    assert.deepEqual(seen[1], { kind: 'absent' })
+    // Committed with its marker: the last commit holds the break too.
+    git('add', '.')
+    git('commit', '-q', '-m', 'y')
+    await roundTrips.withProbeExemption(rule)({ kind: 'write', path: added, content: 'fun added() = 2\n' }, disk)
+    assert.deepEqual(seen[2], { kind: 'absent' })
+    // A symlinked source: the file it points at, not the link's own text.
+    const link = join(root, 'Link.kt')
+    symlinkSync('Total.kt', link)
+    git('add', 'Link.kt')
+    git('commit', '-q', '-m', 'z')
+    const restored = { kind: 'write' as const, path: link, content: 'fun total() = 1\n' }
+    git('checkout', '-q', 'HEAD~2', '--', 'Total.kt')
+    git('commit', '-q', '-m', 'restored')
+    writeFileSync(path, 'fun total() = 2 // probity: mutation-probe\n')
+    await roundTrips.withProbeExemption(rule)(restored, disk)
+    assert.deepEqual(seen[3], { kind: 'present', content: 'fun total() = 1\n' })
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a marker in build output, which the commit gate skips, exempts nothing', async () => {
+  const { rule } = denying('a domain rule in an adapter')
+  const marked = (path: string) =>
+    roundTrips.withProbeExemption(rule)({ kind: 'write', path, content: 'fun x() = 2 // probity: mutation-probe\n' }, ctx)
+  assert.equal((await marked('/repo/app/build/generated/Pay.kt')).kind, 'violation')
+  assert.equal((await marked('/repo/app/src/main/kotlin/shop/adapter/out/Pay.kt')).kind, 'pass')
+})
+
+test('a folder above the working tree does not make its build output source', async (t) => {
+  const root = join(mkdtempSync(join(tmpdir(), 'probe-tree-')), 'src', 'shop')
+  t.after(() => rmSync(dirname(dirname(root)), { recursive: true, force: true }))
+  mkdirSync(join(root, '.git'), { recursive: true })
+  const { rule } = denying('a domain rule in an adapter')
+  const path = join(root, 'out', 'Pay.kt')
+  const result = await roundTrips.withProbeExemption(rule)({ kind: 'write', path, content: 'fun x() = 2 // probity: mutation-probe\n' }, ctx)
+  assert.equal(result.kind, 'violation')
+})
+
+test('a marker in a file the commit gate does not scan exempts nothing', async () => {
+  const { calls, rule } = denying('a domain rule in an adapter')
+  const marked = { kind: 'write' as const, path: '/repo/domain/Total.swift', content: 'let total = 2 // probity: mutation-probe\n' }
+  assert.equal((await roundTrips.withProbeExemption(rule)(marked, ctx)).kind, 'violation')
+  assert.equal(calls.length, 1)
+  assert.equal((await roundTrips.withProbeExemption(rule, { filePattern: /\.swift$/ })(marked, ctx)).kind, 'pass')
+})
+
+test('an unmarked write still goes to the judge of where code belongs', async () => {
+  const { rule } = denying('a domain rule in an adapter')
+  const wrapped = roundTrips.withProbeExemption(Object.defineProperty(rule, 'name', { value: 'enforceX' }))
+  assert.equal((await wrapped(write('fun total() = 2\n'), ctx)).kind, 'violation')
+  assert.equal(wrapped.name, 'probeExemption(enforceX)')
+  const marked = await wrapped(write('fun total() = 2 // probity: mutation-probe\n'), ctx)
+  assert.deepEqual(marked, { kind: 'pass', notes: [{ kind: 'mutation-probe' }] })
+})
 
 const STUB = '/repo/testbackend/src/main/kotlin/shop/testbackend/StubEmailService.kt'
 
@@ -79,6 +171,19 @@ test('the commit block names an edit-tool revert, not a whole-file checkout', (t
   assert.match(text, /Probe\.kt/)
   assert.match(text, /leave the marker/i)
   assert.match(text, /only for a file with no other uncommitted work/i)
+})
+
+// `adapter/out` and `port/out` are common package names, not build output.
+test('the commit block finds a marker in a source package named like a build folder', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'probe-packages-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  for (const dir of ['app/src/main/kotlin/shop/adapter/out', 'Ios/Sources/Shop/build', 'app/build/generated', 'app/src/node_modules/x']) {
+    mkdirSync(join(root, dir), { recursive: true })
+    writeFileSync(join(root, dir, 'Pay.kt'), 'fun x() = 2 // probity: mutation-probe\n')
+  }
+  const result = enforceProbeReversion({ roots: [root] })({ kind: 'command', command: 'git commit -m x' })
+  const listed = result.kind === 'violation' ? result.reason.split('\n').slice(1).map((line) => line.trim()).sort() : []
+  assert.deepEqual(listed, ['Ios/Sources/Shop/build/Pay.kt','app/src/main/kotlin/shop/adapter/out/Pay.kt'])
 })
 
 // The two-step undo depends on these: a restore that keeps the marker

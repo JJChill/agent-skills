@@ -283,7 +283,7 @@ for (const preset of PRESETS) {
     const block = entries[index] as RuleBlock
     assert.equal(block.files?.[0], 'cli/src/main/**/commands/**')
     assert.ok(block.files?.includes('!**/core/**'), 'core globs are excluded')
-    assert.deepEqual(block.rules?.map((r) => r.name), ['mechanicalEditFastPath(enforceThinDrivingAdapter)'])
+    assert.deepEqual(block.rules?.map((r) => r.name), ['probeExemption(mechanicalEditFastPath(enforceThinDrivingAdapter))'])
   })
 
   test(`${preset.name} uses Kotlin patterns for domainDiscriminants`, async () => {

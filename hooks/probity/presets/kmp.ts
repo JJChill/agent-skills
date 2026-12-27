@@ -81,6 +81,7 @@ import {
   enforceAdapterObservability,
   enforcePortsBoundary,
 } from '../rules/ports-and-adapters.js'
+import { DEFAULT_PROBE_FILE_PATTERN, withProbeExemption } from '../rules/round-trips.js'
 
 /**
  * Options for {@link kmpRuleEntries}. A superset of the factory's
@@ -304,7 +305,7 @@ export function kmpRuleEntries(root: string, options: KmpPresetOptions = {}): Ru
   const exclusionsPath = options.exclusionsPath ?? join(root, 'docs/spec-exclusions.txt')
   const wipPath = options.wipPath ?? join(root, 'docs/spec-wip.txt')
   const excludeGlobs = options.excludeGlobs ?? ['spikes/**', '**/build/**']
-  const vendorAdapter = vendorAdapterBlock(options.vendorAdapterGlobs)
+  const vendorAdapter = vendorAdapterBlock(options.vendorAdapterGlobs, DEFAULT_PROBE_FILE_PATTERN)
   const harnessExclusions = (options.harnessGlobs ?? []).map((glob) => (glob.startsWith('!') ? glob : `!${glob}`))
 
   // Core purity scope — the inside of the hexagon: domain, ports,
@@ -339,6 +340,7 @@ export function kmpRuleEntries(root: string, options: KmpPresetOptions = {}): Ru
       : undefined,
     instructions: (defaults) => defaults + KOTLIN_DRIVING_ADAPTER_ADDENDUM,
     skipMechanicalKotlinEdits: true,
+    probeFiles: DEFAULT_PROBE_FILE_PATTERN,
   })
 
   const tddSplit = splitReviewedGlobs(options.tddExemptions ?? [])
@@ -492,12 +494,14 @@ export function kmpRuleEntries(root: string, options: KmpPresetOptions = {}): Ru
     {
       files: coreGlobs,
       rules: [
-        withMechanicalEditFastPath(
-          enforcePortsBoundary({
-            instructions: (defaults) => defaults + KOTLIN_BOUNDARY_ADDENDUM,
-            glossaryPath: glossary,
-          }),
-          { judgeImportChanges: true },
+        withProbeExemption(
+          withMechanicalEditFastPath(
+            enforcePortsBoundary({
+              instructions: (defaults) => defaults + KOTLIN_BOUNDARY_ADDENDUM,
+              glossaryPath: glossary,
+            }),
+            { judgeImportChanges: true },
+          ),
         ),
       ],
     },
@@ -511,16 +515,18 @@ export function kmpRuleEntries(root: string, options: KmpPresetOptions = {}): Ru
     {
       files: KMP_ADAPTER_GLOBS,
       rules: [
-        withTelemetryFastPath(
-          withMechanicalEditFastPath(
-            enforceAdapterObservability({
-              conventionHint:
-                options.conventionHint ??
-                'This codebase uses structured Logger.event(tag, event, ' +
-                'level, fields) from :foundation (one greppable line: ' +
-                'event=<name> k=v), and/or a recording port-tap decorator ' +
-                'wired at the Koin composition root.',
-            }),
+        withProbeExemption(
+          withTelemetryFastPath(
+            withMechanicalEditFastPath(
+              enforceAdapterObservability({
+                conventionHint:
+                  options.conventionHint ??
+                  'This codebase uses structured Logger.event(tag, event, ' +
+                  'level, fields) from :foundation (one greppable line: ' +
+                  'event=<name> k=v), and/or a recording port-tap decorator ' +
+                  'wired at the Koin composition root.',
+              }),
+            ),
           ),
         ),
       ],

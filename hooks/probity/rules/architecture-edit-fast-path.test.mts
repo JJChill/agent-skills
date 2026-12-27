@@ -4,6 +4,10 @@
 // boundary judge also sees every import change, since imports are what
 // it judges.
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 
 import type { Rule, RuleContext, RuleEntry, RuleResult } from '@nizos/probity'
@@ -263,11 +267,58 @@ for (const [preset, factory, paths] of PRESETS) {
   })
 }
 
-test('the JS and Swift driving-adapter judges are wired as before', async () => {
+// #395: a marked break skips every architecture judge in the presets that
+// block commits while the marker is on disk. The JS preset has no such gate.
+const PROBE_TASKS = ['enforceThinDrivingAdapter', 'enforcePortsBoundary', 'enforceAdapterObservability', 'enforceForwardingOnlyAdapter']
+for (const [preset, factory, path] of [
+  ['KMP', kmpRuleEntries, SCREEN_PATH],
+  ['classic Kotlin', kotlinRuleEntries, SCREEN_PATH],
+  ['Swift', swiftRuleEntries, '/repo/App/Sources/Views/Basket.swift'],
+] as const) {
+  test(`${preset}: a marked break skips the architecture judges`, async () => {
+    const entries = factory('/repo', { drivingAdapterGlobs: ['**/ui/**'], vendorAdapterGlobs: ['**/vendor/**'] })
+    for (const task of PROBE_TASKS) {
+      const { ctx, judgeCalls } = presetContext('val limit = 1\n')
+      const result = await ruleFor(entries, task)({ kind: 'write', path, content: 'val limit = 2 // probity: mutation-probe\n' }, ctx)
+      assert.equal(result.kind, 'pass', task)
+      assert.equal(judgeCalls(), 0, task)
+    }
+  })
+}
+
+for (const [preset, factory, name] of [
+  ['KMP', kmpRuleEntries, 'Basket.kt'],
+  ['classic Kotlin', kotlinRuleEntries, 'Basket.kt'],
+  ['Swift', swiftRuleEntries, 'Basket.swift'],
+] as const) {
+  test(`${preset}: a break left behind reaches the architecture judges when its marker goes`, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), 'probe-preset-'))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    const path = join(root, name)
+    writeFileSync(path, 'val limit = 1\n')
+    const git = (...args: string[]) => execFileSync('git', ['-C', root, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args])
+    git('init', '-q')
+    git('add', '.')
+    git('commit', '-q', '-m', 'x')
+    const entries = factory(root, { drivingAdapterGlobs: ['**/ui/**'], vendorAdapterGlobs: ['**/vendor/**'] })
+    const marked = '// probity: mutation-probe\nval limit = 2\n// probity: mutation-probe\n'
+    writeFileSync(path, marked)
+    for (const task of PROBE_TASKS) {
+      const rule = ruleFor(entries, task)
+      const { ctx, judgeCalls } = presetContext(marked)
+      await rule({ kind: 'write', path, content: 'val limit = 2\n// probity: mutation-probe\n' }, ctx)
+      assert.equal(judgeCalls(), 0, `${task}: one marker left`)
+      await rule({ kind: 'write', path, content: 'val limit = 2\n' }, ctx)
+      assert.ok(judgeCalls() >= 1, `${task}: no marker left`)
+    }
+  })
+}
+
+test('the JS and Swift driving-adapter judges see a comment-only write', async () => {
   const js = ruleFor(jsRuleEntries(), 'enforceThinDrivingAdapter')
   const swift = ruleFor(swiftRuleEntries('/repo', { drivingAdapterGlobs: ['App/Sources/**/Views/**'] }), 'enforceThinDrivingAdapter')
   for (const [rule, path] of [[js, '/repo/src/ui/Basket.tsx'], [swift, '/repo/App/Sources/Views/Basket.swift']] as const) {
-    assert.equal(rule.name, 'enforceThinDrivingAdapter')
+    assert.equal(rule.name, rule === js ? 'enforceThinDrivingAdapter' : 'probeExemption(enforceThinDrivingAdapter)')
     const { ctx, judgeCalls } = presetContext('// Shows the basket.\nexport const x = 1\n')
     await rule({ kind: 'write', path, content: '// Lists the basket.\nexport const x = 1\n' }, ctx)
     assert.equal(judgeCalls(), 1, path)

@@ -98,6 +98,6 @@ for (const preset of PRESETS) {
     const observability = blockWith(after, 'enforceAdapterObservability')
     assert.ok(covers(after[observability], preset.path), 'observability still applies')
     assert.equal(typeof after[0], 'function', 'the shell-write screen still runs first')
-    assert.deepEqual((after[index] as RuleBlock).rules?.map((r) => r.name), ['enforceForwardingOnlyAdapter'])
+    assert.deepEqual((after[index] as RuleBlock).rules?.map((r) => r.name), ['probeExemption(enforceForwardingOnlyAdapter)'])
   })
 }

@@ -1,5 +1,6 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs'
-import { join, relative, sep } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs'
+import { basename, dirname, join, relative, sep } from 'node:path'
 
 import type { Action, Rule, RuleContext, RuleResult } from '@nizos/probity'
 
@@ -32,19 +33,31 @@ import { transcriptLimitViolation } from './gates.js'
  */
 export const MUTATION_PROBE_MARKER = /probity:\s*mutation-probe/
 
-const PROBE_SKIP_DIRS = new Set([
-  'node_modules',
-  '.git',
-  'build',
-  '.gradle',
-  'out',
-  'dist',
-  '.idea',
-])
+const PROBE_SKIP_DIRS = new Set(['node_modules', '.git', '.gradle', '.idea'])
+/** Build output, except below a source folder, where they are package
+ *  names (`src/main/kotlin/shop/adapter/out`). */
+const BUILD_DIRS = new Set(['build', 'out', 'dist'])
+const SOURCE_DIRS = new Set(['src', 'Sources'])
 
-const DEFAULT_PROBE_FILE_PATTERN = /\.(?:kt|kts|java)$/
+export const DEFAULT_PROBE_FILE_PATTERN = /\.(?:kt|kts|java)$/
 
-function walkFiles(dir: string, out: string[] = [], top = true): string[] {
+function skipsDir(name: string, inSource: boolean): boolean {
+  return PROBE_SKIP_DIRS.has(name) || (!inSource && BUILD_DIRS.has(name))
+}
+
+/** Whether {@link walkFiles} reaches a file at `path` from the top of its working tree. */
+function isScanned(path: string): boolean {
+  let tree = dirname(path)
+  while (tree !== dirname(tree) && !existsSync(join(tree, '.git'))) tree = dirname(tree)
+  let inSource = false
+  for (const name of relative(tree, dirname(path)).split(sep)) {
+    if (skipsDir(name, inSource)) return false
+    inSource ||= SOURCE_DIRS.has(name)
+  }
+  return true
+}
+
+function walkFiles(dir: string, out: string[] = [], top = true, inSource = false): string[] {
   // A directory holding a `.git` FILE is another working tree — a
   // linked `git worktree` (Claude Code puts sub-agent worktrees at
   // .claude/worktrees/agent-<id>/) or a submodule. Its markers belong
@@ -58,7 +71,8 @@ function walkFiles(dir: string, out: string[] = [], top = true): string[] {
   }
   for (const entry of entries) {
     if (entry.isDirectory()) {
-      if (!PROBE_SKIP_DIRS.has(entry.name)) walkFiles(join(dir, entry.name), out, false)
+      if (skipsDir(entry.name, inSource)) continue
+      walkFiles(join(dir, entry.name), out, false, inSource || SOURCE_DIRS.has(entry.name))
     } else {
       out.push(join(dir, entry.name))
     }
@@ -122,9 +136,10 @@ function markedFiles(
  * unmarked production write, judged by the wrapped TDD rule as usual,
  * which judges it against the file on disk and may not see the break.
  *
- * Only the TDD rule is bypassed. Deterministic screens (vendor
- * imports, ambient effects) and the boundary validator still apply to
- * probe writes — a probe has no business introducing those.
+ * Only the TDD rule is bypassed here; the presets wrap the AI judges of
+ * architecture in {@link withProbeExemption}. Deterministic screens
+ * (vendor imports, ambient effects) still apply to probe writes — a
+ * probe has no business introducing those.
  *
  * An unmarked write the TDD rule denies for lacking a red gets a note
  * naming the marker (issue #134): a deliberate break and untested new
@@ -155,6 +170,55 @@ export function withMutationProbe(rule: Rule): Rule {
   Object.defineProperty(wrapped, 'name', {
     value: `mutationProbe(${rule.name || 'rule'})`,
   })
+  return wrapped
+}
+
+/** The file as last committed; absent, so that all of it is new, when it
+ *  never was or was committed with its marker. */
+function committed(path: string): { kind: 'present'; content: string } | { kind: 'absent' } {
+  try {
+    // Git keeps a link's target path as its content, and knows a path by one letter case.
+    const file = realpathSync.native(path)
+    const content = execFileSync('git', ['-C', dirname(file), 'show', `HEAD:./${basename(file)}`], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      maxBuffer: 64 * 1024 * 1024,
+    })
+    return MUTATION_PROBE_MARKER.test(content) ? { kind: 'absent' } : { kind: 'present', content }
+  } catch {
+    return { kind: 'absent' }
+  }
+}
+
+/**
+ * Lets a write carrying the {@link MUTATION_PROBE_MARKER} past an AI
+ * judge of where code belongs (ports boundary, thin adapters): the break
+ * that best proves a test is often exactly a misplaced rule (#395). Use it
+ * only with {@link enforceProbeReversion}, which blocks commits while the
+ * marker is on disk.
+ *
+ * These judges read only what a write adds, so the write that removes the
+ * last marker is judged against the last commit, not the file on disk:
+ * a break left behind is then something the write adds.
+ *
+ * @param options.filePattern — the files the commit gate scans, given the
+ *   same as its own (default: `.kt`/`.kts`/`.java`). A marker elsewhere
+ *   exempts nothing.
+ */
+export function withProbeExemption(rule: Rule, options: { filePattern?: RegExp } = {}): Rule {
+  const filePattern = options.filePattern ?? DEFAULT_PROBE_FILE_PATTERN
+  const wrapped = async function probeExemption(action: Action, ctx?: RuleContext): Promise<RuleResult> {
+    if (action.kind !== 'write' || !filePattern.test(action.path) || !isScanned(action.path)) return rule(action, ctx)
+    if (MUTATION_PROBE_MARKER.test(action.content)) return { kind: 'pass', notes: [{ kind: 'mutation-probe' }] }
+    const before = await ctx?.readFile?.(action.path)
+    if (!ctx || before?.kind !== 'present' || !MUTATION_PROBE_MARKER.test(before.content)) return rule(action, ctx)
+    const readFile = async (path: string) => (path === action.path ? committed(path) : ctx.readFile!(path))
+    return rule(
+      action,
+      new Proxy(ctx, { get: (target, key, receiver) => (key === 'readFile' ? readFile : Reflect.get(target, key, receiver)) }),
+    )
+  }
+  Object.defineProperty(wrapped, 'name', { value: `probeExemption(${rule.name || 'rule'})` })
   return wrapped
 }
 
