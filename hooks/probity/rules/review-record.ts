@@ -370,6 +370,8 @@ export type ReviewRecordGit = {
   mrBase?(mr: string | undefined, repo: string | undefined, dir: string): string
   mrFiles?(mr: string | undefined, repo: string | undefined, dir: string): string[]
   mrMergeMethod?(mr: string | undefined, repo: string | undefined, dir: string): string
+  /** #380: whether the MR has a pipeline; without one, glab merges at once. */
+  mrHasPipeline?(mr: string | undefined, repo: string | undefined, dir: string): boolean
   /** #227: the full ref `<branch>@{upstream}` names (`refs/remotes/origin/main`). */
   upstreamRef?(dir: string, branch: string): string
   /** #227: the full ref a merge argument names (`git rev-parse --symbolic-full-name`). */
@@ -476,6 +478,8 @@ export const defaultGlab = {
     const info = JSON.parse(run('glab', ['api', `projects/${String(project)}`], dir)) as { merge_method?: string }
     return String(info.merge_method)
   },
+  // `pipeline`, not `head_pipeline`: the field `glab mr merge` reads.
+  mrHasPipeline: (mr: string | undefined, repo: string | undefined, dir: string) => Boolean(mrView(mr, repo, dir).pipeline),
 }
 
 /**
@@ -515,7 +519,7 @@ export function patchFiles(patch: string): string[] {
 const unquotePath = (path: string) => (path.startsWith('"') ? (JSON.parse(path) as string) : path)
 
 type Merge = {
-  kind: 'git' | 'gh' | 'glab'
+  kind: 'git' | 'gh' | 'glab' | 'glab-api'
   dir: string
   args: string[]
   stdin: string[]
@@ -617,6 +621,9 @@ function findMerges(command: string, quoteAware: boolean, outer?: { dir: string;
     } else if (name === 'glab') {
       const args = forgeMergeArgs(words, 'mr', ['merge', 'accept'])
       if (args) merges.push({ kind: 'glab', dir, args, stdin: simple.stdin, xargs })
+      else if (MERGE_ENDPOINT.test(glabApi(words.slice(1)).endpoint)) {
+        merges.push({ kind: 'glab-api', dir, args: words.slice(1), stdin: simple.stdin, xargs })
+      }
     }
   }
   return merges
@@ -751,10 +758,11 @@ function ghTarget(argv: string[]): { pr?: string; repo?: string } {
   return out
 }
 
-/** The MR (id or branch), -R repo and -m message of a `glab mr merge` argv. */
-function glabMerge(argv: string[]): { mr?: string; repo?: string; message?: string } {
+/** The MR (id or branch), -R repo and -m message of a `glab mr merge` argv,
+ *  and the auto-merge flag as written when it isn't plainly on. */
+function glabMerge(argv: string[]): { mr?: string; repo?: string; message?: string; mergesNow?: string } {
   const args = separateFlags(argv, GLAB_VALUE)
-  const out: { mr?: string; repo?: string; message?: string } = {}
+  const out: { mr?: string; repo?: string; message?: string; mergesNow?: string } = {}
   for (let k = 1; k < args.length; k++) {
     const arg = args[k]!
     const eq = arg.indexOf('=')
@@ -762,9 +770,61 @@ function glabMerge(argv: string[]): { mr?: string; repo?: string; message?: stri
     const value = flag !== arg ? arg.slice(eq + 1) : GLAB_VALUE.has(arg) ? args[++k] : undefined
     if (flag === '-m' || flag === '--message') out.message = unwrap(value ?? '')
     else if (flag === '-R' || flag === '--repo') out.repo = value
-    else if (!arg.startsWith('-') && out.mr === undefined) out.mr = arg
+    else if (flag === '--auto-merge' || flag === '--when-pipeline-succeeds') {
+      out.mergesNow = value === undefined || /^(?:1|t|T|TRUE|true|True)$/.test(value) ? undefined : arg
+    } else if (!arg.startsWith('-') && out.mr === undefined) out.mr = arg
   }
   return out
+}
+
+/** #380: GitLab's merge endpoint, any part before `/merge` perhaps in a
+ *  variable or a substitution. */
+const MERGE_ENDPOINT = /(?:\/merge_requests\/|[$`]).+\/merge(?:\.json)?\/*(?:\?|$)/
+
+const GLAB_API_VALUE = new Set(['-X', '--method', '-f', '--raw-field', '-F', '--field', '-H', '--header', '--hostname', '--input', '--form', '--output', '--placeholder'])
+
+/** The endpoint (empty unless the words after `glab` are an `api` call),
+ *  method and parameters, from the query string and the field flags; `input`
+ *  when a request body comes from a file or stdin, `host` when it names one. */
+function glabApi(argv: string[]): { endpoint: string; method: string; params: URLSearchParams; input: boolean; host: boolean } {
+  const args = separateFlags(argv, GLAB_API_VALUE)
+  const out = { endpoint: '', method: 'GET', params: new URLSearchParams(), input: false, host: false }
+  const positional: string[] = []
+  for (let k = 0; k < args.length; k++) {
+    const arg = args[k]!
+    const eq = arg.startsWith('--') ? arg.indexOf('=') : -1
+    const flag = eq > 0 ? arg.slice(0, eq) : arg
+    if (!GLAB_API_VALUE.has(flag)) {
+      if (!arg.startsWith('-')) positional.push(arg)
+      continue
+    }
+    const value = eq > 0 ? arg.slice(eq + 1) : (args[++k] ?? '')
+    if (flag === '-X' || flag === '--method') out.method = value.toUpperCase()
+    else if (flag === '--input') out.input = true
+    else if (flag === '--hostname') out.host = true
+    else if (/^(?:-f|-F|--field|--raw-field|--form)$/.test(flag)) {
+      const [name = '', ...rest] = value.split('=')
+      out.params.append(name, rest.join('='))
+    }
+  }
+  if (positional[0] === 'api') out.endpoint = positional[1] ?? ''
+  new URLSearchParams(out.endpoint.split('?')[1]).forEach((value, name) => out.params.append(name, value))
+  return out
+}
+
+/** #380: why a `glab mr merge` would land outside the merge train, if it would. */
+function skipsMergeTrain(mergesNow: string | undefined, hasPipeline: () => boolean): string | undefined {
+  if (mergesNow !== undefined) return `\`${mergesNow}\` merges at once, outside it. Leave the flag out.`
+  try {
+    if (hasPipeline()) return undefined
+  } catch (error) {
+    return `the gate couldn't check that the merge request has a pipeline, without which glab merges outside it (${error instanceof Error ? error.message : String(error)}).`
+  }
+  return 'glab merges at once, outside it, while the merge request has no pipeline. Run this again once its pipeline has started.'
+}
+
+function trainViolation(base: string | undefined, skips: string): RuleResult {
+  return { kind: 'violation', reason: `This project merges into ${base ?? 'a protected branch'} through its GitLab merge train, and ${skips}` }
 }
 
 function violation(target: string, problems: string[], dispositions: boolean | 'unfixed' = false): RuleResult {
@@ -1055,6 +1115,7 @@ export function requireReviewRecord(
     mrBase: git.mrBase ?? defaultGlab.mrBase,
     mrFiles: git.mrFiles ?? defaultGlab.mrFiles,
     mrMergeMethod: git.mrMergeMethod ?? defaultGlab.mrMergeMethod,
+    mrHasPipeline: git.mrHasPipeline ?? defaultGlab.mrHasPipeline,
   }
   const options = review.record ?? {}
   const protectedBranches = options.protectedBranches ?? DEFAULT_PROTECTED_BRANCHES
@@ -1107,7 +1168,13 @@ export function requireReviewRecord(
     const same = JSON.stringify(plain) === JSON.stringify(quoteAware)
     for (const merge of same ? plain : [...quoteAware, ...plain]) {
       const result =
-        merge.kind === 'git' ? judgeGitMerge(merge) : merge.kind === 'gh' ? judgeGhMerge(merge) : judgeGlabMerge(merge)
+        merge.kind === 'git'
+          ? judgeGitMerge(merge)
+          : merge.kind === 'gh'
+            ? judgeGhMerge(merge)
+            : merge.kind === 'glab'
+              ? judgeGlabMerge(merge)
+              : judgeGlabApiMerge(merge)
       if (result) return result
     }
     return { kind: 'pass' }
@@ -1196,9 +1263,35 @@ export function requireReviewRecord(
     return found.length > 0 ? violation(target, found, options.requireFindingDispositions) : undefined
   }
 
+  /** Judged only for the merge train: the record check doesn't read API merges. */
+  function judgeGlabApiMerge({ dir, args }: Merge): RuleResult | undefined {
+    if (!options.requireMergeTrain) return undefined
+    const { endpoint, method, params, input, host } = glabApi(args)
+    if (/^(?:GET|HEAD|POST|PATCH|DELETE)$/.test(method)) return undefined // GitLab merges on PUT
+    const auto = params.getAll('auto_merge')
+    const joins = auto.length > 0 && auto.every((value) => value === 'true')
+    const skips = params.getAll('skip_merge_train').some((value) => value !== 'false')
+    if (joins && !skips && !input) return undefined
+    let base: string | undefined
+    try {
+      // `:id` and `:fullpath` stand for the current repository. `glab mr view`
+      // takes no numeric project, other placeholder or other host's URL.
+      const [, current, path, mr] = /^\/?projects\/(?:(:id|:fullpath)|([^/:$]+%2F[^/:$]+))\/merge_requests\/(\d+)\/merge/i.exec(endpoint)!
+      if (!host) base = glab.mrBase(mr, current ? undefined : decodeURIComponent(path!), dir)
+    } catch {
+      base = undefined // unknown: enforce (fail safe)
+    }
+    if (base !== undefined && !protectedBranches.includes(base)) return undefined
+    const unknown = base === undefined ? " The gate couldn't look up its target branch, so it treats it as protected." : ''
+    return trainViolation(
+      base,
+      `an API merge can land outside it unless its parameters are \`auto_merge=true\`, no \`skip_merge_train\`, and no \`--input\` body. Use \`glab mr merge\`, or add \`-F auto_merge=true\`.${unknown}`,
+    )
+  }
+
   function judgeGlabMerge({ dir, args, xargs }: Merge): RuleResult | undefined {
     if (xargs) return violation('a protected branch', [THROUGH_XARGS])
-    const { mr, repo, message } = glabMerge(args)
+    const { mr, repo, message, mergesNow } = glabMerge(args)
     let base: string | undefined
     try {
       base = glab.mrBase(mr, repo, dir)
@@ -1206,6 +1299,8 @@ export function requireReviewRecord(
       base = undefined // unknown: enforce (fail safe)
     }
     if (base !== undefined && !protectedBranches.includes(base)) return undefined
+    const skips = options.requireMergeTrain ? skipsMergeTrain(mergesNow, () => glab.mrHasPipeline(mr, repo, dir)) : undefined
+    if (skips) return trainViolation(base, skips)
     if (!touchesEnforced(() => glab.mrFiles(mr, repo, dir))) return undefined
     const target = base ?? 'a protected branch'
     let method: string | undefined

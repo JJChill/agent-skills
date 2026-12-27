@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.89
+
+**`record.requireMergeTrain` refuses GitLab merges that skip the merge train** ([#380](https://github.com/JJChill/agent-skills/issues/380)). It is off by default, for projects that use merge trains on GitLab 19.1 or later. With it on, a merge into a protected branch is refused, whatever files it changes, when it is:
+
+- `glab mr merge` with `--auto-merge=false`;
+- `glab mr merge` for a merge request with no pipeline yet, because `glab` then leaves auto-merge out and GitLab merges at once, or whose pipeline can't be looked up;
+- `glab api` calling the merge endpoint without `auto_merge=true`, with `skip_merge_train`, or with an `--input` body.
+
+A custom git adapter can supply `mrHasPipeline`. See [options.md](docs/options.md#merge-trains).
+
 ## 0.4.88
 
 **The merge gate finds merges written in more ways** ([#382](https://github.com/JJChill/agent-skills/issues/382)). Each of these merged without a check for a review record.

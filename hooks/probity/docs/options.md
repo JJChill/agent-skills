@@ -128,6 +128,18 @@ export const review = reviewConfig({
 - **Fail safe.** If it can't list the merged files, it enforces anyway.
 - **Not gated:** `--squash` and `--no-commit --no-ff` with the branch written out (not `"$BRANCH"`), `--abort`/`--continue`, `git pull`, and a merge hidden in `bash -c`, a script, a redirect's target (`> $(…)`), nested backticks, a `case` inside `$(…)`, `${ …; }`, or a subcommand that `xargs` reads from its input (`echo merge 42 | xargs glab mr`).
 
+<a id="merge-trains"></a>**Merge trains (`record.requireMergeTrain`, default `false`).** In a GitLab project with merge trains, a merge that skips the train lands without the train's pipeline, even when its review record is valid ([#380](https://github.com/JJChill/agent-skills/issues/380)). With the option on, the gate refuses such a merge into a protected branch, whatever files it changes:
+
+- **`glab mr merge` with auto-merge off:** `--auto-merge=false`, or the older `--when-pipeline-succeeds=false`. Leave the flag out: `glab` turns auto-merge on by default.
+- **`glab mr merge` before the merge request has a pipeline.** `glab` then leaves auto-merge out, and GitLab merges at once. Run it again once the pipeline has started. It is also refused when the gate can't look the pipeline up.
+- **`glab api` with `PUT …/merge_requests/<iid>/merge`,** unless it passes `auto_merge=true`, no `skip_merge_train`, and no `--input` body, which the gate doesn't read. The gate can't look up the target branch when the project is a numeric id or on another host, and then treats it as protected. The review record isn't checked on an API merge, so use `glab mr merge`.
+
+```ts
+export const review = reviewConfig({ record: { enforceForPaths: CODE, requireMergeTrain: true } })
+```
+
+It needs GitLab 19.1 or later, where [`auto_merge` sends the merge request to the train](https://docs.gitlab.com/api/merge_requests/#merge-a-merge-request); before that, such a request could merge directly. The gate sees only an agent's commands, not GraphQL, `curl` or the web interface. It also misses a flag held in a variable (`glab mr merge 42 $FLAGS`), an endpoint whose `/merge` ending is in one, and an endpoint that `xargs` adds. To stop all of those, set [merge train enforcement](https://docs.gitlab.com/ci/pipelines/merge_trains/) in the GitLab project (GitLab 19.3 or later).
+
 **The CI backstop.** `npx probity-review-record --range <base>..HEAD` checks every first-parent merge in the range whose own diff touches `enforceForPaths`, and exits 1 naming each commit with a missing or malformed record. It is the only check that sees merges made outside an agent session (a web UI, a person at a shell).
 
 - Start the range where you adopted the record, so earlier merges aren't judged.
