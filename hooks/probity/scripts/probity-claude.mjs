@@ -245,11 +245,30 @@ export function sessionRecordPath(payload, env = process.env) {
   return join(dir, agent === undefined ? `${session}.jsonl` : `${session}.agent-${agent}.jsonl`)
 }
 
-/** The session record to read in place of a missing transcript, or null. */
+/**
+ * The session record to read in place of a missing transcript, or null.
+ * The judged agent can write that file (issue #342), so it counts only in
+ * a cloud session, where Claude Code sets `CLAUDE_CODE_REMOTE` to `true`
+ * and the transcript can be out of reach. Elsewhere a missing transcript
+ * is an empty history. Under Kiro it never counts: the shim leaves
+ * `transcript_path` out when it can't translate Kiro's own session.
+ */
 function recordForMissingTranscript(payload, transcript, env) {
+  if (env.CLAUDE_CODE_REMOTE !== 'true') return null
+  if (fromKiroShim(env) || harnessOf(env, payload) === 'kiro') return null
   if (typeof transcript === 'string' && transcript !== '' && existsSync(transcript)) return null
   const path = sessionRecordPath(payload, env)
-  return path && existsSync(path) ? path : null
+  return path && asRecorderLeavesIt(path) ? path : null
+}
+
+/** Whether `path` is a file as the recorder leaves it: regular, `0600`, one link, owned by this user. */
+function asRecorderLeavesIt(path) {
+  try {
+    const found = lstatSync(path)
+    return found.isFile() && (found.mode & 0o777) === 0o600 && found.nlink === 1 && found.uid === process.getuid?.()
+  } catch {
+    return false
+  }
 }
 
 /**

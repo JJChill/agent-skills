@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
+import { appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
@@ -244,7 +244,9 @@ test('end to end: a green run re-recorded by a request blob is seen once, with i
 function recordSetup(t) {
   const dir = mkdtempSync(join(tmpdir(), 'probity-record-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  return { dir, env: { PROBITY_SESSION_RECORD_DIR: join(dir, 'record') }, missing: join(dir, 'host', 'session-1.jsonl') }
+  // Claude Code sets CLAUDE_CODE_REMOTE=true in a cloud session, and not locally.
+  const env = { PROBITY_SESSION_RECORD_DIR: join(dir, 'record'), CLAUDE_CODE_REMOTE: 'true' }
+  return { dir, env, missing: join(dir, 'host', 'session-1.jsonl') }
 }
 
 const recordedRun = (missing, command, stdout, extra = {}) => ({
@@ -297,14 +299,72 @@ test('end to end: with no transcript, a recorded green run reaches the rules', (
   const { dir, env, missing } = recordSetup(t)
   const project = historyProject(dir)
   record(recordedRun(missing, './gradlew check', 'BUILD SUCCESSFUL in 9s'), env)
-  const before = process.env.PROBITY_SESSION_RECORD_DIR
-  process.env.PROBITY_SESSION_RECORD_DIR = env.PROBITY_SESSION_RECORD_DIR
-  t.after(() => {
-    if (before === undefined) delete process.env.PROBITY_SESSION_RECORD_DIR
-    else process.env.PROBITY_SESSION_RECORD_DIR = before
-  })
+  for (const [name, value] of Object.entries(env)) {
+    const before = process.env[name]
+    process.env[name] = value
+    t.after(() => {
+      if (before === undefined) delete process.env[name]
+      else process.env[name] = before
+    })
+  }
   const reason = runWrapper(project, { transcript_path: missing })
   assert.match(reason, /seen: \.\/gradlew check => BUILD SUCCESSFUL in 9s$/)
+})
+
+// Issue #342: the record is a file the judged agent can write, so it is read
+// only where the transcript really is out of reach.
+test('preparePayload leaves the session record alone outside a cloud session (#342)', (t) => {
+  const { env, missing } = recordSetup(t)
+  record(recordedRun(missing, './gradlew check', 'BUILD SUCCESSFUL'), env)
+  const raw = JSON.stringify({ session_id: 'session-1', transcript_path: missing })
+  for (const remote of [undefined, '', 'false']) {
+    assert.equal(preparePayload(raw, {}, { ...env, CLAUDE_CODE_REMOTE: remote }).input, raw, String(remote))
+  }
+})
+
+test('preparePayload leaves the session record alone under Kiro (#342)', (t) => {
+  const { env, missing } = recordSetup(t)
+  record(recordedRun(missing, './gradlew check', 'BUILD SUCCESSFUL'), env)
+  const raw = JSON.stringify({ session_id: 'session-1' }) // the shim leaves transcript_path out when it can't translate one
+  const started = { PROBITY_KIRO_HOOK_STARTED: '1797000000.5' } // the shim's own marker
+  for (const kiro of [{ PROBITY_HARNESS: 'kiro' }, started, { ...started, PROBITY_HARNESS: 'other' }]) {
+    assert.equal(preparePayload(raw, {}, { ...env, ...kiro }).input, raw, JSON.stringify(kiro))
+  }
+})
+
+test('preparePayload refuses a session record the recorder would not have left (#342)', (t) => {
+  const tampered = {
+    'readable by others': (path) => chmodSync(path, 0o644),
+    'a second hard link': (path) => linkSync(path, `${path}.other`),
+    'a symlink': (path) => {
+      renameSync(path, `${path}.target`)
+      symlinkSync(`${path}.target`, path)
+    },
+    'a directory': (path) => {
+      rmSync(path)
+      mkdirSync(path, { mode: 0o600 })
+    },
+    'a named pipe': (path) => {
+      rmSync(path)
+      assert.equal(spawnSync('mkfifo', ['-m', '600', path]).status, 0)
+    },
+  }
+  for (const [name, tamper] of Object.entries(tampered)) {
+    const { env, missing } = recordSetup(t)
+    const path = record(recordedRun(missing, './gradlew check', 'BUILD SUCCESSFUL'), env)
+    tamper(path)
+    const raw = JSON.stringify({ session_id: 'session-1', transcript_path: missing })
+    assert.equal(preparePayload(raw, {}, env).input, raw, name)
+  }
+})
+
+test('preparePayload refuses a session record another user owns (#342)', (t) => {
+  const { env, missing } = recordSetup(t)
+  record(recordedRun(missing, './gradlew check', 'BUILD SUCCESSFUL'), env)
+  const raw = JSON.stringify({ session_id: 'session-1', transcript_path: missing })
+  const uid = process.getuid()
+  t.mock.method(process, 'getuid', () => uid + 1) // only root could change the file's owner
+  assert.equal(preparePayload(raw, {}, env).input, raw)
 })
 
 // Issue #66: the hook runs `cd "$CLAUDE_PROJECT_DIR" && probity-claude`.
