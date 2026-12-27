@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.86
+
+**The merge gate no longer lets through a `git merge` it can't read** ([#385](https://github.com/JJChill/agent-skills/issues/385)). Each of these could land unreviewed work on a protected branch.
+
+- **Hidden branches.** With `main` level with its upstream, a merge that seemed to name no branch passed as "nothing incoming". Now a merge into a protected branch is denied when git or the shell could take a branch from text the gate can't follow: `-`, grouped or abbreviated options (`-qm`, `--mess`), an unknown option, an unquoted `*`, `{a,b}`, `$VAR` or `$(…)`, a quoted `"$@"` or `"${a[@]}"`, and redirects zsh reads otherwise (`<1-2>`, `12>log`, `>! log`). The message names the text. Quoted messages and `@{u}` pass as before.
+- **Messages that look like shell syntax.** A `)` or a quote in a `-m "$(cat <<'EOF' … EOF)"` body, as in `1) run "a; b"`, could hide the branch after it. Shells disagree on where such a `$(…)` ends, so the merge gate reads the command both ways and denies the merge if either reading is a problem. Write such a message to a file and pass `-F <file>`.
+- **Shell-write and commit rules** now read `\1>file` as the word `1` with a redirect, and `<<\EOF` as a heredoc with expansion off, as shells do. Nothing else changes for them.
+- **Options.** `-m --abort` or `-m --no-ff` no longer counts as that option, and the last of two opposite options wins (`--squash --no-squash`), as in git.
+- **`--no-commit`** is left to the CI checker only together with `--no-ff`. Without it git can fast-forward, which moves the branch anyway.
+- **File names.** Files with non-ASCII names, files moved out of an enforced path, and changes hidden by `diff.relative` or `diff.ignoreSubmodules` are now seen. The CI checker (`probity-review-record`) had the same gap and lists files the same way.
+- **Which branch and repository.** A tag named `main` or `HEAD` no longer switches the gate off, and `git -C <symlink>/..` is judged in the repository git uses.
+- **Migration:** in a merge into a protected branch, write each option on its own (`-q -m "…"`), quote anything the shell would expand, and write the branch out after `--squash` or `--no-commit` (not `"$BRANCH"`). A CI range that holds an unrecorded merge of such a file now fails; start the range after it if the merge was accepted.
+
 ## 0.4.85
 
 **A protected branch can fast-forward to its own upstream** ([#227](https://github.com/JJChill/agent-skills/issues/227)). In a consuming project, several sessions share one main checkout that nobody pulls, and it fell hundreds of commits behind `origin/main`.

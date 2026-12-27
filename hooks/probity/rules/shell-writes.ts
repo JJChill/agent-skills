@@ -123,7 +123,20 @@ function quotedStrings(script: string): string[] {
   }
   return found
 }
-type Token = { kind: 'word'; text: string; heredoc?: Heredoc; substitutions: string[] } | { kind: 'op'; text: string }
+type Token =
+  | { kind: 'word'; text: string; heredoc?: Heredoc; substitutions: string[]; expands?: boolean }
+  | { kind: 'op'; text: string; wideFd?: boolean }
+
+/** Unquoted text the shell can turn into other words: globs, braces,
+ *  variables, substitutions. `@{u}` and `^{commit}` have no comma or `..`, so
+ *  they stay as they are. */
+const EXPANDS = /[*?[\]{}$`]/
+const LITERAL_BRACES = /[@^]\{[-\w]*\}/g
+const LEADING_ASSIGNMENT = /^[A-Za-z_]\w*=/
+/** The start of a double-quoted expansion that can still give several words:
+ *  `$@`, `${a[@]}`, zsh's `$=a`, `${=a}` and `${(f)a}`. Not a default value
+ *  that holds such a character (`${a:-(none)}`). */
+const SPLITS_IN_QUOTES = /^\$(?:@|[\^~#]*=|\w+\[@|\{[\^~#=]*[=(]|\{[^}:]*@)/
 
 export type SimpleCommand = {
   words: string[]
@@ -136,19 +149,93 @@ export type SimpleCommand = {
    *  command's words: not single-quoted ones (issue #138). */
   substitutions: string[]
   inputFiles: string[]
+  /** The first text here the shell could turn into words that `words` doesn't
+   *  show (#385): an unquoted expansion, or a redirect zsh or bash reads
+   *  otherwise (`<1-2>`, `12>log`, `>&-word`). */
+  expands?: string
   /** The pipeline stage writing to this command's stdin, if any. */
   pipedFrom?: SimpleCommand
 }
 
-/** The end of the `$(…)` opening at `start`: the index after its `)`. */
-function substitutionEnd(text: string, start: number): number {
+/**
+ * The end of the `$(…)` opening at `start`: the index after its `)`, where the
+ * parentheses balance as plain text. With `quoteAware`, where `closingParen`
+ * finds it; `sure` is false when that can't tell.
+ */
+function substitutionEnd(text: string, start: number, quoteAware = false): { end: number; sure: boolean } {
+  const close = quoteAware ? closingParen(text, start) : undefined
+  if (close !== undefined) return { end: close, sure: true }
   let depth = 0
   let i = start
   for (; i < text.length; i++) {
     if (text[i] === '(') depth++
     else if (text[i] === ')' && --depth === 0) break
   }
-  return i + 1
+  return { end: i + 1, sure: !quoteAware }
+}
+
+/** The index after the backtick closing the one at `start`: the next one, or
+ *  with `quoteAware` the next not written `\``, which is a nested one. */
+function backtickEnd(text: string, start: number, quoteAware = false): number {
+  let i = start + 1
+  while (i < text.length && text[i] !== '`') i += quoteAware && text[i] === '\\' ? 2 : 1
+  return Math.min(i, text.length) + 1
+}
+
+/** The index after the `)` closing the `$(` at `start`, past quotes, comments
+ *  and heredoc bodies (#385). Undefined when there is none, or for syntax with
+ *  parentheses of its own (`case`, `${x%)}`). */
+function closingParen(text: string, start: number): number | undefined {
+  const docs: { delimiter: string; strip: boolean }[] = []
+  let depth = 0
+  let quoted = false // inside double quotes, where only `$(…)` and backticks nest
+  let i = start
+  while (i < text.length) {
+    const c = text[i]!
+    const rest = text.slice(i, i + 200)
+    if (c === '\\') i += 2
+    else if (c === '`') i = backtickEnd(text, i, true)
+    else if (c === '"') {
+      quoted = !quoted
+      i++
+    } else if (i > start && rest.startsWith('$(')) {
+      const end = closingParen(text, i)
+      if (end === undefined) return undefined
+      i = end
+    } else if (/^\$\{[^}]*[()'"]/.test(rest)) return undefined
+    else if (quoted) i++
+    else if (c === "'") {
+      const ansi = text[i - 1] === '$'
+      i++
+      while (i < text.length && text[i] !== "'") i += ansi && text[i] === '\\' ? 2 : 1
+      i++
+    } else if (c === '#' && /[\s;&|(]/.test(text[i - 1] ?? '')) {
+      while (i < text.length && text[i] !== '\n') i++
+    } else if (/^case\s/.test(rest) && !/\w/.test(text[i - 1] ?? '')) return undefined
+    else if (rest.startsWith('<<<')) i += 3
+    else if (rest.startsWith('<<')) {
+      const doc = /^<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([\w.-]+))/.exec(rest)
+      if (!doc) return undefined
+      docs.push({ delimiter: (doc[2] ?? doc[3] ?? doc[4])!, strip: doc[1] === '-' })
+      i += doc[0].length
+    } else if (c === '\n') {
+      i++
+      for (const { delimiter, strip } of docs.splice(0)) {
+        for (let line = ''; line !== delimiter; ) {
+          if (i >= text.length) return undefined
+          const end = text.indexOf('\n', i)
+          const stop = end === -1 ? text.length : end
+          line = strip ? text.slice(i, stop).replace(/^\t+/, '') : text.slice(i, stop)
+          i = stop + 1
+        }
+      }
+    } else {
+      i++
+      if (c === '(') depth++
+      else if (c === ')' && --depth === 0) return i
+    }
+  }
+  return undefined
 }
 
 /** The commands inside the `$(…)` and backticks of text the shell
@@ -157,14 +244,13 @@ export function substitutionsIn(text: string): string[] {
   const found: string[] = []
   for (let i = 0; i < text.length; ) {
     if (text[i] === '$' && text[i + 1] === '(') {
-      const end = substitutionEnd(text, i)
+      const { end } = substitutionEnd(text, i)
       found.push(text.slice(i + 2, end - 1))
       i = end
     } else if (text[i] === '`') {
-      const close = text.indexOf('`', i + 1)
-      const stop = close === -1 ? text.length : close
-      found.push(text.slice(i + 1, stop))
-      i = stop + 1
+      const end = backtickEnd(text, i)
+      found.push(text.slice(i + 1, end - 1))
+      i = end
     } else i++
   }
   return found
@@ -238,10 +324,11 @@ function ansiC(command: string, start: number): [string, number] {
  *  bodies into the word token of their delimiter. Quoting is removed;
  *  `$(…)` and backticks stay inside their word as written, and the ones
  *  outside single quotes are also listed as the word's substitutions. */
-function tokenize(command: string): Token[] {
+function tokenize(command: string, quoteAware: boolean): Token[] {
   const tokens: Token[] = []
   const pending: { delimiter: string; strip: boolean; target: Heredoc }[] = []
   let word = ''
+  let bare = '' // the part of the word the shell expands
   let substitutions: string[] = []
   let inWord = false
   let quoted = false
@@ -257,9 +344,10 @@ function tokenize(command: string): Token[] {
       tokens.push({ kind: 'word', text: word, heredoc: target, substitutions })
       expectDelimiter = undefined
     } else {
-      tokens.push({ kind: 'word', text: word, substitutions })
+      tokens.push({ kind: 'word', text: word, substitutions, expands: EXPANDS.test(bare.replace(LITERAL_BRACES, '')) })
     }
     word = ''
+    bare = ''
     substitutions = []
     inWord = false
     quoted = false
@@ -306,6 +394,7 @@ function tokenize(command: string): Token[] {
       }
       word += command[i + 1] ?? ''
       inWord = true
+      quoted = true // `\1>log` writes the word 1; `<<\EOF` turns expansion off
       i += 2
       continue
     }
@@ -323,20 +412,21 @@ function tokenize(command: string): Token[] {
       while (i < command.length && command[i] !== '"') {
         if (command[i] === '$' && command[i + 1] === '(') {
           // A substitution may hold quotes of its own: `"$(cat <<'EOF' …)"`.
-          const end = substitutionEnd(command, i)
+          const { end, sure } = substitutionEnd(command, i, quoteAware)
+          if (!sure) bare += '$' // what follows may be read wrongly
           substitutions.push(command.slice(i + 2, end - 1))
           word += command.slice(i, end)
           i = end
           continue
         }
         if (command[i] === '`') {
-          const close = command.indexOf('`', i + 1)
-          const stop = close === -1 ? command.length : close
-          substitutions.push(command.slice(i + 1, stop))
-          word += command.slice(i, stop + 1)
-          i = stop + 1
+          const end = backtickEnd(command, i, quoteAware)
+          substitutions.push(command.slice(i + 1, end - 1))
+          word += command.slice(i, end)
+          i = end
           continue
         }
+        if (command[i] === '$' && SPLITS_IN_QUOTES.test(command.slice(i))) bare += '$'
         if (command[i] === '\\' && /["\\$`]/.test(command[i + 1] ?? '')) i++
         word += command[i]
         i++
@@ -349,6 +439,8 @@ function tokenize(command: string): Token[] {
     if (c === '$' && command[i + 1] === "'") {
       // ANSI-C quoting (#191): `$'a\nb'` is one word with a real newline.
       const [text, end] = ansiC(command, i + 2)
+      // A NUL ends the whole argument in zsh, and only this string in bash.
+      if (/\\(?:0{1,3}(?![0-7])|x0{1,2}(?![\da-f])|u0+(?![\da-f])|c@)/i.test(command.slice(i, end))) bare += '$'
       word += text
       inWord = true
       quoted = true
@@ -356,36 +448,42 @@ function tokenize(command: string): Token[] {
       continue
     }
     if (c === '$' && command[i + 1] === '(') {
-      const end = substitutionEnd(command, i)
+      const { end } = substitutionEnd(command, i, quoteAware)
       substitutions.push(command.slice(i + 2, end - 1))
       word += command.slice(i, end)
+      bare += '$'
       i = end
       inWord = true
       continue
     }
     if (c === '`') {
-      const end = command.indexOf('`', i + 1)
-      const stop = end === -1 ? command.length : end
-      substitutions.push(command.slice(i + 1, stop))
-      word += command.slice(i, stop + 1)
+      const end = backtickEnd(command, i, quoteAware)
+      substitutions.push(command.slice(i + 1, end - 1))
+      word += command.slice(i, end)
+      bare += '`'
       inWord = true
-      i = stop + 1
+      i = end
       continue
     }
     const op = OPERATORS.find((candidate) => command.startsWith(candidate, i))
     if (op) {
       // `2>` and `1>>`: the digits are a file descriptor, not a word.
+      // zsh reads only one digit that way, so in `12>log` it keeps the word `12`.
+      let wideFd = false
       if ((op.startsWith('>') || op.startsWith('<')) && inWord && !quoted && /^\d+$/.test(word)) {
+        wideFd = word.length > 1
         word = ''
+        bare = ''
         inWord = false
       }
       endWord()
-      tokens.push({ kind: 'op', text: op })
+      tokens.push({ kind: 'op', text: op, wideFd })
       if (op === '<<' || op === '<<-') expectDelimiter = op
       i += op.length
       continue
     }
     word += c
+    bare += c
     inWord = true
     i++
   }
@@ -408,14 +506,25 @@ function parse(tokens: Token[]): SimpleCommand[] {
     if (token.kind === 'word') {
       current.words.push(token.text)
       current.substitutions.push(...token.substitutions)
+      // Not a brace that opens or closes a group, or `A=$B` before the command.
+      const assigns = current.words.every((word) => LEADING_ASSIGNMENT.test(word))
+      if (token.expands && !/^[{}]$/.test(token.text) && !assigns) current.expands ??= token.text
       continue
     }
     if (SEPARATORS.has(token.text)) {
+      if (token.text === '(' && current.words.length > 0) current.expands ??= '(' // a zsh pattern: `(a|b)`
       flush(token.text === '|' || token.text === '|&')
       continue
     }
     const next = tokens[t + 1]
+    // zsh takes a `|`, `!` or `&` right after a redirect as part of it (`>&| log`,
+    // `>! log`, `>>& log`), so the word that follows is the file, not an argument.
+    if (/[<>]/.test(token.text) && next && ['|', '!', '&'].includes(next.text)) current.expands ??= `${token.text}${next.text}`
     if (next?.kind !== 'word') continue
+    // zsh reads `<1-2>` as a glob, and `>&-word` closes the output, then has a word.
+    const range = token.text === '<' && /^\d*-\d*$/.test(next.text) && tokens[t + 2]?.text.startsWith('>')
+    const closes = /^[<>]&$/.test(token.text) && /^-./.test(next.text)
+    if (token.wideFd || range || closes) current.expands ??= `${token.text}${next.text}`
     t++
     if (token.text === '<<' || token.text === '<<-') {
       current.stdin.push(next.heredoc?.body ?? '')
@@ -433,9 +542,12 @@ function parse(tokens: Token[]): SimpleCommand[] {
 }
 
 /** The simple commands of a shell command line, heredocs read, pipeline
- *  stages linked (`pipedFrom`). Text only: nothing runs. */
-export function parseShell(command: string): SimpleCommand[] {
-  return parse(tokenize(command))
+ *  stages linked (`pipedFrom`). Text only: nothing runs. `quoteAware` ends a
+ *  `$(…)` past the quotes and heredocs in it, as most shells do. It can hide a
+ *  later command when it or the shell reads those otherwise (bash 3.2 does),
+ *  so judge both readings (#385). */
+export function parseShell(command: string, { quoteAware = false } = {}): SimpleCommand[] {
+  return parse(tokenize(command, quoteAware))
 }
 
 const ASSIGNMENT = /^([A-Za-z_]\w*)=(.*)$/s
@@ -617,7 +729,7 @@ function scanShellWrites(command: string, cwd: string): {
     }
   }
 
-  for (const simple of parse(tokenize(command))) {
+  for (const simple of parseShell(command)) {
     for (const redirect of simple.redirects) record(redirect.target, true)
 
     let words = [...simple.words]

@@ -3,7 +3,7 @@
 // reviewed" no longer look the same in history.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -195,6 +195,7 @@ test('should find the merge after a cd and through git -C', async () => {
 const notGated: [string, string][] = [
   ['not a merge', 'git commit -m x'],
   ['merge-base plumbing', 'git merge-base HEAD main'],
+  ['git merge help', 'git merge --help'],
   ['abort', 'git merge --abort'],
   ['continue', 'git merge --continue'],
   ['words as data', 'echo "then git merge b into main"'],
@@ -988,6 +989,216 @@ test('should say gh -F - reads only a heredoc on stdin when it is piped', async 
 test('should call a $(…) message-file path a shell expansion', async () => {
   const result = await judge('gh pr merge 3 --merge -F "$(mktemp)"')
   assert.match(result.reason ?? '', /shell expansion/)
+})
+
+// --- #385: merges the gate misread -----------------------------------------
+
+test('should still gate a merge into main when a tag is named main or HEAD (#385)', async () => {
+  for (const tag of ['main', 'HEAD']) {
+    const { git, verdict } = await behindUpstream()
+    git('update-ref', `refs/tags/${tag}`, 'feature')
+    assert.equal(await verdict('git merge --no-ff feature -m "Merge feature"'), 'violation', tag)
+  }
+})
+
+test('should see every enforced file a merge brings in, whatever its name, a move or git config (#385)', async () => {
+  const cases: [string, (repo: Awaited<ReturnType<typeof behindUpstream>>) => string][] = [
+    ['non-ASCII name', ({ dir, git }) => {
+      mkdirSync(join(dir, 'src'), { recursive: true })
+      writeFileSync(join(dir, 'src/évil.kt'), 'x\n')
+      git('add', '.')
+      return dir
+    }],
+    ['moved out of the enforced path', ({ dir, git }) => {
+      git('mv', 'src/a.kt', 'a.kt')
+      return dir
+    }],
+    ['diff.relative in a subdirectory', ({ dir, git }) => {
+      git('config', 'diff.relative', 'true')
+      mkdirSync(join(dir, 'docs'))
+      writeFileSync(join(dir, 'src/b.kt'), 'x\n')
+      git('add', '.')
+      return join(dir, 'docs')
+    }],
+  ]
+  for (const [name, change] of cases) {
+    const repo = await behindUpstream()
+    repo.git('merge', '-q', '--ff-only', 'origin/main')
+    repo.git('switch', '-q', '-c', 'next')
+    const from = change(repo)
+    repo.git('commit', '-q', '-m', 'next')
+    repo.git('switch', '-q', 'main')
+    mkdirSync(from, { recursive: true })
+    const result = await repo.rule(action(`git -C ${from} merge --no-ff next -m "Merge next"`))
+    assert.equal(result.kind, 'violation', name)
+  }
+})
+
+/** main level with its upstream, so a merge that seems to name no branch
+ *  seems to bring in nothing. `next` holds unreviewed work under src/. */
+async function levelWithUpstream() {
+  const repo = await behindUpstream()
+  const { dir, git } = repo
+  git('merge', '-q', '--ff-only', 'origin/main')
+  git('switch', '-q', '-c', 'next')
+  writeFileSync(join(dir, 'src/next.kt'), 'x\n')
+  git('add', '.')
+  git('commit', '-q', '-m', 'next')
+  git('switch', '-q', 'main')
+  return repo
+}
+
+test('should deny a merge whose options could hide a branch from the gate, with main level with its upstream (#385)', async () => {
+  const { verdict } = await levelWithUpstream()
+  assert.equal(await verdict('git merge'), 'pass')
+  for (const command of [
+    'git merge -',
+    'git merge --ff-only -qm -m next',
+    'git merge --ff-only --mess -m next',
+    'git merge next -m --abort',
+    'git merge next -m --squash',
+    `git merge next -m --no-ff -m ${VALID}`,
+  ]) {
+    assert.equal(await verdict(command), 'violation', command)
+  }
+})
+
+test('should deny a merge whose words the shell could expand into a branch, and only those (#385)', async () => {
+  const { verdict } = await levelWithUpstream()
+  for (const command of [
+    'git merge -m {x,next}',
+    'git merge --ff-only -m {x,next}',
+    'git merge -m *',
+    'git merge -m $UNSET -m next',
+    'git merge -m "${words[@]}"',
+    'git merge -m "$@"',
+    'git merge -q${IFS}next',
+    'git merge <1-2>',
+    'git merge 12>log',
+    'git merge >&-next',
+    'git merge (next)', // a zsh pattern, when a file is named next
+    'git merge -m "${=X}"', // zsh splits these even in quotes
+    'git merge -m "$=X"',
+    'git merge -m "$~=X"',
+  ]) {
+    assert.equal(await verdict(command), 'violation', command)
+  }
+  for (const command of [
+    'git merge -m "sync {x,next} * $NOTE"',
+    "git merge -m 'cost: $@ [a-z]?'",
+    'git merge -m "$(cat <<\'EOF\'\nsync {x,next} *\nEOF\n)"',
+    'git merge @{u}',
+    'git merge origin/main~0 2>&1',
+    'git merge > /dev/null 2>&1',
+  ]) {
+    assert.equal(await verdict(command), 'pass', command)
+  }
+})
+
+test('should leave --no-commit to the CI checker only with --no-ff in effect and plain branch names (#385)', async () => {
+  const { verdict } = await levelWithUpstream()
+  assert.equal(await verdict('git merge --no-commit --no-ff next'), 'pass')
+  for (const command of [
+    'git merge --no-commit next', // a fast-forward moves main all the same
+    'git merge --no-commit next next', // git drops the duplicate, then fast-forwards
+    'git merge --no-commit --no-ff --ff next',
+    'git merge --no-commit --commit --no-ff next',
+    'X=--commit; git merge --no-ff --no-commit "$X" next',
+  ]) {
+    assert.equal(await verdict(command), 'violation', command)
+  }
+})
+
+test('should let the last of two opposite merge options win, as git does (#385)', async () => {
+  const { verdict } = await levelWithUpstream()
+  assert.equal(await verdict(`git merge --ff --no-ff -m ${VALID} next`), 'pass')
+  for (const command of [
+    'git merge --squash --no-squash next',
+    'git merge --abort --no-abort next',
+    `git merge --no-ff --ff -m ${VALID} next`,
+    'git merge --squash {--no-squash,next}',
+    'git merge -- --abort',
+    // A quoted expansion or an escaped newline can hold the opposite option.
+    'X=--no-squash; git merge --squash "$X" next',
+    'git merge --squash "\\\n--no-squash" next',
+    'git merge --no-commit --no-ff "\\\n--commit" next',
+  ]) {
+    assert.equal(await verdict(command), 'violation', command)
+  }
+})
+
+test('should find the branch after a message whose text looks like shell syntax (#385)', async () => {
+  const { verdict } = await levelWithUpstream()
+  const message = (body: string) => `git merge --no-ff -m "$(cat <<'EOF'\n${body}\nEOF\n)" next`
+  assert.equal(await verdict(message('Merge next\n\n1) run "a; b" first')), 'violation')
+  assert.equal(await verdict(message('Merge next\n\n1) it\'s first\n2) second\n\nReviewed-by-agent: code-reviewer (ran, 0 findings)')), 'pass')
+  for (const command of [
+    // Each hides `next` from one of the two readings.
+    'git merge -m "$(echo \\$\'a\')" next; echo \')\'',
+    'git merge -m "$(cat <<\'EOF\'\n1) " next; echo "\nEOF\n)"',
+    'git merge -m "$(echo ")" )" next',
+    'git merge -m "$(echo a # it\'s\n)" next',
+    'git merge -m "$(case x in x) echo ";" ;; esac)" next',
+    'git merge -m "`echo \\`echo ";"\\``" next',
+  ]) {
+    assert.equal(await verdict(command), 'violation', command)
+  }
+})
+
+test('should not take an attached option value for one when it could expand to nothing (#385)', async () => {
+  const { verdict } = await levelWithUpstream()
+  assert.equal(await verdict(`git merge --no-ff next -m${VALID}`), 'pass')
+  // git then reads the next word, here `-m`, as the value and `next` as a branch.
+  for (const command of ['git merge -m"$EMPTY" -m next', 'git merge "-m$(true)" -m next', 'git merge "-m\\\n" -m next', "git merge $'-m\\0'x -m next", 'git merge -m"$(cat <<\'EOF\'\n\nEOF\n)" -m next', 'git merge -m"$(cat <<EOF\n$EMPTY\nEOF\n)" -m next']) {
+    assert.equal(await verdict(command), 'violation', command)
+  }
+})
+
+test('should deny a merge with a redirect zsh or bash reads otherwise (#385)', async () => {
+  const { git, verdict } = await levelWithUpstream()
+  git('branch', '1', 'next')
+  for (const command of [
+    'git merge --ff-only >&| log next',
+    'git merge --ff-only >>| log next',
+    'git merge -m >! a -m next',
+    'git merge --ff-only >>& log next',
+    'git merge --ff-only \\1>log',
+  ]) {
+    assert.equal(await verdict(command), 'violation', command)
+  }
+})
+
+test('should still pass a recorded merge in a group, after an assignment, of a peeled ref or with a default value in the message (#385)', async () => {
+  const { verdict } = await levelWithUpstream()
+  for (const command of [
+    `{ git merge --no-ff next -m ${VALID}; }`,
+    `f() { git merge --no-ff next -m ${VALID}; }; f`,
+    `GIT_AUTHOR_DATE=$D git merge --no-ff next -m ${VALID}`,
+    `git merge --no-ff next^{commit} -m ${VALID}`,
+    `git merge --no-ff next -m "\${NAME:-a@b.c} \${X:-(none)}" -m ${VALID}`,
+  ]) {
+    assert.equal(await verdict(command), 'pass', command)
+  }
+})
+
+test('should see a submodule change that git config hides (#385)', async () => {
+  const { git, verdict } = await levelWithUpstream()
+  git('switch', '-q', '-c', 'bump')
+  git('update-index', '--add', '--cacheinfo', `160000,${git('rev-parse', 'HEAD')},src/sub`)
+  git('commit', '-q', '-m', 'bump')
+  git('switch', '-q', 'main')
+  git('config', 'diff.ignoreSubmodules', 'all')
+  assert.equal(await verdict('git merge --no-ff bump -m "Merge bump"'), 'violation')
+})
+
+test('should judge git -C through a symlink and .. in the repository git uses (#385)', async () => {
+  const { dir, root, rule } = await levelWithUpstream()
+  // As text, <root>/x/link/.. is <root>/x; git follows the link to the clone.
+  mkdirSync(join(root, 'x'))
+  execFileSync('git', ['init', '-q', '-b', 'other', join(root, 'x')])
+  symlinkSync(join(dir, 'src'), join(root, 'x/link'))
+  const result = await rule(action(`cd ${root} && git -C x/link/.. merge --no-ff next -m "Merge next"`))
+  assert.equal(result.kind, 'violation')
 })
 
 // --- #227:fast-forwarding a protected branch to its own upstream -----------

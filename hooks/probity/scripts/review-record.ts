@@ -94,7 +94,9 @@ function firstParentCommits(range: string): string[] {
 
 const touchesEnforced = (commit: string): boolean => {
   if (!enforce) return true
-  return git('diff', '--name-only', `${commit}^1`, commit).split('\n').some((file) => enforce.test(file))
+  // The same listing as the gate's mergeFiles: names unquoted, a moved file under both paths (#385).
+  const files = git('diff', '-z', '--name-only', '--no-renames', '--no-relative', '--ignore-submodules=none', `${commit}^1`, commit)
+  return files.split('\0').filter(Boolean).some((file) => enforce.test(file))
 }
 
 let routed: Set<string> = new Set()

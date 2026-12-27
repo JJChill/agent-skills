@@ -75,6 +75,30 @@ test('should skip merges that touch no enforced path', (t) => {
   assert.equal(check(dir, `${base}..HEAD`).status, 0)
 })
 
+test('should check a merge whose enforced file has a non-ASCII name or moves out of the enforced path (#385)', (t) => {
+  const { dir, base, merge, git } = repo(t)
+  merge('accent', 'src/évil.kt', 'Merge accent')
+  assert.equal(check(dir, `${base}..HEAD`).status, 1)
+  const before = git('rev-parse', 'HEAD')
+  git('switch', '-q', '-c', 'move')
+  git('mv', 'src/évil.kt', 'moved.kt')
+  git('commit', '-q', '-m', 'move')
+  git('switch', '-q', 'main')
+  git('merge', '-q', '--no-ff', 'move', '-m', 'Merge move')
+  assert.equal(check(dir, `${before}..HEAD`).status, 1)
+})
+
+test('should check a merge whose submodule change git config hides (#385)', (t) => {
+  const { dir, base, git } = repo(t)
+  git('switch', '-q', '-c', 'bump')
+  git('update-index', '--add', '--cacheinfo', `160000,${base},src/sub`)
+  git('commit', '-q', '-m', 'bump')
+  git('switch', '-q', 'main')
+  git('merge', '-q', '--no-ff', 'bump', '-m', 'Merge bump')
+  git('config', 'diff.ignoreSubmodules', 'all')
+  assert.equal(check(dir, `${base}..HEAD`).status, 1)
+})
+
 test('should ignore merges before the range base, so adoption can start clean', (t) => {
   const { dir, merge, git } = repo(t)
   merge('old', 'src/old.kt', 'Merge old without record')

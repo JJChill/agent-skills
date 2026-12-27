@@ -264,6 +264,19 @@ test("decodes $'…' edge cases as bash does: out-of-range \\U, NUL, \\cX, raw b
   assert.deepEqual(words("echo $'caf\\303\\251.ts' $'\\xc3\\xa9'"), ['echo', 'café.ts', 'é'])
 })
 
+test('sees a write after a substitution that only a text count of its parentheses ends in time (#385)', () => {
+  // Shells disagree on where some of these end, so the write rules keep the
+  // reading that shows the command after it.
+  for (const command of [
+    "A=$(echo \\$'a\\'); cp x src/a.ts; echo ')'",
+    "A=$( (( y = 1<<2 ))\necho 1); cp x src/a.ts\necho '\n2\n)'",
+    'A=$(cat <<EOF\nhi\nEOF)\ncp x src/a.ts\nB=$(cat <<EOF\nhi\nEOF\n)',
+    'echo "$(cat <<\'EOF\'\n1) "; cp x src/a.ts; echo "\nEOF\n)"',
+  ]) {
+    assert.deepEqual(shellWriteTargets(command, '/repo'), ['src/a.ts'], command)
+  }
+})
+
 test("blocks a $'…' write target cut at its NUL, as bash writes it", async () => {
   await assertBlocked("echo hi > $'src/a.ts\\0x'", 'writes src/a.ts,')
 })
