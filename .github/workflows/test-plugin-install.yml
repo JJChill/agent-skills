@@ -1,7 +1,11 @@
 name: Test Plugin Installation
 
 on:
+  # Pushes to main only: a pull request's branch is tested by its
+  # pull_request run, so a branch pushed without a pull request, or a
+  # tag, gets no run.
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -24,6 +28,12 @@ jobs:
 
       - name: Test skill lint rules
         run: node --test scripts/lib/skill-lint-test.js
+
+      - name: Check tracked files use neutral project names
+        run: node scripts/validate-neutral-names.js
+
+      - name: Test neutral project name check
+        run: node --test scripts/validate-neutral-names-test.js
 
       - name: Validate manifest versions
         run: node scripts/validate-versions.js
@@ -49,6 +59,12 @@ jobs:
       - name: Test shared-reference sync
         run: node --test scripts/sync-shared-references-test.js
 
+      - name: Check the generated AGENTS.md template
+        run: node scripts/generate-agents-template.js --check
+
+      - name: Test the AGENTS.md template generator
+        run: node --test scripts/generate-agents-template-test.js
+
       - name: Test staged-secret scan reference
         run: node --test scripts/staged-secret-scan-test.js
 
@@ -57,6 +73,18 @@ jobs:
 
       - name: Test Probity notice hook
         run: bash hooks/probity-notice-test.sh
+
+      - name: Test Probity router hook
+        run: bash hooks/probity-route-test.sh
+
+      - name: Test skill-load record hook
+        run: bash hooks/skill-load-record-test.sh
+
+      - name: Test Probity session record hook
+        run: node --test hooks/probity-session-record.test.mjs
+
+      - name: Test Probity decision copy hook
+        run: node --test hooks/probity-decision-copy.test.mjs
 
   validate-commands:
     name: Validate command parity and description sync
@@ -82,13 +110,15 @@ jobs:
         run: node --test scripts/validate-artifact-paths-test.js
 
   # Ubuntu coverage stays in the existing jobs above, preserving their check names.
+  # No macOS leg: queued macOS jobs were often cancelled without a runner, and
+  # validate and test-install, which need this job, were then skipped.
   validate-platforms:
     name: Validate tooling (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [windows-latest]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -107,6 +137,7 @@ jobs:
           scripts/run-evals-test.js
           scripts/validate-reference-links-test.js
           scripts/sync-shared-references-test.js
+          scripts/generate-agents-template-test.js
           scripts/validate-commands-test.js
           scripts/validate-artifact-paths-test.js
           scripts/staged-secret-scan-test.js
@@ -123,6 +154,9 @@ jobs:
       - name: Check shared-reference copies in skills
         run: node scripts/sync-shared-references.js --check
 
+      - name: Check the generated AGENTS.md template
+        run: node scripts/generate-agents-template.js --check
+
       - name: Validate commands across all tool directories
         run: node scripts/validate-commands.js
 
@@ -138,7 +172,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS runners are scarce, so the macOS leg runs only for a push to
+        # main or a manually started run; pull requests get the Ubuntu leg.
+        os: ${{ fromJSON((github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     # The hooks run under whatever bash the host has, and versions disagree:
     # bash 5.2 corrupted protected blocks on Linux while macOS stayed clean
     # (7b31a90). On macOS, put /bin first so the suites run under the stock

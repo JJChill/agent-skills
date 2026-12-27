@@ -104,19 +104,70 @@ test('--allow-empty only exempts the block that lists the glob', (t) => {
   assert.doesNotMatch(out.out, /DEAD SCOPE: block 2/, out.out)
 })
 
-test('a stale --allow-empty is noted without failing; a misspelt one warns', (t) => {
+test('a stale --allow-empty fails --strict; a misspelt one warns', (t) => {
   const dir = workspace(t, {
     'probity.config.mjs': GREENFIELD_CONFIG,
     'src/core/Thing.ts': 'export {}',
     'src/adapters/Http.ts': 'export {}',
   })
+  // Issue #252: a flag whose block has filled is a warning, so a stale
+  // flag can't stay green and later re-allow an emptied scope.
   const stale = strictReport(dir, ['--allow-empty', 'src/adapters/**'])
-  assert.equal(stale.code, 0, stale.out)
-  assert.match(stale.out, /still marked --allow-empty src\/adapters\/\*\*; drop the flag/, stale.out)
+  assert.equal(stale.code, 1, stale.out)
+  assert.match(stale.out, /⚠ --allow-empty src\/adapters\/\*\* is stale: block 2 \[enforceTdd\] now matches files; drop the flag/, stale.out)
 
   const typo = strictReport(dir, ['--allow-empty', 'src/adapter/**'])
   assert.equal(typo.code, 1, typo.out)
   assert.match(typo.out, /--allow-empty src\/adapter\/\*\* matches no block's files glob/, typo.out)
+})
+
+// Issue #252: blocks that share the allowed glob but have files of
+// their own are not told to drop a flag another block still needs.
+const SHARED_GLOB_CONFIG = `
+function enforceTdd() { return { kind: 'pass' } }
+export default {
+  rules: [
+    { files: ['src/core/**'], rules: [enforceTdd] },
+    { files: ['src/adapters/**'], rules: [enforceTdd] },
+    { files: ['src/adapters/**', 'src/core/**'], rules: [enforceTdd] },
+  ],
+}
+`
+
+test('--allow-empty hints only at the block it allowed, not blocks sharing the glob', (t) => {
+  const dir = workspace(t, {
+    'probity.config.mjs': SHARED_GLOB_CONFIG,
+    'src/core/Thing.ts': 'export {}',
+  })
+  const { code, out } = strictReport(dir, ['--allow-empty', 'src/adapters/**'])
+  assert.equal(code, 0, out)
+  assert.match(out, /block 2 \[enforceTdd\]\n  src\/adapters\/\*\*  \(0\)\n  → 0 file\(s\) — empty \(expected, --allow-empty\)/, out)
+  assert.doesNotMatch(out, /drop the flag/, out)
+  assert.doesNotMatch(out, /stale/, out)
+})
+
+test('--allow-empty is stale once every block listing it has files', (t) => {
+  const dir = workspace(t, {
+    'probity.config.mjs': SHARED_GLOB_CONFIG,
+    'src/core/Thing.ts': 'export {}',
+    'src/adapters/Http.ts': 'export {}',
+  })
+  const { code, out } = strictReport(dir, ['--allow-empty', 'src/adapters/**'])
+  assert.equal(code, 1, out)
+  assert.match(out, /--allow-empty src\/adapters\/\*\* is stale: blocks 2, 3 \[enforceTdd\] now match files/, out)
+  assert.equal(out.match(/drop the flag/g)?.length, 1, out)
+})
+
+test('a stale --allow-empty given twice warns once', (t) => {
+  const dir = workspace(t, {
+    'probity.config.mjs': GREENFIELD_CONFIG,
+    'src/core/Thing.ts': 'export {}',
+    'src/adapters/Http.ts': 'export {}',
+  })
+  const { code, out } = strictReport(dir, ['--allow-empty', 'src/adapters/**', '--allow-empty', 'src/adapters/**'])
+  assert.equal(code, 1, out)
+  assert.equal(out.match(/is stale/g)?.length, 1, out)
+  assert.match(out, /1 warning\(s\)/, out)
 })
 
 // Issue #72: the JS preset's thin-driving-adapter block is reported
@@ -193,7 +244,7 @@ test('the KMP preset driving-adapter block claims CLI commands, not the core', (
   const out = report(dir)
   assert.match(
     out,
-    /\[forbidNewDomainDiscriminantChecks, enforceThinDrivingAdapter\][\s\S]*?→ 1 file\(s\)\n\s+cli\/src\/main\/kotlin\/x\/commands\/SudosCommand\.kt\n/,
+    /\[forbidNewDomainDiscriminantChecks, mechanicalEditFastPath\(enforceThinDrivingAdapter\)\][\s\S]*?→ 1 file\(s\)\n\s+cli\/src\/main\/kotlin\/x\/commands\/SudosCommand\.kt\n/,
     out,
   )
   assert.doesNotMatch(out, /DEAD SCOPE: block \d+ \[forbidNewDomainDiscriminantChecks/, out)
@@ -259,3 +310,192 @@ test('does not warn about the config location when it sits inside --root', (t) =
   const dir = workspace(t, { 'probity.config.mjs': CONFIG, 'sdk/src/main/kotlin/domain/A.kt': 'x' })
   assert.doesNotMatch(report(dir), /CONFIG OUTSIDE ROOT/)
 })
+
+// Issue #245: only path segments below a glob's static prefix count as
+// evidence a core rule points at adapters. The literal base is where
+// the author deliberately pointed the rule.
+const CORE_UNDER_UI_CONFIG = `
+function forbidContentPattern() { return { kind: 'pass' } }
+export default {
+  rules: [
+    { files: ['ui/palace/src/world/**', 'ui/palace/src/domain/**'], rules: [forbidContentPattern] },
+  ],
+}
+`
+
+test('a core glob whose literal base path holds a ui segment passes --strict', (t) => {
+  const dir = workspace(t, {
+    'probity.config.mjs': CORE_UNDER_UI_CONFIG,
+    'ui/palace/src/domain/x.ts': 'export const x = 1',
+    'ui/palace/src/world/y.ts': 'export const y = 1',
+  })
+  const { code, out } = strictReport(dir)
+  assert.match(out, /No scoping warnings\./, out)
+  assert.equal(code, 0, out)
+})
+
+test('an adapter segment below a core glob\'s literal base is still flagged', (t) => {
+  const dir = workspace(t, {
+    'probity.config.mjs': CORE_UNDER_UI_CONFIG,
+    'ui/palace/src/domain/x.ts': 'export const x = 1',
+    'ui/palace/src/domain/adapters/http.ts': 'export const http = 1',
+  })
+  const { code, out } = strictReport(dir)
+  assert.match(out, /claims 1 adapter\/DI\/UI-looking file\(s\), e\.g\. ui\/palace\/src\/domain\/adapters\/http\.ts/, out)
+  assert.equal(code, 1, out)
+})
+
+test('a wildcard in the glob ends its literal base', (t) => {
+  const dir = workspace(t, {
+    'probity.config.mjs': `
+function forbidContentPattern() { return { kind: 'pass' } }
+export default { rules: [{ files: ['src/*/domain/**'], rules: [forbidContentPattern] }] }
+`,
+    'src/ui/domain/x.ts': 'export const x = 1',
+  })
+  const { code, out } = strictReport(dir)
+  assert.match(out, /claims 1 adapter\/DI\/UI-looking file/, out)
+  assert.equal(code, 1, out)
+})
+
+// #245 review: the glob's base is exempt only above its last segment —
+// that last directory is what the glob targets, so a core glob pointing
+// straight at an adapter directory is still flagged.
+for (const [name, files, path] of [
+  ['a core glob naming an adapter directory', ['src/adapters/**'], 'src/adapters/http.ts'],
+  ['a broad glob beside an adapter glob', ['src/**', 'src/adapters/**'], 'src/adapters/http.ts'],
+  ['a slipped infrastructure glob', ['src/core/**', 'src/infrastructure/**'], 'src/infrastructure/db.ts'],
+  ['a literal file glob under an adapter directory', ['src/core/adapters/Http.kt', 'src/core/**'], 'src/core/adapters/Http.kt'],
+]) {
+  test(`${name} is still flagged`, (t) => {
+    const dir = workspace(t, {
+      'probity.config.mjs': `
+function forbidContentPattern() { return { kind: 'pass' } }
+export default { rules: [{ files: ${JSON.stringify(files)}, rules: [forbidContentPattern] }] }
+`,
+      [path]: 'x',
+    })
+    const { code, out } = strictReport(dir)
+    assert.match(out, /claims 1 adapter\/DI\/UI-looking file/, out)
+    assert.equal(code, 1, out)
+  })
+}
+
+// #245 re-review: an adapter directory anywhere in the base below its
+// last source root is still flagged; only the container above it
+// (`ui/palace/` in `ui/palace/src/domain/**`) is skipped.
+for (const [name, files, path] of [
+  ['a core glob inside an adapter directory', ['src/adapters/http/**'], 'src/adapters/http/client.ts'],
+  ['a slipped glob inside an infrastructure directory', ['src/core/**', 'src/infrastructure/persistence/**'], 'src/infrastructure/persistence/db.ts'],
+  ['a broad glob beside a deeper adapter glob', ['src/**', 'src/adapters/http/**'], 'src/adapters/http/client.ts'],
+  ['a base with no source root', ['ui/palace/domain/**'], 'ui/palace/domain/x.ts'],
+]) {
+  test(`${name} is still flagged`, (t) => {
+    const dir = workspace(t, {
+      'probity.config.mjs': `
+function forbidContentPattern() { return { kind: 'pass' } }
+export default { rules: [{ files: ${JSON.stringify(files)}, rules: [forbidContentPattern] }] }
+`,
+      [path]: 'x',
+    })
+    const { code, out } = strictReport(dir)
+    assert.match(out, /claims 1 adapter\/DI\/UI-looking file/, out)
+    assert.equal(code, 1, out)
+  })
+}
+
+const LITERAL_CORE_CONFIG = `
+function forbidContentPattern() { return { kind: 'pass' } }
+export default { rules: [{ files: ['ui/palace/domain/**', 'ui/palace/Model.ts'], rules: [forbidContentPattern] }] }
+`
+
+test('--allow-core confirms a flagged path really is core', (t) => {
+  const dir = workspace(t, {
+    'probity.config.mjs': LITERAL_CORE_CONFIG,
+    'ui/palace/domain/x.ts': 'x',
+    'ui/palace/Model.ts': 'x',
+  })
+  const { code, out } = strictReport(dir, ['--allow-core', 'ui/palace/domain/**', '--allow-core', 'ui/palace/Model.ts'])
+  assert.match(out, /No scoping warnings\./, out)
+  assert.equal(code, 0, out)
+})
+
+test('--allow-core only covers the paths it matches', (t) => {
+  const dir = workspace(t, {
+    'probity.config.mjs': LITERAL_CORE_CONFIG,
+    'ui/palace/domain/x.ts': 'x',
+    'ui/palace/Model.ts': 'x',
+  })
+  const { code, out } = strictReport(dir, ['--allow-core', 'ui/palace/domain/**'])
+  assert.match(out, /claims 1 adapter\/DI\/UI-looking file\(s\), e\.g\. ui\/palace\/Model\.ts/, out)
+  assert.equal(code, 1, out)
+})
+
+test('an --allow-core glob that matches nothing warns', (t) => {
+  const dir = workspace(t, {
+    'probity.config.mjs': LITERAL_CORE_CONFIG,
+    'ui/palace/domain/x.ts': 'x',
+    'ui/palace/Model.ts': 'x',
+  })
+  const { code, out } = strictReport(dir, ['--allow-core', 'ui/palace/domain/**', '--allow-core', 'ui/palace/Model.ts', '--allow-core', 'ui/plaace/**'])
+  assert.match(out, /--allow-core ui\/plaace\/\*\* matches no file/, out)
+  assert.equal(code, 1, out)
+})
+
+test('a src directory above the repo is not taken as the source root', (t) => {
+  const outer = workspace(t, {
+    'src/repo/probity.config.mjs': `
+function forbidContentPattern() { return { kind: 'pass' } }
+export default { rules: [{ files: ['ui/palace/domain/**'], rules: [forbidContentPattern] }] }
+`,
+    'src/repo/ui/palace/domain/x.ts': 'x',
+  })
+  const { code, out } = strictReport(join(outer, 'src', 'repo'))
+  assert.match(out, /claims 1 adapter\/DI\/UI-looking file/, out)
+  assert.equal(code, 1, out)
+})
+
+// Issue #287: a mobile preset's design route on resources only never
+// routes a screen's source, so the report names the option to set.
+function routedConfig(preset, options) {
+  return `
+import { presetReviewRoutes } from ${JSON.stringify(join(HERE, '..', 'presets', 'review-routes.ts'))}
+function enforceTdd() { return { kind: 'pass' } }
+export const review = { routes: presetReviewRoutes(${JSON.stringify(preset)}, ${JSON.stringify(options)}) }
+export default { rules: [{ files: ['src/**'], rules: [enforceTdd] }] }
+`
+}
+
+for (const preset of ['kotlin', 'kmp', 'swift']) {
+  test(`warns under --strict when the ${preset} design route covers resources only`, (t) => {
+    const dir = workspace(t, { 'probity.config.mjs': routedConfig(preset, {}), 'src/a.kt': 'x' })
+    const { code, out } = strictReport(dir)
+    assert.equal(code, 1, out)
+    assert.match(out, new RegExp(`the ${preset} preset's design-conformance-reviewer route covers visual resources only`), out)
+    assert.match(out, /set designReviewGlobs/, out)
+    assert.match(out, /designReviewGlobs: \[\] if the project has no UI source/, out)
+  })
+
+  test(`still warns under --strict when the ${preset} options set only drivingAdapterGlobs: []`, (t) => {
+    const dir = workspace(t, { 'probity.config.mjs': routedConfig(preset, { drivingAdapterGlobs: [] }), 'src/a.kt': 'x' })
+    const { code, out } = strictReport(dir)
+    assert.equal(code, 1, out)
+    assert.match(out, /covers visual resources only/, out)
+  })
+}
+
+for (const [name, preset, options] of [
+  ['designReviewGlobs', 'kotlin', { designReviewGlobs: ['**/ui/**'] }],
+  ['drivingAdapterGlobs', 'swift', { drivingAdapterGlobs: ['App/**/*View.swift'] }],
+  ['the JS preset', 'js', {}],
+  ['kotlin designReviewGlobs []', 'kotlin', { designReviewGlobs: [] }],
+  ['kmp designReviewGlobs []', 'kmp', { designReviewGlobs: [] }],
+  ['swift designReviewGlobs []', 'swift', { designReviewGlobs: [] }],
+]) {
+  test(`does not warn about the design route with ${name}`, (t) => {
+    const dir = workspace(t, { 'probity.config.mjs': routedConfig(preset, options), 'src/a.kt': 'x' })
+    const { code, out } = strictReport(dir)
+    assert.doesNotMatch(out, /covers visual resources only/, out)
+    assert.equal(code, 0, out)
+  })
+}

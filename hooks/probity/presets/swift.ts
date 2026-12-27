@@ -19,6 +19,7 @@ import { join } from 'node:path'
 
 import { forbidContentPattern, type RuleEntry } from '@nizos/probity'
 
+import { SWIFT_ADAPTER_GLOBS } from './default-globs.js'
 import { drivingAdapterBlock } from './driving-adapter.js'
 import { testIsolationBlock } from './test-isolation.js'
 import { scenarioFidelityBlock } from './scenario-fidelity.js'
@@ -141,6 +142,18 @@ export type SwiftPresetOptions = {
    *  there, not two. View models stay core: they are presenters. See
    *  hooks/PROBITY.md, "Driving adapters by project layout". */
   drivingAdapterGlobs?: readonly string[]
+  /** UI source files `presetReviewRoutes` routes to
+   *  design-conformance-reviewer, beside the asset catalogues,
+   *  storyboards and XIBs: SwiftUI views, e.g.
+   *  `['App/Sources/**\/Views/**', 'App/Sources/**\/*View.swift']`. Read
+   *  only by `presetReviewRoutes`, so routing a view to design review
+   *  does not also hold it to the thin-adapter rules. Unset, the route
+   *  takes `drivingAdapterGlobs`; with neither, it covers resources only
+   *  and `probity-scope-report` warns. When both are set, it replaces
+   *  `drivingAdapterGlobs` in the design route rather than adding to it.
+   *  `[]` says the project has no UI source: the route stays on the
+   *  resources, with no warning. No default. */
+  designReviewGlobs?: readonly string[]
   /** Field names whose comparison to an enum case or literal in a view
    *  is a domain decision (e.g. `['role', 'status']`); blocks net-new
    *  `== .superUser`, `switch viewer.role`, `if case .draft = …` free. */
@@ -199,11 +212,7 @@ function swiftEntries(root: string, options: SwiftPresetOptions): RuleEntry[] {
   const tddGlobs = tddSplit.globs as unknown as Globs
   const tddFiles = [tddGlobs[0], ...tddGlobs.slice(1), ...vendorAdapterExclusions(options.vendorAdapterGlobs)] as Globs
   const coreGlobs: Globs = options.coreGlobs ?? ['App/Sources/Modules/**', 'App/Sources/Utilities/Providers/**']
-  const adapterGlobs: Globs = options.adapterGlobs ?? [
-    'App/Sources/**/Adapters/**',
-    'App/Sources/**/Services/**',
-    'App/Sources/**/Analytics/**',
-  ]
+  const adapterGlobs: Globs = options.adapterGlobs ?? SWIFT_ADAPTER_GLOBS
   const vendorAdapter = vendorAdapterBlock(options.vendorAdapterGlobs)
   const viewExclusions = (options.drivingAdapterGlobs ?? [])
     .filter((glob) => !glob.startsWith('!'))
@@ -410,7 +419,7 @@ function swiftEntries(root: string, options: SwiftPresetOptions): RuleEntry[] {
           enforceAdapterObservability({
             conventionHint:
               'This codebase uses SudoLogging (a Logger built by the ' +
-              'ExampleVpn logger factories — one structured, greppable ' +
+              'app logger factories — one structured, greppable ' +
               'line per boundary call/outcome), and/or a recording ' +
               'port-tap decorator wired where the app composes its ' +
               'dependencies.',

@@ -162,6 +162,6 @@ Work through these in order — `/spec-driven-development` missing and `/spec` m
 ## Usage Tips
 
 1. **Keep instructions concise** — Copilot instructions work best when focused. Summarize the key rules rather than including full skill files.
-2. **Use agents for review** — The code-reviewer, test-engineer, and security-auditor agents are designed for Copilot's agent model.
+2. **Use agents for review and tests** — The code-reviewer and security-auditor agents review changes, and the test-engineer agent writes tests; all three are designed for Copilot's agent model.
 3. **Reference in chat** — When working on a specific phase, paste the relevant skill content into Copilot Chat for context.
 4. **Combine with PR reviews** — Set up Copilot to review PRs using the code-reviewer agent persona.

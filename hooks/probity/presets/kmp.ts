@@ -33,11 +33,14 @@ import type { Globs } from '../rules/scoping.js'
 import {
   enforceAcceptanceLanguage,
   withAcceptanceLanguageFastPath,
+  withNoWordingChangeFastPath,
 } from '../rules/acceptance-language.js'
 import { withExcludeGlobs } from '../rules/scoping.js'
 import { withShellWriteScreen } from '../rules/shell-writes.js'
 import { withJudgeTasks } from '../rules/judge-task.js'
+import { concurrentJudgePreset, type ConcurrentJudgesOption } from '../rules/concurrent-judges.js'
 import { type CompactJudgeFilesOptions, compactingPreset } from '../rules/compact-judge-files.js'
+import { KMP_ADAPTER_GLOBS } from './default-globs.js'
 import { drivingAdapterBlock } from './driving-adapter.js'
 import { testIsolationBlock } from './test-isolation.js'
 import { fixedWaitBlock } from './fixed-waits.js'
@@ -69,6 +72,7 @@ import {
   requireGreenTestRun,
   withCharacterizationTest,
   withKotlinFastPath,
+  withMechanicalEditFastPath,
   withMutationProbe,
   withTelemetryFastPath,
   KOTLIN_FIXED_WAIT_PATTERNS,
@@ -210,11 +214,24 @@ export type KmpPresetOptions = {
    *  default glob would only be a dead scope. `coreGlobs` are always
    *  excluded (so `presentation/` ViewModels stay core). Starting
    *  points:
-   *  - UI in this repo: `['**\/composeApp/src/**', '**\/src/*Main/**\/ui/**', '!**\/*Preview*.kt']`
+   *  - UI in this repo: `['**\/composeApp/src/**', '**\/src/*Main/**\/ui/**', '!**\/*Preview*.kt', '!**\/*.xml']`
+   *    (the XML exclusion keeps resource and manifest files, which hold
+   *    no code, away from the judge)
    *  - a CLI module: `['cli/src/main/**\/commands/**']`
    *  - a UI-only app on a core SDK: its `ui/` packages, plus `coreApiPaths`.
    *  Every matching write costs an AI call, before the TDD judge. */
   drivingAdapterGlobs?: readonly string[]
+  /** UI source files `presetReviewRoutes` routes to
+   *  design-conformance-reviewer, beside the visual resources: Compose
+   *  screens, e.g. `['**\/composeApp/src/*Main/**', '**\/src/*Main/**\/ui/**']`.
+   *  Read only by `presetReviewRoutes`, so routing a screen to design
+   *  review does not also hold it to the thin-adapter rules. Unset, the
+   *  route takes `drivingAdapterGlobs`; with neither, it covers resources
+   *  only and `probity-scope-report` warns. When both are set, it replaces
+   *  `drivingAdapterGlobs` in the design route rather than adding to it.
+   *  `[]` says the project has no UI source: the route stays on the
+   *  resources, with no warning. No default. */
+  designReviewGlobs?: readonly string[]
   /** Fields whose comparison to a domain value in a driving adapter is
    *  a domain decision (e.g. `['role', 'status']`): net-new
    *  `role == Role.ADMIN`, `when (viewer.role)` or `status is
@@ -239,6 +256,12 @@ export type KmpPresetOptions = {
    *  judge — how a boundary event is recorded in this codebase
    *  (default: a :foundation `Logger.event` or port-tap convention). */
   conventionHint?: string
+  /** Start every judge that applies to a write at once, when the first
+   *  of them is reached, instead of one after another (issue #265). The
+   *  verdict is the same; the wait is about the slowest judge's.
+   *  `{ limit }` caps how many run at once. Default off; see
+   *  docs/options.md for what to measure before turning it on. */
+  concurrentJudges?: ConcurrentJudgesOption
 }
 
 /**
@@ -315,6 +338,7 @@ export function kmpRuleEntries(root: string, options: KmpPresetOptions = {}): Ru
       ? { paths: options.coreApiPaths, format: KOTLIN_API_DUMP, root }
       : undefined,
     instructions: (defaults) => defaults + KOTLIN_DRIVING_ADAPTER_ADDENDUM,
+    skipMechanicalKotlinEdits: true,
   })
 
   const tddSplit = splitReviewedGlobs(options.tddExemptions ?? [])
@@ -435,18 +459,23 @@ export function kmpRuleEntries(root: string, options: KmpPresetOptions = {}): Ru
       // Telemetry-only additions (a complete logger.event/breadcrumb
       // line) pass deterministically — instrumentation demanded by the
       // adapter-observability rule must not be judged as unasserted
-      // behavior by the TDD gate.
+      // behavior by the TDD gate. So does a write that cannot add
+      // behaviour: comments or whitespace only, or imports no code
+      // refers to. It sits inside the marker wrappers, which must see a
+      // marker change first.
       rules: [
         withCharacterizationTest(
           withMutationProbe(
             withTelemetryFastPath(
-              withKotlinFastPath(
-                withExtractionUnderGreen(enforceKotlinTdd(), {
-                  ...kotlinGreenRunOptions(),
-                  unresolvedReferences: kotlinUnresolvedReferences,
-                  productionPattern: KOTLIN_PRODUCTION_SOURCE_PATTERN,
-                  testPattern: KOTLIN_TEST_SOURCE_PATTERN,
-                }),
+              withMechanicalEditFastPath(
+                withKotlinFastPath(
+                  withExtractionUnderGreen(enforceKotlinTdd(), {
+                    ...kotlinGreenRunOptions(),
+                    unresolvedReferences: kotlinUnresolvedReferences,
+                    productionPattern: KOTLIN_PRODUCTION_SOURCE_PATTERN,
+                    testPattern: KOTLIN_TEST_SOURCE_PATTERN,
+                  }),
+                ),
               ),
             ),
           ),
@@ -457,33 +486,42 @@ export function kmpRuleEntries(root: string, options: KmpPresetOptions = {}): Ru
 
     // Boundaries: ports-and-adapters. The Dependency Rule judgments
     // the import screen can't make — thin adapters, vendor types in
-    // port signatures, glossary-conflicting names.
+    // port signatures, glossary-conflicting names. A write that changes
+    // only comments or whitespace passes unjudged; any import change
+    // is judged, since imports are what this judge decides on.
     {
       files: coreGlobs,
       rules: [
-        enforcePortsBoundary({
-          instructions: (defaults) => defaults + KOTLIN_BOUNDARY_ADDENDUM,
-          glossaryPath: glossary,
-        }),
+        withMechanicalEditFastPath(
+          enforcePortsBoundary({
+            instructions: (defaults) => defaults + KOTLIN_BOUNDARY_ADDENDUM,
+            glossaryPath: glossary,
+          }),
+          { judgeImportChanges: true },
+        ),
       ],
     },
 
     // Adapters must be thin, but not blind: a new adapter path doing
     // external I/O carries boundary observability (structured event,
     // port tap, or span). Delta-based — legacy uninstrumented paths
-    // migrate incrementally.
+    // migrate incrementally. A write that changes no code (comments,
+    // whitespace, imports no code refers to) passes unjudged, as in
+    // the TDD block.
     {
-      files: ['**/src/*Main/kotlin/**/adapter/**'],
+      files: KMP_ADAPTER_GLOBS,
       rules: [
         withTelemetryFastPath(
-          enforceAdapterObservability({
-            conventionHint:
-              options.conventionHint ??
-              'This codebase uses structured Logger.event(tag, event, ' +
-              'level, fields) from :foundation (one greppable line: ' +
-              'event=<name> k=v), and/or a recording port-tap decorator ' +
-              'wired at the Koin composition root.',
-          }),
+          withMechanicalEditFastPath(
+            enforceAdapterObservability({
+              conventionHint:
+                options.conventionHint ??
+                'This codebase uses structured Logger.event(tag, event, ' +
+                'level, fields) from :foundation (one greppable line: ' +
+                'event=<name> k=v), and/or a recording port-tap decorator ' +
+                'wired at the Koin composition root.',
+            }),
+          ),
         ),
       ],
     },
@@ -510,10 +548,16 @@ export function kmpRuleEntries(root: string, options: KmpPresetOptions = {}): Ru
       // glossary has real coverage, not on day one. The fast-path
       // wrapper keeps a single-@Test write that only reuses existing
       // DSL vocabulary free of AI calls (Markdown specs always go to
-      // the validator).
+      // the validator). The outer wrapper passes a write that changes no
+      // wording (a Gherkin tag, comment or blank line, a Kotlin
+      // comment); neither can deny, and the outer one names the
+      // narrower fact in the trace. Scenario fidelity, below, still
+      // judges a `@wip` removal.
       rules: [
-        withAcceptanceLanguageFastPath(
-          enforceAcceptanceLanguage({ glossaryPath: glossary, specsDir }),
+        withNoWordingChangeFastPath(
+          withAcceptanceLanguageFastPath(
+            enforceAcceptanceLanguage({ glossaryPath: glossary, specsDir }),
+          ),
         ),
       ],
     },
@@ -602,8 +646,8 @@ export function kmpRuleEntries(root: string, options: KmpPresetOptions = {}): Ru
     requireGreenTestRun({ command: GRADLE_TEST_COMMAND }),
   ]
 
-  return withJudgeTasks(compactingPreset(withShellWriteScreen(withExcludeGlobs(tagReviewedBlock(entries, tddFiles, tddSplit), excludeGlobs), {
+  return concurrentJudgePreset(withJudgeTasks(compactingPreset(withShellWriteScreen(withExcludeGlobs(tagReviewedBlock(entries, tddFiles, tddSplit), excludeGlobs), {
     root,
     enabled: options.shellWriteScreen,
-  }), options))
+  }), options)), root, options.concurrentJudges)
 }

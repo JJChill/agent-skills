@@ -69,6 +69,7 @@ Before proposing a change, search the [skill-change rejection ledger](evals/skil
 - Keep changes focused and minimal
 - Preserve the existing structure and tone
 - Test that YAML frontmatter remains valid after edits
+- After editing a skill's `## Always-On Rules` section, run `node scripts/generate-agents-template.js` and commit the regenerated `hooks/probity/AGENTS.template.md` ([skill anatomy](docs/skill-anatomy.md))
 
 If a skill or description change is rejected based on eval results, add one row to the ledger with the date, affected skill, concise attempted change, before-to-after rank-1 score, and rejected PR link and outcome. Land that ledger-only update separately on the default branch; do not leave it only on the rejected proposal branch, where closing or force-pushing the proposal could discard the record.
 
@@ -92,7 +93,7 @@ We don't accept translations of the documentation (README, `docs/`) or of skills
 
 The session-start script (`hooks/session-start.sh`) injects the `using-agent-skills` meta-skill when wired into a host's `SessionStart` hook. The Claude Code plugin does not register it — Claude Code routes skills natively, and always-on injection would create two routers for the same task (see [docs/getting-started.md](docs/getting-started.md)); the script remains for hosts without native skill routing. A regression test at `hooks/session-start-test.sh` validates the script's JSON payload — both when `jq` is available and when it isn't.
 
-The one hook this fork's plugin does register is `hooks/probity-notice.sh` (via `hooks/hooks.json`): on `SessionStart` it warns when a repository below the project has a `probity.config.*` but the project root has none (Probity then enforces nothing), and prints nothing otherwise. Its regression test is `bash hooks/probity-notice-test.sh`.
+This fork's plugin registers two hooks (via `hooks/hooks.json`). `hooks/probity-notice.sh`, on `SessionStart`, warns when a repository below the project has a `probity.config.*` but the project root has none (Probity then enforces nothing). When the root has one (with `.git` or `.claude` beside it, so a template config does not count), it states the shell-write rule in one short notice instead, unless the config's text holds `shellWriteScreen: false` and does not name `withShellWriteScreen`; with no config anywhere it prints nothing. Its regression test is `bash hooks/probity-notice-test.sh`. `hooks/skill-load-record.sh`, on `PostToolUse` for the Skill tool and on `UserPromptSubmit`, appends each skill load to a local file and prints nothing ([SKILL-LOAD-RECORD.md](hooks/SKILL-LOAD-RECORD.md)). Its regression test is `bash hooks/skill-load-record-test.sh`. `hooks/probity-session-record.mjs`, on `PostToolUse`, `PostToolUseFailure` and `UserPromptSubmit`, writes a substitute session transcript for Probity when the session's own transcript is missing, as in a claude.ai cloud project thread ([PROBITY-SESSION-RECORD.md](hooks/PROBITY-SESSION-RECORD.md)). Its regression test is `node --test hooks/probity-session-record.test.mjs`.
 
 Run it before opening any PR that touches:
 

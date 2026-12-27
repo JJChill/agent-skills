@@ -14,16 +14,18 @@
  * package.json next to gradlew is fine).
  */
 import { splitReviewedGlobs, tagReviewedBlock, type ReviewedExemption, type ReviewedGlobs } from '../rules/review-obligations.js'
-import { join } from 'node:path'
+import { join, relative, sep } from 'node:path'
 
 import { forbidContentPattern, type RuleEntry } from '@nizos/probity'
 
 import { enforceKotlinTdd } from '../internal/kotlin-tdd.js'
+import { KOTLIN_ADAPTER_GLOBS } from './default-globs.js'
 import { withExtractionUnderGreen } from '../rules/gates.js'
 
 import {
   enforceAcceptanceLanguage,
   withAcceptanceLanguageFastPath,
+  withNoWordingChangeFastPath,
 } from '../rules/acceptance-language.js'
 import {
   enforceCharacterizationResolution,
@@ -44,6 +46,7 @@ import {
   requireGreenTestRun,
   withCharacterizationTest,
   withKotlinFastPath,
+  withMechanicalEditFastPath,
   withMutationProbe,
   withTelemetryFastPath,
   KOTLIN_FIXED_WAIT_PATTERNS,
@@ -57,6 +60,7 @@ import type { Globs } from '../rules/scoping.js'
 import { withExcludeGlobs } from '../rules/scoping.js'
 import { withShellWriteScreen } from '../rules/shell-writes.js'
 import { withJudgeTasks } from '../rules/judge-task.js'
+import { concurrentJudgePreset, type ConcurrentJudgesOption } from '../rules/concurrent-judges.js'
 import { type CompactJudgeFilesOptions, compactingPreset } from '../rules/compact-judge-files.js'
 import { drivingAdapterBlock } from './driving-adapter.js'
 import { testIsolationBlock } from './test-isolation.js'
@@ -103,11 +107,24 @@ export type KotlinPresetOptions = {
    *  excluded, so whether a ViewModel is an adapter or a presenter in
    *  the core is decided by which of the two scopes its package
    *  matches. Starting points:
-   *  - UI in this repo: `['**\/composeApp/src/**', '**\/src/*Main/**\/ui/**', '!**\/*Preview*.kt']`
+   *  - UI in this repo: `['**\/composeApp/src/**', '**\/src/*Main/**\/ui/**', '!**\/*Preview*.kt', '!**\/*.xml']`
+   *    (the XML exclusion keeps resource and manifest files, which hold
+   *    no code, away from the judge)
    *  - a CLI module: `['cli/src/main/**\/commands/**']`
    *  - a UI-only app on a core SDK: its `ui/` packages, plus `coreApiPaths`.
    *  Every matching write costs an AI call, before the TDD judge. */
   drivingAdapterGlobs?: readonly string[]
+  /** UI source files `presetReviewRoutes` routes to
+   *  design-conformance-reviewer, beside the visual resources: Compose
+   *  screens, e.g. `['**\/src/main/**\/ui/**']`. Read only by
+   *  `presetReviewRoutes`, so routing a screen to design review does not
+   *  also hold it to the thin-adapter rules. Unset, the route takes
+   *  `drivingAdapterGlobs`; with neither, it covers resources only and
+   *  `probity-scope-report` warns. When both are set, it replaces
+   *  `drivingAdapterGlobs` in the design route rather than adding to it.
+   *  `[]` says the project has no UI source: the route stays on the
+   *  resources, with no warning. No default. */
+  designReviewGlobs?: readonly string[]
   /** Fields whose comparison to a domain value in a driving adapter is
    *  a domain decision (e.g. `['role', 'status']`): net-new
    *  `role == Role.ADMIN`, `when (viewer.role)` or `status is
@@ -169,6 +186,12 @@ export type KotlinPresetOptions = {
    *  (issue #168). Rules still see the whole file. Default on:
    *  `{ minBytes: 8000, contextLines: 20 }`; `false` sends whole files. */
   compactJudgeFiles?: false | CompactJudgeFilesOptions
+  /** Start every judge that applies to a write at once, when the first
+   *  of them is reached, instead of one after another (issue #265). The
+   *  verdict is the same; the wait is about the slowest judge's.
+   *  `{ limit }` caps how many run at once. Default off; see
+   *  docs/options.md for what to measure before turning it on. */
+  concurrentJudges?: ConcurrentJudgesOption
 }
 
 /**
@@ -207,11 +230,7 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
     '**/src/sharedTest/**',
   ], { requireInclude: true })
   const tddGlobs = tddSplit.globs as unknown as Globs
-  const adapterGlobs: Globs = options.adapterGlobs ?? [
-    '**/src/main/**/adapter/**',
-    '**/src/main/**/adapters/**',
-    '**/src/main/**/data/**',
-  ]
+  const adapterGlobs: Globs = options.adapterGlobs ?? KOTLIN_ADAPTER_GLOBS
   const excludeGlobs = options.excludeGlobs ?? ['spikes/**', '**/build/**']
   const vendorAdapter = vendorAdapterBlock(options.vendorAdapterGlobs)
   const harnessExclusions = (options.harnessGlobs ?? []).map((glob) => (glob.startsWith('!') ? glob : `!${glob}`))
@@ -231,6 +250,7 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
       ? { paths: options.coreApiPaths, format: KOTLIN_API_DUMP, root }
       : undefined,
     instructions: (defaults) => defaults + KOTLIN_DRIVING_ADAPTER_ADDENDUM,
+    skipMechanicalKotlinEdits: true,
   })
 
   const tddFiles = [tddGlobs[0], ...tddGlobs.slice(1), ...harnessExclusions, ...vendorAdapterExclusions(options.vendorAdapterGlobs)] as Globs
@@ -278,7 +298,9 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
     // that specs, tests, or code still use blocks the glossary edit
     // with the list of users.
     {
-      files: ['docs/GLOSSARY.md'],
+      // A custom glossaryPath moves the block with it, anchored at
+      // root as the KMP preset does (issue #252).
+      files: [relative(root, glossary).split(sep).join('/')],
       rules: [surfaceGlossaryTermBreakage({ searchRoots: [root] })],
     },
 
@@ -315,18 +337,23 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
     {
       files: tddFiles,
       // Telemetry-only additions pass deterministically — see the
-      // KMP preset's note on the TDD/observability tension.
+      // KMP preset's note on the TDD/observability tension. So does a
+      // write that cannot add behaviour (comments or whitespace only,
+      // or imports no code refers to), inside the marker wrappers,
+      // which must see a marker change first.
       rules: [
         withCharacterizationTest(
           withMutationProbe(
             withTelemetryFastPath(
-              withKotlinFastPath(
-                withExtractionUnderGreen(enforceKotlinTdd(), {
-                  ...kotlinGreenRunOptions(options.commitCommand ?? GRADLE_TEST_COMMAND),
-                  unresolvedReferences: kotlinUnresolvedReferences,
-                  productionPattern: KOTLIN_PRODUCTION_SOURCE_PATTERN,
-                  testPattern: KOTLIN_TEST_SOURCE_PATTERN,
-                }),
+              withMechanicalEditFastPath(
+                withKotlinFastPath(
+                  withExtractionUnderGreen(enforceKotlinTdd(), {
+                    ...kotlinGreenRunOptions(options.commitCommand ?? GRADLE_TEST_COMMAND),
+                    unresolvedReferences: kotlinUnresolvedReferences,
+                    productionPattern: KOTLIN_PRODUCTION_SOURCE_PATTERN,
+                    testPattern: KOTLIN_TEST_SOURCE_PATTERN,
+                  }),
+                ),
               ),
             ),
           ),
@@ -337,26 +364,35 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
 
     // Boundaries: ports-and-adapters. The Dependency Rule judgments
     // the import screen can't make — thin adapters, vendor types in
-    // port signatures, glossary-conflicting names.
+    // port signatures, glossary-conflicting names. A write that changes
+    // only comments or whitespace passes unjudged; any import change
+    // is judged, since imports are what this judge decides on.
     {
       files: coreGlobs,
       rules: [
-        enforcePortsBoundary({
-          instructions: (defaults) => defaults + KOTLIN_BOUNDARY_ADDENDUM,
-          glossaryPath: glossary,
-        }),
+        withMechanicalEditFastPath(
+          enforcePortsBoundary({
+            instructions: (defaults) => defaults + KOTLIN_BOUNDARY_ADDENDUM,
+            glossaryPath: glossary,
+          }),
+          { judgeImportChanges: true },
+        ),
       ],
     },
 
     // Adapters must be thin, but not blind: a new adapter path doing
     // external I/O carries boundary observability (structured event,
     // port tap, or span). Point the globs at your adapter/data
-    // packages. Delta-based — legacy paths migrate incrementally.
+    // packages. Delta-based — legacy paths migrate incrementally. A
+    // write that changes no code (comments, whitespace, imports no code
+    // refers to) passes unjudged, as in the TDD block.
     {
       files: adapterGlobs,
       rules: [
         withTelemetryFastPath(
-          enforceAdapterObservability({ conventionHint: options.conventionHint }),
+          withMechanicalEditFastPath(
+            enforceAdapterObservability({ conventionHint: options.conventionHint }),
+          ),
         ),
       ],
     },
@@ -365,12 +401,16 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
     // layer only. Point at wherever your executable specifications
     // live (e.g. an acceptance package under androidTest, or Gherkin
     // features); protocol drivers and test infrastructure must NOT
-    // match.
+    // match. A write that changes no wording (a Gherkin tag, comment or
+    // blank line, a Kotlin comment) passes unjudged; neither wrapper can
+    // deny, and the outer one names the narrower fact in the trace.
     {
       files: acceptanceLanguageGlobs,
       rules: [
-        withAcceptanceLanguageFastPath(
-          enforceAcceptanceLanguage({ glossaryPath: glossary, specsDir: join(root, 'docs/specs') }),
+        withNoWordingChangeFastPath(
+          withAcceptanceLanguageFastPath(
+            enforceAcceptanceLanguage({ glossaryPath: glossary, specsDir: join(root, 'docs/specs') }),
+          ),
         ),
       ],
     },
@@ -400,8 +440,8 @@ export function kotlinRuleEntries(root: string, options: KotlinPresetOptions = {
     requireGreenTestRun({ command: options.commitCommand ?? GRADLE_TEST_COMMAND }),
   ]
 
-  return withJudgeTasks(compactingPreset(withShellWriteScreen(withExcludeGlobs(tagReviewedBlock(entries, tddFiles, tddSplit), excludeGlobs), {
+  return concurrentJudgePreset(withJudgeTasks(compactingPreset(withShellWriteScreen(withExcludeGlobs(tagReviewedBlock(entries, tddFiles, tddSplit), excludeGlobs), {
     root,
     enabled: options.shellWriteScreen,
-  }), options))
+  }), options)), root, options.concurrentJudges)
 }

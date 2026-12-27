@@ -4,6 +4,23 @@ This is the agent-skills project — a collection of production-grade engineerin
 
 > **Scope:** This file configures agents working on this repository itself, not other projects. Don't copy it into another project or a global agent configuration; the reusable assets are the skills in `skills/`.
 
+## Where this repo sits
+
+This repo is one project in the owner's private workspace repository ("the workspace" below). The code, skills, Probity package, CI and code-level issues stay here. The workspace holds the project's card (`projects/agent-skills/PROJECT.md`), its run log, a map of this repo (`projects/agent-skills/references/map.md`) and the owner's decisions about direction.
+
+- **When a session here ends**, update the card's "Next step" and "Last session" lines and append one line to its `log.md` (format in the workspace's `_core/run-log.md`), on a workspace branch if it is checked out. If it isn't, say so in the final report.
+- **Boundary: public.** This repo is public, so nothing from the workspace comes in: no names of consuming projects (refer to "a consuming project"), no data, transcripts, judge logs or workspace notes. Findings flow the other way, as issues here.
+- **No personal information.** No names of people the work is for (say "the owner"), email addresses, paths from a real machine (write `/Users/me/…` or `~/…`), device names, or links to private repositories, issues or project threads (the opaque `Claude-Session:` trailer is fine). This covers files, commit messages, branch names, issues, pull requests and comments, so leave any "Requested by" line out of pull request descriptions here. `scripts/validate-neutral-names.js` checks tracked files in CI; nothing checks the rest, so read issue and pull request text for these before posting it. Commits use a GitHub `noreply` address.
+- **Sessions opened on the workspace** may work here through a clone at `projects/agent-skills/repo/` (its `scripts/repos.sh clone`). The clone's edits and commands are judged by this repo's own Probity config (below), once its root `npm ci` has run.
+
+## Probity on this repo
+
+`probity.config.ts` at the root runs the published `@jjchill/probity-rules` (pinned in the root `package.json`, not the checkout, so a half-finished rule never judges the writes that finish it). It enforces TDD on the JS/TS source and tests under `hooks/probity/` (rules, presets, internal, scripts, `index.ts`), `hooks/*.mjs` and `scripts/**/*.js`, with a model call per judged write; no mocks of this repo's own modules; and a green root `npm test` before any commit that stages code there. Skills, agents, references, docs, evals and shell scripts are not judged: CI's validators, evals and hook tests are their gate.
+
+- Setup: `npm ci` at the root and `npm --prefix hooks/probity ci`. Until the root install runs, Probity denies every call in the repo.
+- After a probity-rules release, bump the root dependency to it in its own PR.
+- After changing the config's globs, run `npx probity-scope-report --config probity.config.ts --strict`.
+
 ## Project Structure
 
 ```
@@ -57,6 +74,7 @@ PRs target `main` on [`JJChill/agent-skills`](https://github.com/JJChill/agent-s
 
 - Before opening a PR, search this repository's open PRs and issues for work that touches the same files or rules. If any overlaps, coordinate (build on it, align your rules with it, or rebase after it merges) instead of opening a conflicting PR.
 - Prefer small, focused PRs over large refactors of widely shared files (for example, files under `scripts/`), which are more likely to collide with in-flight work.
+- Every merge into `main` that changes anything outside `docs/` and root-level Markdown carries a review record: `Reviewed-by-agent: code-reviewer (ran, N findings[, M fixed])` or `(skipped: <reason>)` in the last paragraph of the merge message, with any `Co-Authored-By:` or `Claude-Session:` lines in that same block (no blank line between). Each finding left unfixed (N − M, FYI notes left out of N) also needs a `Review-finding: <agent> <severity> deferred #<issue>` or `Review-finding: <agent> <severity> rejected: <reason>` line in that block ([dispositions](hooks/probity/docs/options.md#severities-and-dispositions)). The `Review record` workflow checks each push to `main` (settings in the `review` export of `probity.config.ts`, which also gates an agent's `git merge` into `main`). GitHub's merge button writes no record, so merge from a terminal with `git merge --no-ff -m`, or through the REST API with the record in `commit_message`.
 
 ## Boundaries
 

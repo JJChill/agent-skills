@@ -1,22 +1,406 @@
 # Changelog
 
-## Unreleased
+## 0.4.85
 
-**A protected branch can fast-forward to its own upstream** ([#227](https://github.com/JJChill/agent-skills/issues/227)). In timesheet-tracker, several sessions share one main checkout that nobody pulls, and it fell 383 commits behind `origin/main`. `requireReviewRecord` denied `git merge --ff-only origin/main` on `main` ("a fast-forward merge creates no commit to hold the record"), although every incoming commit had landed upstream through a recorded merge. That left `git pull`, which the gate doesn't see, as the only way to catch up.
+**A protected branch can fast-forward to its own upstream** ([#227](https://github.com/JJChill/agent-skills/issues/227)). In a consuming project, several sessions share one main checkout that nobody pulls, and it fell hundreds of commits behind `origin/main`. `requireReviewRecord` denied `git merge --ff-only origin/main` on `main` ("a fast-forward merge creates no commit to hold the record"), although every incoming commit had landed upstream through a recorded merge. That left `git pull`, which the gate doesn't see, as the only way to catch up.
 
 - **Now:** `git merge --ff-only` to the branch's own remote-tracking upstream passes when the branch is on the upstream's first-parent line and every incoming first-parent commit that touches `enforceForPaths` is a merge commit carrying a valid record. Name the upstream as `origin/main`, `@{u}`, `main@{u}`, or leave it out. git resolves a branch-prefixed `@{u}`, so `MAIN@{u}` doesn't pass as `main@{u}`. It works after `cd`, with `git -C`, after `git switch main`, and in a worktree.
 - **Still denied:** `--ff-only` of any other branch; an upstream that is a local branch (remote `.`); an upstream with an incoming commit that has no valid record, or a record on a plain (non-merge) commit; an upstream whose first-parent line doesn't reach the branch; a merge sharing its command with anything but `cd` or a branch switch, since a `git fetch` or `git update-ref` there could move the upstream first; a merge whose words, redirects or heredoc hold a `$(…)` or backtick substitution, which the shell runs before git; and steps joined by anything but `&&` (`git switch main; git merge …`), since a failed step would leave the merge running on another branch. Run `git fetch` separately, then the merge.
 - **Known limits:** squash-merge projects (records on single-parent commits, `--all-first-parent` in CI) get no exemption, and a range holding an unrecorded enforced-path merge from before the project adopted records is denied for good. Both fail closed.
 - **Migration:** none. Custom `ReviewRecordGit` adapters get the exemption by implementing the optional `upstreamRef`, `fullRefName`, `firstParentCommits` and `resolveCommit`; without them, fast-forwards stay denied.
 
+## 0.4.84
+
+**The session record stands in for a transcript only in a cloud session** ([#342](https://github.com/JJChill/agent-skills/issues/342)). Since 0.4.78 `probity-claude` reads the plugin's session record when the payload's transcript is missing. The judged agent can write that file, so a made-up green run in it could pass the commit gate.
+
+- **Before:** the record was read whenever the transcript was missing, on any machine and under Kiro, whatever its owner or mode.
+- **Now:** it is read only when `CLAUDE_CODE_REMOTE` is `true`, which Claude Code sets in cloud sessions, and never under Kiro. It must be a regular file with mode `0600` and one link, owned by the user the hook runs as. Otherwise a missing transcript is an empty history, so the commit gate asks for a test run.
+- **Still open:** in a cloud session an agent with a free-form shell can append to its own record, as it can to a local transcript.
+- **Migration:** none for Claude Code. If you run `probity-claude` in a container of your own that has no transcript, set the variable on the wrapper itself, after the `cd`: `cd "$CLAUDE_PROJECT_DIR" && CLAUDE_CODE_REMOTE=true ./node_modules/.bin/probity-claude`.
+
+## 0.4.83
+
+**The merge gate lets a call for help through** ([#380](https://github.com/JJChill/agent-skills/issues/380)). `requireReviewRecord` judged `glab mr merge --help` as a merge.
+
+- **Before:** `glab mr merge --help` was denied with "no -m/--message given", and `gh pr merge --help` with "no --body or --body-file given".
+- **Now:** `glab mr merge`, `glab mr accept` and `gh pr merge` pass when the whole command is a help call: `--help` or `-h` last, after at most one plain id or branch. `cd <dir> &&` before it, and `2>&1` and a pipe into `head`, `tail`, `cat` or `grep` after it, are allowed, with an unquoted directory and plain or single-quoted arguments. Any other shape, a help call chained with other commands included, is judged as before, because `-m --help` and `--help --help=false` both merge. The merge-train option the issue also asks for is not in this release.
+- **Migration:** none.
+
+## 0.4.82
+
+**The GitHub CI template's `review-record` job no longer skips a push** ([#353](https://github.com/JJChill/agent-skills/issues/353)). The job was in a concurrency group. GitHub keeps one pending run per group and cancels the older one, even with `cancel-in-progress: false`, so with three pushes in quick succession the second push's merges were never checked.
+
+- **Before:** `ci/github-actions.yml` gave the job `concurrency: { group: probity-review-record-…, cancel-in-progress: false }`.
+- **Now:** the job is in no group, and its runs can overlap. They are read-only and independent. The GitLab template never had the problem.
+- **Migration:** if you copied the template, delete the `concurrency:` block from the `review-record` job in your workflow. Check that the workflow itself has no `concurrency:` group shared by pushes to the default branch.
+
+## 0.4.81
+
+**`probity-judge-report` reads every file in a folder on a network mount.** It skips a file it has already read by its device and inode. Node gives those as Numbers, and a mount such as an rclone share reports inodes above 2^53, where many files round to the same Number. All but the first file in such a folder were counted under `repeatedFiles` and left out.
+
+- **Before:** on a mount, a folder of per-session decision logs gave the counts of one file, with the rest under `repeatedFiles`.
+- **Now:** device and inode are compared as BigInt, so each file is read once and only a real second path to the same file counts as repeated.
+- **Migration:** none.
+
+**A lighter disposition check: `requireFindingDispositions: 'unfixed'`.** `true` asks for severity tallies on every reviewer line with findings as well as a `Review-finding:` line for each finding not fixed. `'unfixed'` asks only for the lines, so a record says what happened to each finding left unfixed (deferred to an issue, or rejected with a reason) without classing every finding. The gate and `probity-review-record` both read it; the deny shows only the `Review-finding:` template. Without tallies every finding counts, FYI notes included, so leave them out of the count or tally them. Any other value of the option is now refused when the config loads, rather than read as `true`.
+
+- **Migration:** none. `true` and `false` behave as before. To turn it on, set `record: { requireFindingDispositions: 'unfixed' }` in the `review` export, and start a CI `--range` at the commit that turns it on.
+
+## 0.4.80
+
+**An empty glob option switches its rules off** ([#354](https://github.com/JJChill/agent-skills/issues/354)). Every preset appends its `excludeGlobs` negations to each block's `files`, and Probity reads a list of negations alone as `**` minus them.
+
+- **Before:** `coreGlobs: []` put core purity (and the boundary judge's model call) on every file; `specGlobs: []` put the Language Test on every file.
+- **Now:** a block whose `files` is empty is dropped, so its rules are off, as `drivingAdapterGlobs: []` already did. (With `excludeGlobs: []` too, the empty block used to reach Probity's loader, which made it `[undefined]` and blocked every write.) This covers the Kotlin and KMP presets as well.
+- **Migration:** none. A config that set a glob option to `[]` to turn it off now gets that. `coreGlobs` and `specGlobs` are typed as non-empty lists, so a type-checked config writes `[] as never`.
+
+**The JS preset's commit gate can skip commits of other files** (`commitEnforceForPaths`). With it set, a commit needs a green run only when it stages a file whose repo-relative path matches; unset, every commit needs one, as before. A command the gate can't read is gated anyway.
+
+- **Migration:** none.
+
+**A test that can't run as root says so** ([#330](https://github.com/JJChill/agent-skills/issues/330)). The `probity-claude` test for an edit check that cannot run needs a read-only directory, which root ignores; it is skipped as root (a cloud container) instead of failing there. CI still runs it.
+
+## 0.4.79
+
+**The commit gate says when it couldn't read a commit's files** ([#345](https://github.com/JJChill/agent-skills/issues/345)). With `enforceForPaths`, a commit command the gate can't read (a `||`, a backtick, a second repository, a message file written in the same call) enforces the gate, as before. Its deny was the same "Run the test suite" reason a code commit gets, so an agent ran a whole suite to get a docs-only commit through.
+
+- **Before:** "Run the test suite after the last change before committing…"
+- **Now:** "Couldn't tell which files this commit records (<why>), so the test suite is required. If the commit holds no code the suite covers, commit with a flat command in its own call (`git add <paths> && git commit -m "…"`…)". A readable commit of scoped code keeps the old reason.
+- **Also:** `git switch -c <name>` and `git checkout -b <name>` with nothing else no longer count as changing the tree, so creating the branch in the commit command keeps a wide pathspec (`git add docs`) readable. A start point or another flag still counts.
+- **Migration:** none.
+
+## 0.4.78
+
+**The history rules work in a claude.ai cloud project thread** ([#338](https://github.com/JJChill/agent-skills/issues/338)). A cloud project thread keeps the session transcript in the host, so the `transcript_path` Probity is given names a file that is never in the container. Every history rule saw an empty session: the green-test commit gate denied every commit, even right after a green run, and the TDD judge saw no failing test.
+
+- **Before:** with the transcript missing, the rules got no history.
+- **Now:** the agent-skills plugin (0.6.33) records each tool call, failed call and prompt, in the transcript's own format, to `<$CLAUDE_CONFIG_DIR or ~/.claude>/probity/session-record/<session_id>.jsonl` (a sub-agent to `<session_id>.agent-<agent_id>.jsonl`; `PROBITY_SESSION_RECORD_DIR` moves it), but only while the payload's transcript is missing. `probity-claude` reads that record when the transcript is missing. A commit still needs a green matching run after the last change, and a failed run recorded after a green one still counts as red. Where a transcript exists nothing changes. See [hooks/PROBITY-SESSION-RECORD.md](../PROBITY-SESSION-RECORD.md).
+- **Migration:** move the project to 0.4.78 and update the plugin to 0.6.33 (in claude.ai, "Check for updates" on the marketplace; a thread started before that keeps the old plugin). Without the plugin's record the rules behave as before.
+
+## 0.4.77
+
+**`claudeJudge` can sign in with a judge-only credential**. A Claude Code cloud project thread keeps its sign-in in the host, so the `claude` the judge starts there is not signed in, and every judged write was denied.
+
+- **Before:** the judge's Claude Code had only the session's environment to sign in with.
+- **Now:** when `PROBITY_JUDGE_OAUTH_TOKEN` or `PROBITY_JUDGE_API_KEY` is set, the judge's Claude Code gets it as `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`, and the `PROBITY_JUDGE_*` name is left out of its environment. With neither set, nothing changes. See [docs/options.md](docs/options.md#claudejudgeoptions).
+- **Migration:** none. To judge in a cloud project thread, add one of the variables to the cloud environment (a token from `claude setup-token`, or a Claude API key).
+
+**The acceptance-language fast paths screen joined, plural and camel-case implementation words** ([#297](https://github.com/JJChill/agent-skills/issues/297)). Before passing a write without the judge, the single-`@Test` Kotlin fast path and the no-wording-change pass check the text the write adds for implementation words. The check matched whole words only, so `@api_v2`, `@apiV2`, `@APIs`, `@headers`, `@clickable` and `@mocked` went through unjudged, as did `@REST`, `@db`, `@grpc` and `@webhook`, which were not on the list.
+
+- **Before:** a regular expression matched each listed word between word boundaries, where `_` and a following letter count as part of the word.
+- **Now:** the screen reads words as runs of ASCII letters, so any other character ends one: `_`, `-`, digits and non-ASCII letters (`api|V|2`, `用户通过|api|查询订单`). It also cuts at case changes (`HTTP|Server`), reads adjacent parts joined (`gRPC` in `gRPCClient`, `WebHook` in `WebHookHandler`), and reads a run of capitals as two listed words (`RESTAPI`, `DBURL`). A word matches a listed word exactly or as its English plural (`apis`, `queues`). The stems `click`, `mock`, `queue` and `server` also match as the start of a word (`clickable`, `mockito`, `queued`, `serverless`), as do `http`, `json`, `xml`, `html`, `sql`, `grpc`, `graphql`, `webhook`, `websocket`, `xpath` and `url` (`httpclient`, `urlencoded`); `sql` and `click` also match as the end (`mysql`, `onclick`). `restore`, `interest`, `capital`, `apiary` and `observer` still pass. `rest` counts only where it names the protocol: in capitals (`REST`, `RESTful`), inside an identifier (`restApi`), touching a digit or `_` (`rest2`, `rest_api`), joined by `-`, `.`, `/` or `:` to a letter or digit (`@rest/endpoint`, `rest:smoke`), or after `@` anywhere in the text (`@rest`, `// @rest`). "The rest of the order" and "the balance rests" pass. The list gains `rest`, `db`, `grpc`, `graphql`, `webhook`, `websocket`, `html`, `ui` and `gui`. Case does not matter. A hit only sends the write to the judge, as before.
+- **Migration:** none needed. Expect more judged writes where tests use these words, some of which passed before: `@ui` driver tags and `ui` identifiers (`acceptance/ui/`, `ShelfUiState`); plurals of words already listed (`headers`, `buttons`, `servers`); `click` and `mock` words such as `clicks`, `clickthrough` and `mockup`; and `dB`, which reads as `db`; `rest` in hyphen and slash compounds ("rest-day rota", "work/rest balance") and in capitals ("REST DAYS"); and `servery`, which the stem `server` catches. `namesMechanism` and `mechanismWordIn` are exported from `rules/acceptance-language` for tests and measurement, not as a supported interface.
+
+**`kiroJudge` refuses what another process plants in its directory** ([#307](https://github.com/JJChill/agent-skills/issues/307)). A process running as you, such as a background job an agent with a free-form shell started, can write in `<tmpdir>/probity-kiro-judge`. A symlink it planted at the agent file's scratch name had the judge agent's JSON written over the file it pointed at, and left the agent file a symlink to it; with a well-timed write it could change the judge's prompt. A named pipe at the agent file or at `judge-chain.json` made the call wait for ever.
+
+- **Before:** the agent file was written to `<file>.<pid>`, following a symlink there, and renamed into place; `judge-chain.json` was written the same way. An existing agent file was reused when its text matched, read through any symlink or named pipe. The directories were made `0700` but not checked. `judge-chain.json` was read whole, through a symlink or a named pipe, and any value in it was taken.
+- **Now:** both files are written through a scratch file with a random name, created only if nothing is there and never through a symlink, and only a scratch file this call created is removed on failure. The working directory, `.kiro` and `.kiro/agents` must each be a real directory you own that no one else can write, with the decision log's checks and words. The agent file is used only when it is a plain file of yours with one link and no group or other permission bits, holding exactly the judge agent's text, read without following a symlink or waiting on a named pipe; anything else there is replaced and checked again, and a directory there makes the judge unavailable (`agent file: not a regular file`). The check covers the agent file only: other files in the judge's `.kiro` folder are not examined. A directory or agent file that fails makes the Kiro judge unavailable for that call, with a reason such as `judge directory: writable by others`, so a `judgeChain` moves to the next judge. `judge-chain.json` is documented as advisory: it is read only when it is a regular file of at most 64 KB, not through a symlink or a named pipe, and only entries with a finite number no later than now plus `skipUnavailableMs` are kept. It is read and written only when its directory passes the same check as the judge's directory, so a symlink planted at `<tmpdir>/probity-kiro-judge` can't have it written into another directory. Only the state file's own directory and the judge directory's own levels are checked, not the directories above them, so `stateFile` and `cwd` belong under a directory the agent cannot write. The bound applies only to the read that decides which judge to ask; a write keeps every entry it does not change, so chains with different `skipUnavailableMs` sharing the file keep each other's entries. On Windows the directories are only made, and the agent file is checked for its type and text. [docs/options.md](docs/options.md#kirojudgeoptions) says what is refused.
+- **Migration:** none for most setups. An agent file an older release wrote (mode `0644`) is rewritten once. A `probity-kiro-judge` directory, or a `cwd` you chose, that is group-writable or a symlink makes the Kiro judge unavailable: run `chmod 700` on it, or point `cwd` at the real directory. A reason ending `owner` means another user made that directory, which can happen in a shared `/tmp`: set `TMPDIR` to a directory of yours, or set both `cwd` and the chain's `stateFile`. A file system that does not keep Unix mode bits (FAT, exFAT, some network shares) usually fails these checks, so the Kiro judge is unavailable when `cwd` is on one. A `stateFile` in a directory others can write, such as `/tmp` itself, is no longer read or written; move it to a directory of yours.
+
+**The Kiro shim reads the judges' status file through its own descriptor** ([#316](https://github.com/JJChill/agent-skills/issues/316)). The run step made the status file with `mkstemp`, closed it, and opened the path again after Probity ended. On a machine with an on-access file scanner, a large file renamed onto that path held the `open()` for as long as the scan took, up to about 5.4 s in one measurement, and the step's 0.5 s timer cannot cut an `open()` short.
+
+- **Before:** the events were read by opening `$PROBITY_JUDGE_STATUS` again, so a file renamed over it was opened and read, and a symlink or named pipe swapped in read as no events. A `SIGTERM` to the run step left the status file behind and Probity running.
+- **Now:** the run step keeps the descriptor `mkstemp` returned and reads the events through it, from the start, at most 1 MiB within 0.5 s. The shim opens nothing put at the path, so the verdict is not held by a scan of it. Probity's own append to the status path is unchanged: it still opens the path by name. Events Probity wrote before such a swap are reported; events written after it went to the new file and are lost. Probity still gets the path and appends through it; it inherits no descriptor of the file, as before. The file at the path is removed on every exit, and `SIGTERM`, `SIGINT` or `SIGHUP` to the run step now stops Probity and removes the file too. `read_events(path)` still reads by path for callers that have only a path. The timeout reason now shows no text of a judge's name: `kiro` as `kiro`, `claude` and any `claude:<model>` as `claude`, and any other name as `unknown`, since anything able to write the status file chooses it. A model's name is no longer shown.
+- **Migration:** `/probity-update` refreshes the vendored shim.
+
+**The Kiro shim's transcript temp file can no longer stall the hook or overwrite another file** ([#306](https://github.com/JJChill/agent-skills/issues/306)). The shim made a temp file with `mktemp` and then wrote the transcript to it through a shell redirect, which opens the name again. A process running as the same user that swapped a named pipe in at that name between the two stalled the hook before Probity started, with no deadline, until kiro-cli 3.x let the call through at 60 s. A symlink swapped in had its target overwritten with the transcript.
+
+- **Before:** `mktemp` in `$TMPDIR`, then `python3 kiro-transcript-to-claude.py … >"$TRANSCRIPT_TMP"`, with no time limit; the clean-up was `rm -f` on that path, and a `SIGTERM` to the shim left the file behind and was not a block (bash died of the signal).
+- **Now:** the shim makes a private directory with `mktemp -d` (mode 0700), and the helper creates `transcript.jsonl` in it itself, through the directory's descriptor opened without following a symlink, with `O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK`, and writes through that descriptor. Anything already at the name, a directory that is a symlink, a file or open to others, a name or directory replaced while the transcript was written, or a write that fails once the file exists, blocks the call with a reason that names neither the call's input nor a path. A change to the file's contents after the write is not detected. The step runs in a child that the shim stops 10 s after the hook's start, which blocks the call; a signal to the step stops the child too. Probity's own 55 s deadline is counted from the same start, so the hook still ends inside kiro-cli's 60 s. The session file is opened without blocking and used only when it is a regular file, as the old `[ -f ]` check did; a session line over 16 MiB, or one the transducer can't read (nested too deeply, or a field of an unexpected type), is skipped as malformed and the lines around it are kept. The transcript is not cut: it holds the whole transduced session, as before, and a long session is handled as before (with `probity-claude`, Probity is given the newest 32 MiB of whole lines; with the bare `probity` bin, a transcript over 100 MiB is refused with the "start a new session" block). The 10 s deadline is what bounds the step: it took about 2.2 s on a 50 MB session on a loaded machine, so a session over roughly 200 MB can pass it, which blocks the call. No session file, or one that can't be opened or is not a regular file, still gives no transcript, as before. Probity then judges without history: the commit green-gate and the characterization check block, the extraction check falls back to the TDD judge, and the TDD judge is asked without the session, so its refactor-phase check cannot fire. Any other exit of the step blocks, including a signal's, an older helper's and a `python3` that can't be run, with a reason that says which (`/probity-update` only for the older helper). A write error other than a full volume (`ENOSPC`, `EDQUOT`, `EFBIG`) is named in the reason, which says to retry rather than to free space. The clean-up removes the transcript only if it is still the file the step created, and the directory only if it is empty, and never follows a symlink at the directory's name. `SIGTERM`, `SIGINT` and `SIGHUP` to the shim now block the call (exit 2) and run the clean-up, which ignores those signals so that one arriving during it can't change the exit. A block at this step gets a decision line with `by` `probity-kiro:transcript`. [docs/kiro-setup.md](../../docs/kiro-setup.md#the-session-transcript) says what the step refuses.
+- **Migration:** `/probity-update` refreshes the vendored shim. The shim needs the new `probity-kiro-translate.py` and `kiro-transcript-to-claude.py` beside it: with an older `probity-kiro-translate.py` every call is blocked, and each such call also leaves its temp directory, and with an older transducer calls are judged without a transcript.
+
+**`kiroJudge` takes a `now` clock** ([#308](https://github.com/JJChill/agent-skills/issues/308)). The time left before `PROBITY_HOOK_DEADLINE_MS` is read from it, so a test can give a fixed clock and expect an exact run timeout.
+
+- **Before:** the time left was read from `Date.now()` only.
+- **Now:** `kiroJudge({ now })` reads it from `now()`, epoch milliseconds. Without it, `Date.now` is used as before. It is a function parameter only: nothing in the environment sets it.
+- **Migration:** none.
+
+**Two hook calls making the path-hash key at the same moment both keep their paths** ([#267](https://github.com/JJChill/agent-skills/issues/267)). With `PROBITY_DECISION_LOG_PATHS=hash`, the first hook call makes the key: it writes the key under a private name, links it into place, and removes the private name. Between the last two steps the key has two links, and the decision log reads no file with two links.
+
+- **Before:** a second hook call that read the key in that moment was refused it and wrote its line without paths (`missing: ["paths"]`). It could happen once, to one line, the first time the key was made.
+- **Now:** a writer that finds a key linked within the last two seconds with two links waits for the other writer to finish, 100 ms at most, and then hashes with that key. The wait is in the log writer, a process of its own, so no hook call takes longer. A key that a stopped writer left with two links is still refused at once, and `--check` still names the leftover file to remove.
+- **Migration:** none.
+
+**The Kiro shim's log can no longer hold back a verdict or be written through another file** ([#268](https://github.com/JJChill/agent-skills/issues/268)). The shim writes its log line after Probity's deadline has ended, and kiro-cli 3.x lets a call through once its hook has run 60 s. An agent with a free-form shell runs as the same user as the shim, so one `mkfifo` at the log path made the write wait for a reader for ever and turned a deny into an allow. A hard link at the log path had the record, which names the call's file, appended to the linked file. A log directory replaced by a symlink or a file dropped the record without a word.
+
+- **Before:** the log was opened with `O_NOFOLLOW` only, in a directory checked for being a real directory you own; rotation read the size through a symlink; a log that couldn't be written was skipped silently. The judges' status file was read with a plain `open`, so a named pipe there blocked the same way. `kiroJudge` created `<tmpdir>/probity-kiro-judge` with the umask's mode.
+- **Now:** the log directory must be a real directory you own that no group or other user can write, so `/tmp` itself (world-writable, sticky) is refused; the file is reached through that directory's descriptor and opened with `O_NONBLOCK`, and written only when it is a regular file of yours with one link. The write stops after 0.5 s whatever holds it. Rotation renames only a log that passes the same checks, and a rename replaces whatever is at `.1` without opening it; a rename that fails, as onto a directory at `.1`, is reported and the record is still appended. A dropped record is reported on stderr on every call, with the log's path and the reason and never the call's input: the shim used to discard the run step's stderr and now discards only Probity's, so on a block Kiro shows the notice to the model with the reason. The notice is one non-blocking write to the descriptor, so a stderr pipe that is full or has no reader loses the notice and holds back nothing. The status file is read only when it is a regular file, without waiting on a named pipe, and at most 1 MB of it within 0.5 s, so a large file renamed over it while Probity runs can't hold back the verdict either. `kiroJudge` and `judgeChain` create their directories with mode 0700. [docs/kiro-setup.md](../../docs/kiro-setup.md#the-shims-old-log) lists what the log refuses and tells projects to deny the log directory in the shell rules of any agent with a free-form shell.
+- **Migration:** `/probity-update` refreshes the vendored shim. A `PROBITY_KIRO_LOG` directly in `/tmp`, or in a group-writable directory, now drops every record and says so: move the log or run `chmod 700` on the directory. The default `<tmpdir>/probity-kiro-judge/shim-log.jsonl` is no longer written at all (see "The Kiro shim joins the decision log" below), so the shim never changes that folder. A directory you chose through `PROBITY_KIRO_LOG` is never changed.
+
+**The Kotlin, KMP and Swift design routes can take UI source without the thin-adapter rules** ([#287](https://github.com/JJChill/agent-skills/issues/287)). These presets have no default `drivingAdapterGlobs`, so with a template's options the design route of `presetReviewRoutes` fired only on visual resources (layouts, drawables, asset catalogues), and a change to a Compose or SwiftUI screen was not routed to `design-conformance-reviewer`. Setting `drivingAdapterGlobs` fixed the routing but also put those screens under the thin-adapter judge, an AI call per write.
+
+- **Before:** the design route took `drivingAdapterGlobs` plus the resources, and nothing said that a route of resources alone would miss every screen.
+- **Now:** the three presets' options take `designReviewGlobs`, read only by `presetReviewRoutes`: when set, the design route takes it in place of `drivingAdapterGlobs`. It has no default, since a screen folder guessed wrong would only hide the gap. `probity-scope-report` warns (exit 1 under `--strict`) when a `review` export has one of these presets' design routes made of resources only, and names `designReviewGlobs`; `resourceOnlyDesignPreset` (from `presets/review-routes`) makes the same check. The three templates have a commented `designReviewGlobs` line, and hooks/PROBITY.md, the README and [docs/options.md](docs/options.md#preset-review-routes) say to set it.
+- **Migration:** none for routing: a config without `designReviewGlobs` routes as before. `probity-scope-report --strict` now exits 1 for a Kotlin, KMP or Swift config whose options set neither `designReviewGlobs` nor `drivingAdapterGlobs`, the shipped templates included until it is set. Set `designReviewGlobs` to the UI source folders, or `designReviewGlobs: []` if the project has no UI source.
+
+**The JS preset routes the observability reviewer** ([#287](https://github.com/JJChill/agent-skills/issues/287)). `presetReviewRoutes('js')` returned only the design route, because the JS preset had no option naming its adapters, though its template describes a `src/core` and `src/adapters` layout.
+
+- **Before:** no JS change was routed to `observability-coverage-auditor` by the helper.
+- **Now:** `JsPresetOptions` takes `adapterGlobs`, default `src/adapters/**`, and `presetReviewRoutes('js')` routes `observability-coverage-auditor` on it, with no skip policy, as the other presets' observability routes have. Only the helper reads it: the JS preset still wires no adapter-observability rule. Nothing else in the JS preset named an adapters folder to reuse.
+- **Migration:** a JS project whose `review` export uses `presetReviewRoutes('js', …)` and has files under `src/adapters/` now needs `observability-coverage-auditor` in the record of a merge that changes them, listed as ran or as skipped with any reason, at the merge gate and in `probity-review-record --routed-range`. Set `adapterGlobs` to the project's adapter folders, or to `[]` to keep the old routes.
+
+**`/probity-update` proposes the review-routing migrations** ([#287](https://github.com/JJChill/agent-skills/issues/287)). A project set up before the review routing work keeps its old `review` export, and the command proposed only the record gate and a `review` export built with `presetReviewRoutes`.
+
+- **Before:** nothing offered the preset routes to a config that had its own, the skip policy on an existing design route, `code-reviewer` in `always`, or `--routed-range` in CI.
+- **Now:** all three copies of the command check for each of these and for the two new options above, and propose each edit on its own, applying none without the user's yes. For `designReviewGlobs` it asks the user where the screens live instead of guessing.
+- **Migration:** none.
+
+**Review config text that would break `probity-review-route`'s output is refused** ([#287](https://github.com/JJChill/agent-skills/issues/287)). The text output is one `agent|why` line per agent, so a `|`, a line break or another control character in a route's reason printed a corrupt line.
+
+- **Before:** any text was accepted in a route's `why` and `agent`, in `always` and `fallback`, and in an obligation's `check`.
+- **Now:** `validateReviewConfig` refuses a `|`, a control character (C0, DEL and C1, so tab, the line breaks, escape and U+0085) or U+2028/U+2029 in a route's `agent` and in an `always` or `fallback` agent, with a message naming the route or agent, raised when `requireReviewRecord` is built and when either CLI loads the config (exit 2): such a name can never match a record. A route's `why` and an obligation's `check` are display text: `probity-review-route` refuses them in its text output only (exit 2, naming the route or obligation), and `review-config` exports `textOutputProblems`, which makes that check. Obligation ids and `reviewWith` were already limited to kebab-case names.
+- **Migration:** a config with one of these characters in an agent name no longer loads; rename the agent. One with them in a `why` or a `check` still loads, and the merge gate, `probity-review-record` and `probity-review-route --format json` work as before; `probity-review-route`'s text output refuses it until the text is fixed (replace the `|` with a comma, or join the lines).
+
+**`probity-review-report` shows skips and their commonest reasons per reviewer** ([#287](https://github.com/JJChill/agent-skills/issues/287)). How often a reviewer is skipped, and why, is the signal that surfaced #264, and the report gave only the skip count.
+
+- **Before:** the reviewer table had `runs` and `skipped`, with no reasons.
+- **Now:** a table "Skips by reviewer, as listed in the records" gives each reviewer's listings as ran and as skipped, its three commonest skip reasons with their counts, and a count of its other skips. Reasons are grouped by exact text after trimming, collapsing runs of whitespace and lower-casing, and cut to 40 characters in the table, where a control character prints as `�`. `--json` has the same as `skipReasons`, with reasons not cut. A record does not say who was routed for its merge, so these are listings, not routed counts; the report says so, and that routed counts would need each merge's diff routed against the config in force then ([docs/options.md](docs/options.md#review-report-probity-review-report)).
+- **Migration:** none. JSON readers see one new top-level field; `version` stays 1.
+
+**The review record lists a session's own review as a skip** ([#275](https://github.com/JJChill/agent-skills/issues/275)). In the behavioural eval for code-review-and-quality, a session that reviewed a change itself closed with `Reviewed-by-agent: code-reviewer (ran, 2 findings)` in 2 of 4 runs, with no Agent or Task call in the trace. Step 6 gave a form for a reviewer that ran and one for a skip, and none for the session's own review, and the gate can't tell the two apart.
+
+- **Now:** code-review-and-quality Step 6 says `ran` means the reviewer ran as a separate agent (a subagent started for the review, or another session given that persona's file or a brief that asks for its review). A session that reviewed the change itself writes `Reviewed-by-agent: code-reviewer (skipped: no separate reviewer ran; this session reviewed it, see above)` and says in the message body, above the trailers, what its review covered and found. The AGENTS.md template line for the review record adds that sentence, and `/review` and `/ship` say the same.
+- **Migration:** none. The record grammar, the gate and `probity-review-record` are unchanged. A project whose `review` export puts `code-reviewer` in `always` will see more records with it skipped, which records what actually happened. A route with `skip: 'never'`, a route whose skip keys don't fit, such as the templates' design route, or a `Review-obligation:` still needs a reviewer that ran. Run `/probity-update` to refresh the agent-skills block in `AGENTS.md`.
+
+
+**The judge report counts denials per week, judged writes, repeats and the next write after a denial** ([#267](https://github.com/JJChill/agent-skills/issues/267)). The report gave judge time and denies per rule over the whole period, so it could not say whether a rule's denials fell after a change, how often a judged write was denied, whether the agent hit the same denial again, or what it did next.
+
+- **Before:** denies per rule for the period, and per week only for rules that ask no judge.
+- **Now:** four sections at the end of the report, each with its own `--json` key, and each left out of the text when it has nothing to show:
+  - `denialWeeks`: per ISO week and task, the hook calls that rule denied, split into no judge, policy, infra and rule error. It comes from debug entries and decision lines alike.
+  - `judgedWrites`: writes for which a rule asked a judge, by write tool and by shell command, how many were denied and the deny rate, overall and per task. A call a Kiro shim line decided is counted apart, never as denied.
+  - `repeatDenials`: per task, denials that repeat an earlier one with the same reason hash for the same harness, session and agent, and how many sessions had one.
+  - `nextWrites`: per task, what the next write to a denied file did in the same session and tree, by any agent: allowed by a write tool or a shell command, denied by the same rule or another, another decision, or no later write in the period.
+  - The last three need sessions and files, so they come from decision lines only, and the report says so when debug entries were read. They print counts and checked names only. [docs/options.md](docs/options.md#denials-repeats-and-next-writes) defines each column and says how the weekly table differs from the task and week tables.
+  - With `PROBITY_DECISION_LOG_PATHS=hash`, the marker `(outside)` is now written as it is, not hashed, so the report can tell a path outside every tree from a file.
+- **Migration:** none. The existing figures and their order are unchanged, and the JSON gains four keys. A report of a debug log alone gains one header line, saying the last three sections come from decision lines only, and the weekly denials section.
+
+**The judge report reads the decision log** ([#267](https://github.com/JJChill/agent-skills/issues/267)). `probity-judge-report` read only Probity's debug log, which holds the code being written, so most projects keep it off and the report had nothing to read. The decision log is on by default, holds no code, and covers Claude Code and Kiro, but nothing read it.
+
+- **Before:** the report took exactly one debug log. A second path and a folder were refused, and a FIFO given as the path made the report wait for ever.
+- **Now:**
+  - `npx probity-judge-report` with no path reads this repository's decision log where the hook writes it, from the same `PROBITY_DECISION_LOG`, `HOME` and `XDG_STATE_HOME` the hook has. When the log is off, refused or not there yet, it says so in one line and exits 1.
+  - It takes several paths, files or folders. A folder means every `*.jsonl` directly in it, in name order. Errors files, members that are not regular files and members that cannot be opened are skipped and counted, never opened through a link and never waited on. A file reached twice is read once. A FIFO, socket or device given directly fails at once with `not a regular file`.
+  - A file may hold debug entries, decision lines or both. The wrapper's line and the Kiro shim's line for one hook call share an `id` and count as one call, and duplicates are dropped and counted. The wrapper's line gives the rules and judge times; a `probity-kiro:timeout`, `:error` or `:run` line that says `timeout` or `error` gives the decision. A call belongs to the period of its wrapper line.
+  - New figures: what was read, by kind; hook calls by harness and by decision; duplicates; calls a shim line decided, in a table by step; calls blocked by a timeout or an error, beside the denies; and lines with no rules or cut short, after which the rule figures are a floor. `--json` has each as its own key.
+  - Every name from a decision line passes the same forms as before, and a harness only the hook's own form. A line over 4,095 bytes, or with a time not in the hook's form, is not read, and a duration over an hour counts as 0. Errors name an error code and at most a path you typed, made printable.
+  - Fix: two unknown note kinds on one rule counted two `(other)` skips for one pass, so a share could pass 100%. They now count one, from either log.
+  - [docs/options.md](docs/options.md#reading-the-decision-log) says how the figures from a decision line differ from a debug log's: whole milliseconds, a policy or infra split for the denying rule only, the wrapper's time, and the answer the host got.
+- **Migration:** none. A command that passed one debug log works as before. To compare a report from before this release with one from after: the text gains a `Read:` line, the JSON gains new keys, and an `(other)` note row can count lower, after the fix above. Reading a debug log and the decision log of the same period counts each hook call twice, and the report says so. Nothing ties a debug entry to its decision line, so they cannot be matched.
+
+**The Kiro shim joins the decision log** ([#267](https://github.com/JJChill/agent-skills/issues/267)). Under Kiro, `probity-claude` wrote a decision line for every call it saw, but some outcomes never reach it: the shim's own timeout, a call the shim cannot translate, an edit to a file that never appeared, Probity installed nowhere, and the bare `probity` bin. Those were recorded only in the shim's own log in the temp folder, which rolled over at 5 MB and went with a temp clean-up, or not at all.
+
+- **Before:** the shim wrote one line per judged call to `<tmpdir>/probity-kiro-judge/shim-log.jsonl` (`PROBITY_KIRO_LOG` moved it), with the reason text, the shim's stage timings and the judges' events. Its lines and the wrapper's had nothing in common to join them, and a sub-agent's calls carried the sub-agent's session only.
+- **Now:**
+  - The shim makes one hook id per call and exports it as `PROBITY_HOOK_ID`, and exports `PROBITY_HARNESS=kiro` unless the hook command sets it, so the wrapper's line and any line the shim writes carry the same `id` and harness.
+  - Under kiro-cli 3.x, `KIRO_SESSION_ID` (the root conversation) is the line's `session`, and the event's own session is `agent` when the two differ.
+  - The wrapper's line gains a `kiro` object, last in the line: `stages`, when each of the shim's steps before Probity ended, in whole milliseconds from the shim's start. It is the first thing dropped when a line is over the 4,096-byte cap.
+  - For the outcomes above, the shim writes the decision line itself through the new `kiro/probity-kiro-decision-log.py`, with a `by` of `probity-kiro:translate`, `edit-missing`, `no-probity`, `timeout`, `error`, `run` or `bare-probity`. The line holds no path and no reason text, only `reasonHash` and `reasonLen`. A timeout line also lists the judges' events under `kiro.judges`.
+  - The shim writes its line after the verdict, in a process it does not wait for that holds none of the hook's output; that process loads the module, builds the line and appends it, and the append gives up after 0.5 s. With the log off, the shim starts no line writer, except a background step on the not-installed path that finds the log off and exits. On a call that ends in a shim line, the line costs about 4 ms with the log on. The normal judged path changed by about 1 ms.
+  - `PROBITY_KIRO_LOG` is deprecated. Set to a path, the old line is still written there. Unset, the shim writes nothing to the temp folder any more. The shim's timeout message now ends with `Stage timings: the decision log's kiro.stages.` when the decision log is on and its module is beside the shim. Nothing reads the `kiro` key yet.
+  - [docs/options.md](docs/options.md#lines-the-kiro-shim-writes) has the `by` table, what a shim line holds and its limits.
+- **Migration:**
+  - Copy `node_modules/@jjchill/probity-rules/kiro/probity-kiro-decision-log.py` into `.kiro/hooks/` beside the other shim files, or run `/probity-update`, which now copies a file that is new in the package's `kiro/` folder too. Replace all the shim files together. Without the new file the shim works as before and writes no lines of its own.
+  - The shim's log in the temp folder is no longer written unless `PROBITY_KIRO_LOG` names a path. Anything that reads `shim-log.jsonl` needs the decision log instead.
+  - A `probity-kiro-judge` folder left in the temp folder is not touched. You can remove an old `shim-log.jsonl` in it by hand; `kiroJudge` still uses the folder for its own files.
+
+**`probity-claude` writes one decision line per hook call, on by default** ([#267](https://github.com/JJChill/agent-skills/issues/267)). Probity's debug log holds the code being written, so most projects keep it off, and nothing else recorded what each hook call decided, why and at what cost. A short line per call, outside the repository and with no code, lets denials and their causes be counted across sessions, worktrees and harnesses.
+
+- **Before:** nothing was recorded unless the debug log was on, and the debug log was written by Probity itself through any path it was given.
+- **Now:** `probity-claude` writes one JSON line per hook call to `${XDG_STATE_HOME:-~/.local/state}/probity/decisions/<repository key>/<UTC year-month>.jsonl`. Every worktree of a repository shares one key. A line holds the decision, `by` (the rule or the fixed step that decided), `class`, the rules that ran with their judge calls and times, the tool, the file relative to its tree, and the deny reason only as a hash and a length, unless `PROBITY_DECISION_LOG_REASONS` is set or the harness is `kiro`, where the first 500 characters are kept by default. It never holds tool input, file contents, the shell command, prompts or judge output. Names outside the judge report's forms become `(other)`, paths are cut at 256 code points, and a line is at most 4,096 bytes. A line the hook makes always keeps `decision`, `by`, `class` and `ms` when it is cut. A call from the Kiro shim is labelled `kiro`, from the `PROBITY_KIRO_HOOK_STARTED` value the shim exports, unless `PROBITY_HARNESS` says otherwise. The hook hands the line to `scripts/decision-log-writer.mjs` in a child process it does not wait for. The verdict is written first and never changed, and the hook's exit can then wait up to 250 ms for the line's module. The log adds 6 to 10 ms to a call. A line that cannot be written is dropped and noted in an errors file beside the log. `PROBITY_DECISION_LOG` moves the log or turns it off; a log named `errors.jsonl`, or with a name ending in `.errors.jsonl`, is refused, since those names are kept for the errors files. `PROBITY_DECISION_LOG_REASONS` keeps the start of each deny reason, `PROBITY_DECISION_LOG_PATHS=hash` writes paths as keyed hashes, and `node node_modules/@jjchill/probity-rules/scripts/decision-log-writer.mjs --check` says where the log goes and how to fix a log it cannot write. The parts are `scripts/decision-log.mjs` (the location and a safe appender), `rules/decision-line.ts` (the line builder) and `rules/trace-forms.ts` (the name forms and deny-reason checks it shares with `probity-judge-report`; the four rule files that defined them re-export them unchanged). On a host without user ids, such as Windows, no line is written. Nothing reads the log yet; `probity-judge-report` will in a later release. [docs/options.md](docs/options.md#decision-log) has the keys, the settings and the limits.
+- **Migration:** after upgrading, every hook call writes a line under `~/.local/state/probity/decisions/` unless the hook command sets `PROBITY_DECISION_LOG=off`. Run the `--check` command above once to see where the log goes. `/probity-update` runs it with the hook command's settings and reports what it printed. Under Kiro, a line now keeps the first 500 characters of a deny reason by default; set `PROBITY_DECISION_LOG_REASONS=0` on the hook commands to keep none.
+
+**`PROBITY_DEBUG` turns on the debug log without editing the Kiro shim** ([#300](https://github.com/JJChill/agent-skills/issues/300)). Under Kiro the only way to turn the debug log on was to add `--debug` to the copied `probity-kiro.sh`, which `/probity-update` replaces whenever the package's file changes, so it was told to put the edit back. The judge time report therefore covered Claude Code sessions only in most projects.
+
+- **Before:** the debug log was a `--debug <path>` flag on the hook command, and under Kiro a hand edit to the copied shim. Probity appended each entry itself, following a symlink or a hard link at the path, waiting for a reader on a named pipe, and creating a new file with mode `0644`.
+- **Now:** `probity-claude` also reads `PROBITY_DEBUG=<path>`. Under Kiro it goes in front of the shim's hook commands in the project's own agent file, and the shim passes it on; a relative path is kept in the project root. In Claude Code both work, and a non-empty flag wins. `probity-claude` now writes each entry itself: the file must be a regular file you own with one link, so a symlink, a hard link, a named pipe or a directory there is refused with one line on stderr and the verdict unchanged. A new file is created `0600`, and two sessions, or two harnesses, can append to one file without broken lines. An empty value means no log. A shim test, `kiro/probity-kiro-debug.test.py`, pins the variable and that no debug log is written by default. A line in the decision log from a Kiro session is labelled `kiro` by the wrapper itself, which knows a call from the shim by the `PROBITY_KIRO_HOOK_STARTED` value the shim exports, so the hook commands need no `PROBITY_HARNESS` ([docs/kiro-setup.md](../../docs/kiro-setup.md#the-debug-log)).
+- **Migration:** a debug log at a symlink, a hard link or a named pipe now gets no entries, with one line on stderr in Claude Code and nothing shown under Kiro: point the setting at a plain file. `/probity-update` no longer puts a `--debug` back into the refreshed shim. When the project's shim carries one, it proposes moving the path to `PROBITY_DEBUG` on the agent file's hook commands and replacing the shim with the package's, and applies neither without your yes.
+
+**The shell-write denial says what is left to redo** ([#266](https://github.com/JJChill/agent-skills/issues/266), seen in a consuming project). `forbidShellWritesToScopedFiles` denied 102 shell commands there in nine weeks with no downward trend. After 91 of them the agent's next relevant call was an Edit or Write call, so the message worked in the moment, but 17 of the commands also ran a build or test and several switched branch first, and the agent had to work out that none of that had run. 58 were inline python scripts, a few of which computed the new text.
+
+- **Before:** the reason named the files, listed the shell idioms that skip the content rules, and asked for the Edit or Write tool, plus the guessed-paths sentence for a script whose write target the text doesn't show.
+- **Now:** the reason also says that nothing in the command ran, so any other steps in it (a branch switch, a build, a test) still need running, without the write. When the command writes more than one covered file, it asks for one call per file. When an inline interpreter script writes the file, it says that a script that works out the new text can print it, or write it outside the covered paths, for the Edit or Write tool to put in. A single-file `sed -i` denial grows from 53 to 77 words. The AGENTS.md template line adds that a denied command runs none of its steps. Separately, the agent-skills plugin's SessionStart notice now states the rule at the start of each Claude Code context, after a compaction too, when the project has a config at its root ([docs/claude-code-hook.md](docs/claude-code-hook.md)); in that project 69 of 91 repeat denials came after a compaction.
+- **Migration:** none. Tooling that matches the deny reason exactly sees the new sentences; the first sentence still names the files.
+
+**`probity-judge-report` counts denies by rules that ask no judge** ([#266](https://github.com/JJChill/agent-skills/issues/266)). The report left out every rule that asked no judge and noted no skip, so the shell-write screen's denies were not in it, and a change to its wording or a notice could not be measured.
+
+- **Before:** such rules were summed in one line, "N evaluations of rules that asked no judge and noted no skip are left out".
+- **Now:** a table "Denies with no judge call, by rule" lists each rule outside the task table that denied at least once, with its evaluations, denies and denies per 1,000 hook calls (`noJudgeDenies` in `--json`), and the weekly table gains a `denies no judge` column with that table's denies per week (`weeks[].noJudgeDenies`). Rule names go through the same name check as tasks, and deny reasons are never printed. A judging task's deny with no judge call stays in the task table's `deny no judge` column and is not counted again ([docs/options.md](docs/options.md#judge-time-report-probity-judge-report)). The "left out" line now counts only rules in neither table.
+- **Migration:** none. Tooling that reads `otherEvaluations` sees it drop by the evaluations of rules that denied.
+
+**`probity-claude` blocks the call when Probity dies or runs long** ([#289](https://github.com/JJChill/agent-skills/issues/289)). Claude Code lets a call through when its hook exits with a status other than 0 or 2, or runs past the hook timeout. The wrapper forwarded Probity's exit status and waited for it without a limit, so a Probity child killed by a signal, a crash in a second tree, an error in the wrapper itself, or a judge that hung let the call through with no rule applied.
+
+- **Now:** when Probity in any tree ends without a verdict (a signal, or an exit status other than 0 or 2 without a deny), `probity-claude` prints a deny that names the tree, the signal or status and the end of Probity's stderr, with exit 0. An error inside the wrapper is denied the same way. The runs get a deadline of `PROBITY_CLAUDE_TIMEOUT_S` seconds (a plain number from 1 to 2,147,483; anything else means the default of 540) from when the wrapper started, or an earlier `PROBITY_HOOK_DEADLINE_MS` set by the host, which counts only as a plain integer later than the wrapper's start. Past it, the wrapper stops the processes in Probity's process group, and denies the call; a host deadline that has already passed when the runs would start denies the call without starting them. Probity's children see the deadline as `PROBITY_HOOK_DEADLINE_MS`. A deny printed before a non-zero exit is now forwarded with exit 0, so Claude Code reads it. When a rule writes to stdout around Probity's deny, the wrapper prints the deny alone and moves the rest to stderr, so it is no longer hidden from the host; any other response in such output is left unread, and of several denies the last one wins. A child that answered and exited keeps its verdict when a process it started still holds its pipe, and the wrapper stops the processes in Probity's process group after a second. The wrapper ending before it gave a verdict (status 13 for a config edit that never finishes loading, or an error thrown from a callback), or still waiting 3 seconds past the deadline, also denies the call. The config check's scratch copy is removed when the check ends, normally or with an error, on exit 13 and by the backstop; a copy left by a wrapper that was killed or signalled during the check is removed by the next wrapper that checks an edit to that config, and a file already named like the copy is never overwritten. A SIGTERM, SIGINT or SIGHUP to the wrapper stops every Probity process group still running before the wrapper ends with that signal, writing nothing to stdout.
+- **Kotlin parsing:** the single-test fast path parsed the file before and after the write about eight times in one hook call, so a 1 MiB test file the parser reads slowly (2.2 seconds a parse) held the write for about 19 seconds before the judge saw it. The Kotlin parser loader (`loadKotlinAstGrep` in `rules/kotlin-parser`) now returns the same tree for the same text, keeping the last 4, so that write and an ordinary one each parse a text at most once. Once a parse takes longer than 1 second, every later parse of a text not already parsed in that process (one hook call) is refused, and the write goes to the judge: a write to a test source set with the fast path's existing `kotlin-fast-path-unavailable` note, any other Kotlin write without a note. That slow write now reaches the judge in about 2.3 seconds. Fast parses get the same decisions as before. `guardKotlinParse` and `resetKotlinAstGrep` are exported for tests and long-lived processes.
+- **Migration:** a Probity crash, or a run over 540 seconds, now blocks the call where it used to pass. A project that sets a hook `timeout` should set `PROBITY_CLAUDE_TIMEOUT_S` at least 5 seconds below it; above 595 the wrapper warns on stderr. To also block when the hook command can't start or the wrapper is killed, add `"onFailure": "block"` to the hook entry in `.claude/settings.json` (Claude Code 2.1.295 or later; see [docs/claude-code-hook.md](docs/claude-code-hook.md)).
+
+**The Kotlin TDD rule skips the judge for writes that can't add behaviour** ([#265](https://github.com/JJChill/agent-skills/issues/265), seen in a consuming project). Over nine weeks there, the TDD judge passed 279 Kotlin edits that only changed comments or whitespace (about 0.7 hours of waiting) and up to 211 that only reordered imports or changed imports no code in the file used (about 0.5 hours). None of its 325 denials had either shape.
+
+- **Now:** the Kotlin and KMP presets wrap the TDD judge in `withMechanicalEditFastPath` (from `rules/kotlin`), inside the characterization and mutation-probe wrappers. A `.kt` or `.kts` write passes with a `mechanical-edit` trace note and no judge call when it leaves the file unchanged or changes only comments or whitespace. Two independent readings of the whole file before and after must agree on that: the tree-sitter Kotlin parse, and a small lexical scanner written from the Kotlin specification (`rules/kotlin-lexical`), so a bug in either alone sends the write to the judge. All code is compared, including what the grammar keeps out of its tree, such as the `?` of a nullable type, a semicolon and an unsigned literal's suffix. A line break inside a block comment doesn't count as one, as in Kotlin. Deletions, an import change other than those below, a new file, a file over 1 MiB, a file holding a lone carriage return, a raw string with a backslash before a quote or dollar sign, a multi-dollar string, source either reading can't follow, and any write that adds, removes or edits a `probity:` marker still go to the judge. Deletions stay with the judge because removing a line can regroup the code that is left, for example moving a call out from under a condition. The facts come from `kotlinEditFacts` in the new `rules/kotlin-edit-facts`, which other rules can use with their own conditions.
+- **Parsing guard:** every Kotlin parse in the package, the single-test fast path's included, now goes through `isSafeToParseKotlin` (in `rules/kotlin-parser`), and text it rejects goes to the judge without being parsed. It refuses any text holding more than 1,000 `${`, nested or side by side, because the grammar's scanner aborts the whole process past 1,024 open strings and its error recovery can leave strings open without nesting them; the count is the only bound that does not depend on how the grammar recovers from errors. Such a file goes to the judge and does not get the single-test fast path either. It also asks the lexical scanner and refuses any block comment left open, because unclosed comment openers make parsing take tens of seconds; closed comments, however many, are fine. Where the scanner can't follow a file, or a raw string holds a backslash before a quote or dollar sign, a `/*` count times length of at most 25 million decides instead, which keeps one parse near 0.2 seconds. The scanner reads character literals and regular strings as strictly as Kotlin does (one character or one Kotlin escape in a character literal; only Kotlin's escapes and no line break in a regular string; no empty backticked name) and gives up on anything else, because a literal it read more loosely than the grammar could hide code from it. The scanner also reads a first line starting with `#!` as a comment, as Kotlin does.
+- **Imports:** reordering imports, and adding or removing an explicit import whose name the file's code never uses, pass the same way. For an alias import, both the alias and the name it renames count, since Kotlin hides the renamed name from the file's star and default imports. An import of a name the code does use can change what it calls, because an explicit import outranks same-package, star and default imports. That kind of import, a star import, and an import of an operator or other convention name still go to the judge. Of the 582 import-only edits the judge passed in the consuming project, at most 211 take this path (51 removals or reorderings and 160 additions of a name no earlier edit had used). The other 371 stay with the judge: 369 added a name an earlier edit had already used, and 2 imported a convention name. None of the 211, and none of the 279 comment or whitespace edits, holds an alias import, a multi-dollar string, a raw string with a backslash or a lone carriage return, so the second reading and the new guards leave these figures as they were.
+- **Migration:** none. Configs built on the Kotlin or KMP preset get it on upgrade. A custom TDD chain can add it with `withMechanicalEditFastPath(rule)` inside `withMutationProbe`. Tooling that counts the TDD rule's deterministic passes by note should count `mechanical-edit` as well as `fast-path`.
+
+**The Language Test skips the judge for writes that change no wording** ([#265](https://github.com/JJChill/agent-skills/issues/265), seen in a consuming project). Over the same nine weeks, 552 of the 1,137 writes the acceptance-language judge passed changed no specification wording (about 1.8 hours of waiting): 464 Gherkin edits that only removed `@wip`, 54 other tag-only edits, 3 that changed only tag and comment lines, and 31 Kotlin acceptance tests that changed only comments. None of its 16 denials had these shapes.
+
+- **Now:** the Kotlin and KMP presets wrap the language judge in `withNoWordingChangeFastPath` (from `rules/acceptance-language`), outside the single-test fast path. A `.feature` write passes with a `no-wording-change` trace note and no judge call when its content lines (titles, steps, descriptions, table rows and the `# language:` header) are the same lines, byte for byte and in the same order, before and after, so only tag, comment and blank lines changed. Line kinds follow the reference Gherkin parser. A line that could be read two ways is content: a tag line with a trailing comment, a tag holding `@` or `#`, a line led by a space other than a space or tab. A feature file with a doc string anywhere, before or after the write, is always judged: inside one every line is wording, and telling where one starts means copying the parser's states. A `.kt` or `.kts` write passes when both readings of `kotlinEditFacts` agree it changes only comments or whitespace. An added tag or comment that names a mechanism (the fast path's screen: `api`, `button`, `server` and the like) is judged; the screen held back none of the 552. Code deletions, Markdown specs, a new file, a file over 1 MiB, a lone carriage return and any error in the check still go to the judge. The facts come from `gherkinEditFacts` in the new `rules/gherkin-edit-facts`. Scenario fidelity is unchanged and still judges a `@wip` removal, which puts a scenario against the tests that claim it.
+- **Migration:** none. Configs built on the Kotlin or KMP preset get it on upgrade. A custom chain can add it with `withNoWordingChangeFastPath(rule)` around the language rule; keep it off scenario fidelity. Tooling that counts the language rule's deterministic passes by note should count `no-wording-change` as well as `fast-path`.
+
+**The architecture judges skip writes that change no code** ([#265](https://github.com/JJChill/agent-skills/issues/265), seen in a consuming project). Over the same nine weeks, the thin-driving-adapter judge passed 65 Kotlin edits that changed only comments or whitespace and 174 that changed only imports, the ports-boundary judge 72 comment or whitespace edits, and the adapter-observability judge 5 comment or whitespace edits and 49 import-only ones. None of these rules' 24 denials had either shape.
+
+- **Now:** the Kotlin and KMP presets put `withMechanicalEditFastPath` in front of these three judges, so a `.kt` or `.kts` write that changes no code passes with the `mechanical-edit` trace note and no judge call. The thin-driving-adapter and adapter-observability judges skip what the TDD gate skips: an unchanged file, comments or whitespace only, or imports no code refers to. The ports-boundary judge decides on imports, so the wrapper takes a new option, `{ judgeImportChanges: true }`, and that judge skips comment and whitespace changes only; any import added, removed or reordered is judged (spacing inside a directive, or a comment after one, is not a change). Deletions, `probity:` marker changes, new or unreadable files and any error in the check still go to the judge. The discriminant screen and the telemetry fast path are unchanged. `drivingAdapterBlock` (in `presets/driving-adapter`) takes `skipMechanicalKotlinEdits`, which only the Kotlin presets set, so JS, TS and Swift writes are judged as before. Measured on the edit snippets the log holds, the pass would have skipped 182 thin-driving-adapter passes (about 0.4 hours), 18 ports-boundary passes and 49 adapter-observability passes (about 0.2 hours together), and none of the denials. The rest of the shapes above need the whole file, which the log does not hold. The documented starting glob for a KMP UI module now ends with `'!**/*.xml'`: the thin-driving-adapter judge was asked about 68 edits to resource and manifest files there.
+- **Migration:** the three rules' names in traces, deny text and `probity-scope-report` now contain `mechanicalEditFastPath(`, for example `mechanicalEditFastPath(enforcePortsBoundary)` and `telemetryFastPath(mechanicalEditFastPath(enforceAdapterObservability))`. Their judging task is the same. Tooling that matches these names exactly should match the innermost name (`taskOf` in `rules/judge-task`), and tooling that counts their deterministic passes by note should count `mechanical-edit`. A KMP project that copied the UI starting glob can add `'!**/*.xml'` to its `drivingAdapterGlobs`.
+
+**The Kotlin and KMP presets can start a write's judges together** ([#265](https://github.com/JJChill/agent-skills/issues/265), seen in a consuming project). Probity runs a config's rules one after another, so a write that several judges look at waits for each call in turn. Over the same nine weeks, 2,851 hook calls asked two or more judges about the same write, 17.2 hours of waiting.
+
+- **Now:** a new preset option, `concurrentJudges: true` (or `{ limit }`), starts every judged rule whose files scope matches a write when the engine reaches the first of them, and each waits for its own call when the engine reaches it, so the decision, its reason and the rule it names are those of the serial run. Deterministic screens before the first judge still run first. Once a result means the engine will stop, the calls for later rules are cancelled: `kiroJudge` kills the kiro-cli process group, `claudeJudge` with a model or an installed Claude Code aborts through the Agent SDK, and every call still running is cancelled when Probity exits. A cancelled call records no answer, and `judgeChain` writes its unavailable-judge state only once the engine reaches the rule that asked, so a call the serial run would not have made leaves none. The pass of a rule started early carries a `started-early` trace note whose `callMs` is that rule's own call time, from when the call began to when it ended (type `StartedEarlyNote`). A call the engine goes past, because its block did not match after all, is cancelled without cancelling the calls for later rules, frees its place under the limit at once, and drops the state it had queued. The judge-only agent file `kiroJudge` writes is now renamed into place, so another process's kiro-cli never reads it half written, and the scratch file is removed when the rename fails, as is the chain state file's. The wrapper is `concurrentJudges` in the new `rules/concurrent-judges`, for custom configs; a judge of its own can use `judgeCancelSignal` and `whenReached` from the new `rules/judge-call`. With judges started together the Kiro shim can see one judge asked twice before it answers; its deadline message now pairs each judge's asks and answers, so it still names the judge Probity was waiting on. Replayed with stand-in judges taking each logged call's time, the 2,851 hook calls wait 9.8 hours instead of 17.2, and 8.5 instead of 14.1 with the judge skips above; the replay can't show real kiro-cli or Claude Code processes slowing each other or reaching rate limits. `npm run eval` now also runs the workflow episode with the option on.
+- **Migration:** none. Nothing changes unless `concurrentJudges` is set. Before turning it on, compare judge durations and unavailable or rate-limited judge counts with it off and on ([docs/options.md](docs/options.md#judges-started-together-concurrentjudges)). With it on, a rule's trace `durationMs` is the time the engine waited for it, and a call started early can be listed in `agentCalls` under an earlier rule, so read per-rule judge time from the `started-early` note's `callMs` with it on and from `agentCalls` with it off.
+
+**The Kotlin single-test fast path says why it sent a write to the judge** ([#265](https://github.com/JJChill/agent-skills/issues/265), seen in a consuming project). Over the same nine weeks, 200 judged Kotlin writes that add exactly one test missed the single-test fast path (about 0.6 hours of waiting), and nothing in the trace said which of its checks turned each away.
+
+- **Now:** when `withKotlinFastPath` can read a test-source write but doesn't pass it, the judge's pass gains a `kotlin-fast-path-declined:<reason>` trace note after any notes it already had, naming the first check the write failed. The 16 reasons are exported as `KOTLIN_FAST_PATH_DECLINE_REASONS`, with the prefix as `KOTLIN_FAST_PATH_DECLINED_NOTE`, from `rules/kotlin`, and listed in [docs/presets/kotlin.md](docs/presets/kotlin.md#the-kotlin-tdd-gate). A deny is returned as the judge wrote it. One of them, `new-class-placement-ambiguous`, marks a whole new test class added directly above an existing class: the fast path reads that insertion as starting inside the new class's header and sends it to the judge, where the same class at the end of the file passes. Which writes pass, go to the judge or are denied is unchanged, and no file is parsed more often.
+- **Migration:** none. Tooling that matches note kinds exactly sees a new kind on judged TDD passes.
+
+**`probity-judge-report` says where a project's judge time goes** ([#265](https://github.com/JJChill/agent-skills/issues/265), seen in a consuming project). The judge skips, `concurrentJudges` and the fast-path decline note above were sized by a one-off reading of one project's debug log, and a project had no way to measure them on its own.
+
+- **Now:** `npx probity-judge-report <debug.jsonl> [--since <date>] [--until <date>] [--json]` reads Probity's `--debug` log line by line and prints judge calls and hours per judging task, with each evaluation in one column (skipped, not decided, judged pass, deny with no judge, policy deny, infrastructure deny); passes per note kind, as a share of the writes the rule decided; writes per fast-path decline reason; the serial and together waits of hook calls with two or more judged tasks; each judge's calls, times, unavailability, fallbacks and deadline cuts; and judge hours per ISO week. It prints only counts, durations, dates, this package's note kinds and decline reasons, and task names and judge labels of one word, never source, paths, prompts or judge reasons ([docs/options.md](docs/options.md#judge-time-report-probity-judge-report)). Verdicts from `kiroJudge` and `claudeJudge` now carry `meta.task` (the judging task of the rule that asked) and `meta.judge` in the debug log, and `meta.concurrent: true` when the call ran inside `concurrentJudges` (`inConcurrentJudges` in `rules/judge-call` tells a judge of a project's own), so the report reads each call's task wherever Probity listed it, including with `concurrentJudges` on, and knows which hook calls ran together from the calls themselves or a `started-early` note. With the option on and only a judge that sets no `meta`, a hook call in which no rule started early passes reads as serial. A call naming no task, from an older log or from another judge, belongs to the rule it is listed under, and a hook call that ran together with such calls is counted in a line, since their time sits under the rule that waited. A call naming a second question its rule asks (`extractionUnderGreen`, listed with its rule's task in `SECOND_QUESTION_TASKS` from `rules/gates`) makes that rule judged, so a TDD write the extraction check decided is a judged pass or a policy deny of the TDD task, with the extraction judge's time in its own row; in the figures for hook calls with several judged tasks, it counts with the TDD task. `isUnjudgedDeny` (from `rules/gates`) tells a deny the judge never judged from a policy deny, and `judgeReport` (from `rules/judge-report`) builds the summary.
+- **Left out:** the report does not classify a judged write by what it changed (comments only, imports only, deletions only, one added test), which would find new skip candidates; that needs the whole file before the write and a Kotlin lexer.
+- **Migration:** none. A log written before verdicts named their task is read where its calls are listed, and the report counts the hook calls in it that ran together.
+
+**The config templates turn on the review record gate** ([#264](https://github.com/JJChill/agent-skills/issues/264), seen in a consuming project). The templates routed reviewers but enforced nothing at merge time, so a new project had to find and wire `requireReviewRecord` itself before any merge was checked.
+
+- **Now:** each template (`probity.config.ts`, `.kotlin.ts`, `.kmp.ts`, `.swift.ts`) lists `requireReviewRecord(review)` after its preset's rules, and its `review` export sets `record: { enforceForPaths: NOT_DOCS }`, where `NOT_DOCS` matches every file except Markdown, plain text and files under `docs/`. An agent's merge into `main` or `master` that changes such a file needs a `Reviewed-by-agent:` record naming every routed reviewer: `code-reviewer` always, plus the design and observability reviewers where the preset's routes fire. A documentation-only merge needs none. The template comment says how to keep the record without the routed check (`requireRoutedAgents: false`), turn the gate off, or protect another branch.
+- **Migration:** none. Templates are copied once, so existing projects are unaffected. To adopt it, add `requireReviewRecord(review)` to the rules and `record: { enforceForPaths: … }` to the `review` export, as the templates do.
+
+**Default review routes from the preset's options** ([#264](https://github.com/JJChill/agent-skills/issues/264), seen in a consuming project). There `design-conformance-reviewer` ran 0 times across 157 merges that touched UI sources, and `observability-coverage-auditor` appears in no record: no route asked for either. The shipped templates exported no `review` at all, so a new project was never asked for any reviewer but the one in its own fallback.
+
+- **Now:** `presetReviewRoutes(preset, options)` (from `@jjchill/probity-rules`) returns review routes from the same options the preset takes, for `'js'`, `'kotlin'`, `'kmp'` or `'swift'`. It routes `agent-skills:design-conformance-reviewer` to the UI (`drivingAdapterGlobs` plus the platform's visual resources: for JS `src/ui/**` and `src/components/**` unless `drivingAdapterGlobs` is set, plus stylesheets and images and fonts under `src/assets`; Android `res/` layouts, drawables, colours, dimensions, styles and themes; Compose Multiplatform drawables and fonts; asset catalogues, storyboards and XIBs outside Xcode's `Preview Content`), skippable only as `no-visual-change` or `no-design-source`. It routes `agent-skills:observability-coverage-auditor` to the adapter globs the preset holds to boundary observability plus `vendorAdapterGlobs`; the JS preset has no adapter option, so it gets no such route. It never routes `code-reviewer`. `reviewConfig` adds nothing by itself. Each template now has an `OPTIONS` object shared by the preset and `export const review = reviewConfig({ routes: [...presetReviewRoutes('<preset>', OPTIONS)], always: ['agent-skills:code-reviewer'] })`. `code-reviewer` is in `always`, not `fallback`, because `fallback` runs only when no route fired anywhere in the merge, so a merge that touched one UI or adapter file would lose it. `probity-review-route` reads the export. The routed reviewers are enforced by the merge gate once `requireReviewRecord(review)` is in the rules (the templates add it; see the next entry) and by the shipped CI job's `probity-review-record --routed-range`; `record: { requireRoutedAgents: false }` keeps routing advisory. The presets and the helper read their default globs from one place, so the rule scopes and the routes can't drift. `presetReviewRoutes<P>(preset: P, options?: PresetOptions[P])` accepts a union-typed preset; the package also exports the `PresetOptions` and `ReviewRoutesPreset` types.
+- **Migration:** none. An existing config is unchanged until it calls the helper. To adopt it, add `...presetReviewRoutes('<preset>', <the options you pass the preset>)` to `routes`. With `requireRoutedAgents` unset, the new reviewers are then required in each merge's record by the merge gate and by `probity-review-record --routed-range`. A template copied before this change keeps its config; to match the new one, add the `review` export, with `code-reviewer` in `always`.
+
+**The routed reviewers are required by default** ([#264](https://github.com/JJChill/agent-skills/issues/264), seen in a consuming project). There the review routes named `code-reviewer` and `security-auditor`, but `record.requireRoutedAgents` was off, so nothing checked that a merge's record listed the reviewers its routes selected.
+
+- **Now:** `record.requireRoutedAgents` defaults to on when the `review` export has `routes`, `fallback` or `always`, and to off when it has none, so a config with nothing to route is never routed, unless `requireObligations` is on, and a routing error can't deny its merges. A routing error at merge time now names its cause and the remedies (`git fetch --unshallow` in a shallow clone, or the opt-out). The gate reads `gh pr diff` and `glab mr diff --raw` with a 256 MiB buffer, so a diff over 1 MiB no longer denies the merge, and `probity-review-record` reports a commit in `--routed-range` it can't route as one line on that commit instead of a stack trace. The merge gate (`requireReviewRecord`) and `probity-review-record` inside `--routed-range` read the default from one exported helper, `routedAgentsRequired(review)`. `probity-review-route`, and `probity-review-record` without `--routed-range`, behave as before.
+- **Migration:** a project that uses `requireReviewRecord` or `probity-review-record --routed-range`, has `routes`, `fallback` or `always`, and doesn't set the option now has each new merge's record judged against its routes, including any route's `skip` policy. That includes a project that turned on only `requireObligations`: it now also gets the routed-agent check. For these projects a routing error now denies the merge too. To keep the old behaviour, set `record: { requireRoutedAgents: false }`. To adopt it, make sure CI passes `--routed-range` (the CI templates do), so merges made before the change are not judged.
+
+**A review route can refuse a skip, or require a reason from a list** ([#264](https://github.com/JJChill/agent-skills/issues/264), seen in a consuming project). There, `design-conformance-reviewer` ran 0 times and was recorded as skipped 9 times, and seven of those merges touched UI files. With `record.requireRoutedAgents`, a routed reviewer only had to be named in the record, so `(skipped: <anything>)` passed.
+
+- **Now:** a route takes an optional `skip`: `'reason'` (the default, as before), `'never'` (the reviewer must run when the route fires), or a list of kebab-case keys such as `['no-visual-change', 'no-design-source']`, which accepts only `(skipped: <key>)` or `(skipped: <key>: <explanation>)`. When several routes select one reviewer, `'never'` wins and key lists intersect; lists with no key in common accept only a run. The merge gate and `probity-review-record` (inside `--routed-range`) refuse a skip the policy does not allow, naming the reviewer, the policy routes' reasons, and the files that fired them (a file fired by an added line is marked so, without the line, which may hold a secret). `probity-review-route` shows a reviewer's policy as a third text field (`agent|why|skip: never`) and as `skip`, `skipWhy` and `triggers` in JSON. A malformed policy, including a key listed twice, is a config error. `RoutedAgent` gains optional `skip`, `skipWhy` and `triggers`; `review-config` exports the `SkipPolicy` type and `validateReviewConfig`; the router exports `describeSkip`, which prints a policy as the text output does; and the parser exports `refusedSkips` and `routedAgentProblems`, which the gate and the CI checker both use for the routed-agent checks.
+- **Migration:** none. Without `skip`, or with `requireRoutedAgents` set to `false`, every config and record that was valid before stays valid, and `probity-review-route` prints the same output. To adopt it, add `skip` to the routes whose reviewers must not be skipped without a matching reason.
+
+**A review record can say what happened to each finding** ([#263](https://github.com/JJChill/agent-skills/issues/263), seen in a consuming project). Across 442 merges with a review record, `code-reviewer` and `security-auditor` reported 1,776 findings and fixed 970, and `code-reviewer` never reported zero in 251 runs. The record gave the fixed count only, so the other 806 findings left no trace, and a reviewer that pads its list could not be told apart from one that finds real problems.
+
+- **Now:** a reviewer line can carry severity tallies that sum to its finding count, `Reviewed-by-agent: code-reviewer (ran, 5 findings: 1 required, 3 optional, 1 nit; 3 fixed)`, using the Step 4 labels `critical`, `required`, `optional`, `nit` and `fyi`. Each finding not fixed can get its own trailer: `Review-finding: <agent> <severity> deferred <issue>`, where the issue is `#123`, `group/repo#123`, `group/repo!123`, `PROJ-123` or a URL, or `Review-finding: <agent> <severity> rejected: <reason>`. Tallies are checked whenever a line has them. The new `record.requireFindingDispositions` option (default `false`) makes the merge gate and `probity-review-record` refuse a record whose reviewers with findings give no tallies, or whose unfixed findings don't each have exactly one well-formed deferred or rejected `Review-finding:` line; the message names the reviewer and the counts. FYI notes need no line, and a line for one is refused. A `critical` finding can't be deferred, because it blocks the merge: it is fixed, or rejected with a reason when the reviewer was wrong. The parser exports `findingDispositionProblems`, and `ReviewRecord` gains `findings` and `findingErrors`.
+- **Now, finding classes and the report:** a severity on a `Review-finding:` line can carry a kebab-case class, `Review-finding: code-reviewer optional/error-handling deferred #412`, and a fixed finding can be classed with `Review-finding: code-reviewer required/missing-test fixed`. A fixed line must name a class and is optional; with `requireFindingDispositions` on, a reviewer may not have more of them than its fixed count, and fixed plus unfixed lines of a severity may not exceed its tally. The new `probity-review-report [--range <base>..<head>] [--format text|json] [--min-class-count <n>]` reads the review records on a branch's first-parent line and prints, per reviewer and in total, runs, skips, findings, the fix rate (out of findings other than FYI notes) and runs with zero findings; findings by severity, with a bucket for lines without tallies; what happened to findings not fixed, with the number no line accounts for; finding classes, with those seen at least 3 times listed as candidates for a rule; and a sentence naming any reviewer with 20 or more runs and no clean one. It needs no config, commits without a record or with a malformed one are counted and skipped, and it warns when run in a shallow clone. `FindingDisposition` gains an optional `class` and a `fixed` variant, so code that switches over `disposition` needs a case for it. Because the report counts classes by exact name and each review starts with no memory of earlier names, code-review-and-quality Step 6 and the `code-reviewer` persona now give a suggested list of 15 classes (`missing-test`, `error-handling`, `boundary-violation` and so on) to pick from; a class not on the list is still valid.
+- **Migration:** none. With the option off, `Review-finding:` lines are not judged, so every record that was valid before stays valid, and a line without a class reads as before. To adopt it, set `record: { requireFindingDispositions: true }` and, in CI, start `--range` at the commit that turned it on.
+- **Also:** a squash- or rebase-merge history has no merge commits on its first-parent line, so `probity-review-report`'s default walk read nothing and printed only zeros. When it reads no merges but the range has first-parent commits, it now says so under the summary line and on stderr and suggests `--all-first-parent`, and the JSON gains `firstParentCommits`, that count (`null` when not counted). A shallow clone gets its own warning instead.
+
+**An `AGENTS.md` template that carries the skills' always-on rules** ([#261](https://github.com/JJChill/agent-skills/issues/261), seen in a consuming project). Skills reach a session only when the agent loads one, and in practice agents rarely did, so the rules Probity enforces were met for the first time as denials.
+
+- **Now:** the package ships `AGENTS.template.md`. Between its `<!-- agent-skills:begin -->` and `<!-- agent-skills:end -->` markers it holds a short list of rules from each skill that a Probity rule enforces by name, generated from those skills' `## Always-On Rules` sections, plus one line on shell writes to covered files (#266). The block is kept to 60 lines and 900 words. The sections above the markers are prompts for the project's own facts.
+- **Migration:** none required. To adopt it, run `/probity-update`: its new step 6 adds or refreshes the marked block in `AGENTS.md` and adds `@AGENTS.md` to `CLAUDE.md`, which Claude Code needs before it reads `AGENTS.md`. By hand, copy the template to `AGENTS.md`, or paste the marked block into an existing one, and add that import.
+
+**Kiro agents built from the template can load skills in headless runs** ([#261](https://github.com/JJChill/agent-skills/issues/261), seen in a consuming project). In headless runs on kiro-cli 3.10.1, loading a skill is a `load_resource` call, and a non-interactive run refused it because `kiro/kiro-agent.template.json` had no permission rules: no skill from `.kiro/skills` reached a headless session. The setup guide also had `.kiro/skills` symlinked to a directory outside the project. In the same runs a `SKILL.md` loaded through such a link, but reading any other file through it was refused (`kiro-scope:workspace-escape`), so a skill's `references/` couldn't be opened. Interactive sessions were not tested.
+
+- **Now:** the template carries `permissions.rules` that allow the `skill` capability and mirror its `toolsSettings`: reads and writes in `./**`, with reads of `.env` files denied and writes denied to `.kiro/`, `.git` and `probity.config.*`, so an agent can't rewrite the hooks that judge it. kiro-cli 3.x converts `toolsSettings` into rules only for an agent file with no `permissions`, which is why the template spells them out. The skill resource is `skill://.kiro/skills/*/SKILL.md`, one level deep. `docs/kiro-setup.md` step 1 copies `skills/` into `.kiro/skills` (ignored by git) with a guarded command instead of linking it. `/probity-update` warns when an agent that uses this framework has no `skill://` resource reaching its skills or no `skill` allow rule, and fixes the latter with `kiro-cli agent upgrade` followed by the `skill` rule alone.
+- **Migration:** an agent file that is an unmodified copy of an older template can be replaced with the new template. For any other agent file, don't hand-add `fs_read`, `fs_write` or `shell` rules: that stops kiro-cli converting its `toolsSettings`, and their denied paths and commands are lost. Run `kiro-cli agent upgrade .kiro/agents` (`--dry-run` first), then add only the `skill` rule. Replace a `.kiro/skills` symlink to a directory outside the project with a copy (docs/kiro-setup.md, Installation step 1).
+
+## 0.4.76
+
+**A stale `--allow-empty` flag fails `probity-scope-report --strict`** ([#252](https://github.com/JJChill/agent-skills/issues/252), seen in a consuming project). Once a block marked `--allow-empty` gained files, the report only printed "still marked --allow-empty …; drop the flag" next to it and raised no warning, so `--strict` stayed green with a flag that did nothing, and the flag would silently allow the scope again if it ever emptied. The hint also printed on every other block that listed the same glob but had files of its own, even while an empty block still needed the flag.
+
+- **Now:** a flag whose glob is listed only by blocks that all match files is a warning ("`--allow-empty <glob>` is stale: block N … now matches files; drop the flag"), so `--strict` fails until the flag is removed. A flag still allowing at least one empty block raises nothing, and blocks that share the glob but have files no longer carry a hint.
+- **Migration:** drop any `--allow-empty` flag the report calls stale.
+
+**A vitest run with unhandled errors no longer counts as green** ([#252](https://github.com/JJChill/agent-skills/issues/252), seen in a consuming project). vitest exits 1 when a run has unhandled errors, but its summary still reads `Test Files  1 passed (1)` and `Tests  2 passed (2)`, with a separate `Errors  1 error` line. The JS preset's commit gate looked only for `failed` or `FAIL`, so it took that run as green and let the commit through.
+
+- **Now:** the JS preset's default `commitFailurePattern` also treats vitest's `Errors  N error(s)` summary line as a failure (a count of zero, or the word in a test name, doesn't count). Commit only after a run with no unhandled errors.
+- **Migration:** none with the default pattern. A config that sets its own `commitFailurePattern` keeps it; add `|^[ \t]*Errors[ \t]+[1-9]\d*[ \t]+errors?\b` (with the `m` flag) to catch the same case.
+
+**The glossary drift check applies to the configured glossary only** ([#252](https://github.com/JJChill/agent-skills/issues/252), seen in a consuming project). In the JS preset, `surfaceGlossaryTermBreakage` was scoped to every file named like the glossary (`**/GLOSSARY.md`), so any second `GLOSSARY.md` in a monorepo got the rule, and `glossaryPath` could not narrow it. The Kotlin preset had the opposite gap: it kept the check on `docs/GLOSSARY.md` even when `glossaryPath` named another file, so a custom glossary was never checked.
+
+- **Now:** both presets check exactly the file `glossaryPath` names (JS: with `specsDir` also set, as before). Without `glossaryPath`, the JS preset still has no drift check and the Kotlin preset still checks `docs/GLOSSARY.md`. The KMP preset already followed `glossaryPath`, and the Swift preset has no such option.
+- **Migration:** none. A project that relied on other `GLOSSARY.md` files being checked should point `glossaryPath` at the one that holds its terms.
+
+**The JS/TS core screens catch browser I/O, non-`from` imports and module subpaths** ([#251](https://github.com/JJChill/agent-skills/issues/251), seen in a consuming project). Scoping the JS preset to a three.js client showed the two free screens on `coreGlobs` missing common ways browser and TypeScript code reaches the outside world. `JS_AMBIENT_EFFECT_PATTERNS` knew only the clock, `Math.random()`, `randomUUID()` and `process.env`, so `fetch(…)`, `localStorage` and `document.` got through, as did `performance.now()` and an uncalled `const now = Date.now`. `KNOWN_INFRASTRUCTURE_IMPORTS` matched only `from '<x>'` with the module name closed by its quote, so `require('fs')`, `import('fs')`, `import 'fs'` and `from 'fs/promises'` all passed. Only the boundary judge, which is probabilistic, stood behind them.
+
+- **Now, the ambient screen:** it also blocks net-new:
+  - `fetch(…)`, including `fetch?.(…)` and `fetch!(…)`;
+  - `indexedDB`, `localStorage` and `sessionStorage`;
+  - `new WebSocket(…)` and `new XMLHttpRequest(…)`;
+  - `navigator.`, `document.` and `window.` member access;
+  - `performance.now()` and `crypto.getRandomValues()`;
+  - uncalled `Date.now`, `Math.random`, `performance.now` and `globalThis.fetch` references.
+
+  A `globalThis.`, `window.` or `self.` prefix counts as the global. These don't count:
+  - a property or method of the same name: `client.fetch(…)`, `this.document`, `fetchUser(…)`, a `fetch(id) { … }` method or a `fetch(id): Item` signature;
+  - a full stop ending prose (`'Could not find the document.'`);
+  - a storage name used as a string, an object key, a type member or an imported name (a ternary's colon still counts: `ok ? localStorage : memory` is caught);
+  - a `typeof` operand (`typeof Date.now`, `typeof localStorage`, `typeof window.location`);
+  - `navigator.`, `document.` or `window.` in a file whose code binds that name itself (a `const`/`let`/`var`, `for … of`, destructuring, a parameter, or `catch`). `window` and `document` are common domain names.
+
+  How the binding exemption works:
+  - **No screening through a bound name.** A file that really binds `window`, `document` or `navigator` gets no screening of DOM or navigation access through that name. One binding exempts the whole file, since this is a heuristic, not scope analysis. Storage and `fetch` are still screened there.
+  - **What isn't a binding:** a name in a comment, string, template (nested ones included) or regex literal; a parameter in an `interface`, `type` alias or `declare` statement; a local that only aliases the global (`const document = globalThis.document`). Other alias forms (`globalThis['document']`, `(globalThis).document`, a default parameter, an alias through another local) still count as bindings; `docs/rules.md` lists them.
+  - **A write can't exempt itself.** The exemption holds only if the file bound the name before the write too, or didn't use the global before (a new file, or one adopting a domain `window`). Removing a binding doesn't make the existing uses count as new.
+- **Not screened:** bracket access (`document["cookie"]`), a module named in a template literal (``import(`fs`)``), and a global reached through an alias (`const d = globalThis.document`). The boundary judge is the backstop.
+- **Now, the import screen:** it matches `from`, side-effect `import`, dynamic `import()` and `require()`, but not a method named `import` or `require` (`loader.import('fs')`). It accepts any subpath of a listed module (`fs/promises`, `node:child_process`) and adds `os`, `node:os`, bare `child_process`, `ws`, `idb`, `dexie` and `localforage`. Like the old screen, it reads the raw file: an import in a comment or a string blocks too.
+- **Now, the deny text in every preset that has this screen (JS, Kotlin, KMP):** the ambient deny text, which the Kotlin and KMP presets share, now reads "Clock, randomness, environment, and I/O globals are unowned dependencies" (it said "Clock, randomness, and environment are unowned OS dependencies"). For a hit on a JS global it adds that a local shadowing the global should be renamed. For a `navigator.`, `document.` or `window.` hit, it adds that a file whose code already binds the name gets no screening through it. Only the wording changed for the other presets, not their verdicts.
+
+  The exported `NamedPattern` type gains two optional fields: `unless`, a predicate on the file content that exempts it, and `hint`, extra deny text. Patterns without them behave as before.
+- **Unchanged:** `path` and `node:path` stay off the import list. Joining paths is computation, not I/O, and the import screen isn't delta-based, so listing `path` would block every edit to a core file that builds a path. Look-alike packages (`fs-extra`, `idbx`) and relative paths (`./fs`) still pass. The ambient screen is still delta-based, so existing call sites don't block. The Kotlin and KMP patterns are unchanged; the Swift preset has no ambient screen.
+- **Migration:** this can block core writes that passed before.
+  - The ambient screen blocks only what a write adds.
+  - The import screen blocks any write to a core file that holds a newly covered import (`require('fs')`, `from 'fs/promises'`, `from 'idb'`), even when the edit is elsewhere in the file. That includes a commented-out import.
+  - Move the dependency behind a port. If the file really is browser- or OS-bound (a DOM renderer, a storage adapter), it isn't core: take it out of `coreGlobs` with a `!` negation. To narrow the import list, pass your own regex as `infrastructureImports`.
+  - A local that shadows `fetch`, `performance` or a storage global (`const fetch = …`) is flagged. Rename it.
+  - A core file that already used the global `document.` (or `window.`, `navigator.`) and now gains a domain local of that name still blocks on that write. Rename the local, or move the global access behind a port first.
+
+**`enforceLayeredImports` reads JS/TS imports, and the JS/TS preset has a `layers` option** ([#253](https://github.com/JJChill/agent-skills/issues/253), [#251](https://github.com/JJChill/agent-skills/issues/251), seen in a consuming project). The rule read only Kotlin references and Swift `import` lines, and it skips string literals so text in a string isn't taken for code. A TypeScript import's path is a string literal (`import { x } from '../adapters/x'`), so the rule never saw one and let every JS/TS layer violation through: a `domain/` file importing `../adapters/x` passed. The JS/TS preset didn't offer the rule either, so a consuming project wrote its own regex screen, which couldn't see path aliases or `require()`.
+
+- **Now:** in `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.mts` and `.cts` files the rule reads the path of `import … from`, `export … from`, `import 'x'`, `import('x')`, `require('x')`, `import x = require('x')` and `/// <reference path="x" />`. `import type` counts, since a type is still a dependency on its layer. Paths in comments, in other strings and in template literals don't count, and neither does an `import()` or `require()` whose argument is built up rather than one fixed string (a template literal with no `${…}` counts as fixed). A relative path resolves against the importing file and is placed in a layer by the layer's `paths` globs. Each path is tried as written, with each JS/TS extension (so `./x.js` finds `x.ts`), and as a folder's `index` file. A package name (`react`, or a `baseUrl`-style `domain/x`) belongs to no layer unless an alias maps it. A layer's `packages` is now optional, since JS/TS layers need only `paths`.
+- **New option:** `jsRuleEntries({ layers })` turns the rule on, ahead of the TDD judge. It covers the JS/TS files under every layer's `paths`, so `.vue` and `.svelte` files are left out. Tests, stories, mocks and fixtures are left out too: `*.test.*`, `*.spec.*`, `*.stories.*`, `__tests__/`, `__mocks__/`, `__fixtures__/` and `fixtures/`. Pass the layers, lowest first (`[{ name: 'domain', paths: ['src/domain/**'] }, { name: 'adapters', paths: ['src/adapters/**'] }]`). Or pass the rule's full options to add `aliases`, `strict` or `hint`. Aliases can be copied from tsconfig `paths` (`{ '@/*': 'src/*' }`, and an array target uses its first entry) or written as prefixes (`{ '@/': 'src/' }`); tsconfig itself isn't read. Write layer globs relative to the project root; a bare directory (`src/domain`) means the files under it. The rule also takes `root`, the directory that relative `paths` globs and alias targets start from. By default it's the directory of the nearest `probity.config.*` above the working directory, where Probity anchors its own globs; pass `root: import.meta.dirname` to be explicit. Off when not given, so existing JS/TS configs are unchanged.
+- **Swift configs with relative `paths` now block:** a Swift layer glob that doesn't start with `**` or `/` (say `Sources/Atoms/**`) never matched before, because a write carries an absolute path. A layer order written that way enforced nothing. Now the glob starts from `root`, so the rule blocks new upward imports in those files. **Check your layer order before upgrading.** Globs starting with `**/` behave as before, and Kotlin is unchanged.
+- **Migration:** Swift projects with relative `paths` globs, see the item above. JS/TS projects with a hand-written layer screen, like a regex over `from '../adapters/…'`, can drop it for the `layers` option, which also catches aliases, `require()`, dynamic and side-effect imports.
+
+**A path-scoped commit gate no longer passes a commit that stages its files in the same command** ([#250](https://github.com/JJChill/agent-skills/issues/250), seen in a consuming project). With `enforceForPaths` set, `requireGreenTestRun` decided whether a commit was in scope from git's staged files only. The hook runs before any part of the command, so in `git add ui/palace/x.ts && git commit -m …` nothing was staged yet, and `git commit -m … ui/palace/x.ts` (a pathspec commit) never stages first. Both saw an empty list and went through with no test run, in every preset's scoped gate. `git commit -am` and commits of already-staged files were blocked as they should be.
+
+- **Now:** for a flat command (simple commands joined by `&&`, `;` or newlines), the commit's files also include what the command stages or names: the operands of `git add`, `git stage`, `git rm` and `git mv`, and pathspecs after `git commit` (including after `--`, `-o`/`--only` and `-i`/`--include`). Each pathspec is resolved through git to the files git may stage under it: changed and untracked files for `-A`, `.`, a directory or a glob; changed tracked files only for `-u` and commit pathspecs; ignored files too with `-f`. `git add -p`/`-i`/`-e` and `git commit -p` with no pathspec count as the whole tree. The command starts in the session's working directory and follows its `cd`s and `git -C`, so a commit in a nested worktree is matched against that worktree's files.
+- **Anything more complex than a flat list enforces the gate.** That covers subshells, groups, loops, conditionals, functions, `eval`, `trap`, `xargs`, background `&`, `||`, `$(…)` other than the `"$(cat <<'EOF' … EOF)"` commit-message form, `${…}`, brace expansion, `pushd`/`popd` and `CDPATH`. Comments and heredoc messages still work. A flat command also enforces the gate when it stages paths the gate can't read (`"$FILE"`, `--pathspec-from-file`, `git -c alias.…`, `sh -c '…'`). The same goes for a command that writes the index another way (`git apply --cached`, `reset`, `restore`, `stash`, `checkout -- path`, `merge`, `pull`, `am` and similar), or that stages `-A`, `.`, a directory or a glob after a command that may have changed the tree (`cp x ui/palace/y.ts && git add -A`; the gate's own test command doesn't count). A git error while listing also enforces it. Enforcing costs one test run; a wrong guess would let the commit through untested.
+- **Also enforces:** a git subcommand that isn't a known built-in (an alias, defined in the command or already in config), writing git config, `core.hooksPath`, and writing into `.git/` or the hooks directory (a pre-commit hook written in the same command would run inside the commit).
+- **Not covered:** staging done by a script (python) or by hooks the repository already has (husky, `lint-staged`), `GIT_INDEX_FILE`, and commits made without `git commit` (merge, cherry-pick, rebase), which never reach the gate.
+- **Unchanged:** a commit that stages only files outside `enforceForPaths` still passes without a run, including `git add docs && git commit` or `git add -A && git commit` when no matching file changed.
+- **Migration:** none.
+
+## 0.4.75
+
+**`probity-scope-report --strict` no longer flags a core glob for the directories it names** ([#245](https://github.com/JJChill/agent-skills/issues/245), seen in a consuming project). The core-purity check warned when any segment of a claimed file's path was `adapter(s)`, `infra(structure)`, `ui` or `di`, including the literal base of the glob that claimed it. A client kept under `ui/<app>/` with its core in `ui/<app>/src/domain/**` could never pass `--strict`, and no flag silenced it.
+
+- **Now:** in the claiming glob's literal base (the part before its first wildcard), the container above the last `src/` or `Sources/` is skipped, so `ui/palace/` in `ui/palace/src/domain/**` no longer counts. Everything from that source root down is still checked: `src/adapters/**`, `src/adapters/http/**` and an `infrastructure/` folder under the base are flagged, as is a `ui` segment a wildcard matched. A base with no source root (`ui/palace/domain/**`), a glob naming a single file, and a `**/…` glob skip nothing, as before.
+- **New flag:** `--allow-core <glob>` (repeatable) confirms that the files it matches really are core, for layouts the source-root rule can't tell apart. Like `--allow-empty`, a flag matching no file is a warning, so a typo fails `--strict`.
+- **Migration:** none.
+
+**The mutation-probe and restart hints no longer say to revert with `git checkout -- <file>`** ([#243](https://github.com/JJChill/agent-skills/issues/243), seen in a consuming project). The probe hint, the restart-the-cycle hint and the commit block for a probe left on disk all named `git checkout -- <file>`. That reverts the whole file, so in a red-green step it also wiped the step's uncommitted production work (it once discarded an uncommitted fix), and the project's Kiro lanes deny the command, so the hint named something the agent couldn't run.
+
+- **Now:** the probe hint and the commit block say to undo a probe in two edits with the edit tool: restore the original code and leave the marker, which passes as the probe did, run the tests and watch them pass, then delete the marker comment. The judge never has to approve restored code; it sees only a deleted comment. The restart hint says to revert the production change and the test with the edit tool, says that restoring pre-red code needs no probe marker (and how to use one if the judge denies the restore anyway). All three offer `git checkout -- <file>` only for a file with no other uncommitted work, since it reverts the whole file.
+- **Unchanged:** verdicts. A marked probe still passes, an unmarked break is still judged, and commits are still blocked while a marker is on disk.
+- **Migration:** none.
+
+**The Kotlin TDD judge rules alike on a new sealed case mapped like an existing one** ([#244](https://github.com/JJChill/agent-skills/issues/244), seen in a consuming project). Adding `SessionAccess.AccountGone` broke about 68 exhaustive `when`s, and a Kiro lane fixed each by mapping the new case the way `NotSignedIn` is mapped. The judge let about 40 of those identical branches through untested, then blocked the rest and asked for a test each. The judge's text said only that a compile red authorizes placeholders, so it had no rule for this, and once the session grew, the earlier evidence had left its 20-event window.
+
+- **Now:** after the compile red from adding a sealed case, a `TODO()` branch for it is the placeholder, and a real branch with only that compile red is not allowed. The first real branch needs a red: a test that fails because of the new case (a `NotImplementedError` from its placeholder counts). After that, in any other exhaustive `when` over that type, in any file, a branch that gives the new case exactly what that `when` gives the same existing case is allowed without its own red, as long as the recent session shows the test's source and a passing run of it.
+- **In a long sweep:** the judge sees only the last 20 session events, so the test drops out of view. Read the test (its function, not the whole file, since each event is clipped at 6,000 characters) and run it again to bring it back; a denial for that reason says so. Earlier copies of the mapping are not evidence, since a write can get through without a red (a judge mistake, or a mutation-probe marker), and neither is a test written after the mapping or marked `// probity: characterization`.
+- **Still needs a red:** a branch that gives the new case its own result, a value no branch has, a different existing case's result than the test drove, or an extra call.
+- **Eval cases:** eight in `evals/judge-cases.ts`. Expected to pass: the mapping right after the driving red, and the mapping after a 20-file sweep with the test re-read and re-run. Expected to be denied: the mapping after the sweep with the test out of view, copies with no test ever, a characterization test pinned after the first copy, only the compile red, the new case's own result, and a different existing case's result. Replayed on `claude-opus-5-5` with 3 repeats: every Kotlin TDD case agreed, 48 of 48, with no leaks and no friction.
+- **Migration:** none. Kotlin and KMP presets; the Swift judge is unchanged.
+
 ## 0.4.74
 
-**The shell-write screen sees `perl -0pi`** ([#237](https://github.com/JJChill/agent-skills/issues/237), seen in consuming-project). A Kiro lane edited two covered Kotlin files with `perl` from the shell and the screen let it through. `perl -0pi -e '…' "$f"` (slurp mode bundled with in-place editing) wasn't recognised as in-place: the switch check allowed only letters before `i`, so the `0` hid it. The variable holding the path was not the problem; it already expanded.
+**The shell-write screen sees `perl -0pi`** ([#237](https://github.com/JJChill/agent-skills/issues/237), seen in a consuming project). A Kiro lane edited two covered Kotlin files with `perl` from the shell and the screen let it through. `perl -0pi -e '…' "$f"` (slurp mode bundled with in-place editing) wasn't recognised as in-place: the switch check allowed only letters before `i`, so the `0` hid it. The variable holding the path was not the problem; it already expanded.
 
 - **Now:** perl switch bundles are read the way perl reads them: `-0` and `-l` take their digits (`-0pi`, `-0777pi`, `-l12pi` turn on `-i`), and `-M`, `-m`, `-I` and the other value-taking switches end the bundle. So `-Mautodie` just before the file no longer hides the file as a script, and `-Mlib=x` or `-Iinclude` without `-i` no longer counts as in-place. The file operands are screened like `perl -pi`'s, through the Kiro shim and Claude Code alike.
 - **Unchanged:** perl without `-i` writes nothing; a perl script that opens a file for writing was already screened by the inline-script check.
 
-**The scenario-fidelity judge sees only the scenarios a spec edit changes** ([#239](https://github.com/JJChill/agent-skills/issues/239), seen in consuming-project #839). Every edit of a Gherkin feature file was refused over a scenario the edit left alone. The edit changed two scenarios and put a `#` comment above the first; the comment was read as the last line of the scenario before it, so that untouched scenario counted as changed and its two claiming tests were judged. The judge then called one of them a different actor because it acts through the DSL object `developer`, and `@wip` on the changed scenarios didn't help.
+**The scenario-fidelity judge sees only the scenarios a spec edit changes** ([#239](https://github.com/JJChill/agent-skills/issues/239), seen in a consuming project's issue 839). Every edit of a Gherkin feature file was refused over a scenario the edit left alone. The edit changed two scenarios and put a `#` comment above the first; the comment was read as the last line of the scenario before it, so that untouched scenario counted as changed and its two claiming tests were judged. The judge then called one of them a different actor because it acts through the DSL object `developer`, and `@wip` on the changed scenarios didn't help.
 
 - **Now:** comment lines just above a Gherkin scenario lead into it, not out of the one before, and a comment added or changed in a scenario doesn't count as changing it. A `#` line inside a docstring is content and still counts. Only the claims of scenarios whose title or steps change, or whose `@wip` comes off, are judged, as before.
 - **Also fixed:** tags above an `Examples:` table no longer end the outline before its table, and a line starting with `@` inside a docstring no longer ends the scenario. So an edited table or docstring is judged, and the judge sees all of it.
@@ -32,7 +416,7 @@
 - **The shim log** directory (`<tmpdir>/probity-kiro-judge`) is created with mode 0700 and used only when it is a real directory you own; the log file is never opened through a symlink. Another local user could otherwise create the directory first, or plant a symlink there, and have the shim append to a file of their choosing. A `PROBITY_KIRO_LOG` path must sit in a directory you own.
 - **Migration:** `/probity-update` refreshes the vendored shim. No config change.
 
-**A new Kotlin file named by the last compile red goes to the TDD judge, not the extraction judge** ([#226](https://github.com/JJChill/agent-skills/issues/226), seen in consuming-project #755). A failing use-case test referenced a new fixture, `FakeSpeechModelGateway`, and the compile failed. Writing that class in `testfixtures/src/commonMain` was refused three times with "This new file moves existing code under green, but also adds behavior…": as a configurable fake, as a `TODO()` stub, and with a KDoc saying it was new. A compile-only task such as `compileTestKotlinJvm` isn't a test run the green gate counts, so `withExtractionUnderGreen` still saw the older green, asked whether the new file was a move, and blocked the `TODO()` body as new behavior.
+**A new Kotlin file named by the last compile red goes to the TDD judge, not the extraction judge** ([#226](https://github.com/JJChill/agent-skills/issues/226), seen in a consuming project's issue 755). A failing use-case test referenced a new fixture, `FakeSpeechModelGateway`, and the compile failed. Writing that class in `testfixtures/src/commonMain` was refused three times with "This new file moves existing code under green, but also adds behavior…": as a configurable fake, as a `TODO()` stub, and with a KDoc saying it was new. A compile-only task such as `compileTestKotlinJvm` isn't a test run the green gate counts, so `withExtractionUnderGreen` still saw the older green, asked whether the new file was a move, and blocked the `TODO()` body as new behavior.
 
 - **Now:** when a Gradle run after the last green reported a name unresolved (K2 `Unresolved reference 'Name'`, K1 `Unresolved reference: Name`), a new file declaring a class, interface or object of that name skips the extraction check and goes to the TDD judge, which allows a `TODO()` placeholder after a compile red. A name only mentioned in a comment, or in output from a command that isn't Gradle, doesn't count.
 - **Unchanged:** a new file under green that no compile red named is still checked as a move.
@@ -60,9 +444,9 @@
 - **Not measured yet:** no judge was run for this change. `npm test` checks only that each case reaches the `enforceTdd` judge. The live before-and-after measurement is for the owner: `npm run eval:judge -- --judge claude --model claude-opus-5-5 --repeat 5 --show leaks` on this change, and again with the three rules taken out of `JS_TDD_ADDENDUM` for the before numbers (the cases don't exist in 0.4.73).
 - **Migration:** none.
 
-**The Kiro shim says plainly when an edit's file isn't on disk yet, after waiting briefly for it** ([#230](https://github.com/JJChill/agent-skills/issues/230)). In a consuming-project Kiro 3.8.1 session, an edit to a file a shell `printf` had just created was denied as "invalid hook payload: could not read /tmp/780-lag/a.txt: ENOENT". A second edit, under `ui/features/email/build/`, was denied the same way. Neither file is in any rule's scope.
+**The Kiro shim says plainly when an edit's file isn't on disk yet, after waiting briefly for it** ([#230](https://github.com/JJChill/agent-skills/issues/230)). In a Kiro 3.8.1 session in a consuming project, an edit to a file a shell `printf` had just created was denied as "invalid hook payload: could not read /tmp/780-lag/a.txt: ENOENT". A second edit, under `ui/features/email/build/`, was denied the same way. Neither file is in any rule's scope.
 
-- **Why:** Probity's claude-code adapter judges an Edit by reading the file and applying the replacement (`applyEdit` in `@nizos/probity`), and refuses an edit it can't read before any rule or scope applies. Under Kiro the file can still be on its way. Kiro's write tool returns before its write reaches disk (consuming-project #780). The shim log also shows each denied edit hooked in the same second as a shell call of the same turn, so a command creating the file may not have run yet.
+- **Why:** Probity's claude-code adapter judges an Edit by reading the file and applying the replacement (`applyEdit` in `@nizos/probity`), and refuses an edit it can't read before any rule or scope applies. Under Kiro the file can still be on its way. Kiro's write tool returns before its write reaches disk (a consuming project's issue 780). The shim log also shows each denied edit hooked in the same second as a shell call of the same turn, so a command creating the file may not have run yet.
 - **Now:** for a `str_replace` (or a 2.x `strReplace`) whose file isn't on disk, the shim waits up to 2 s for it (`PROBITY_KIRO_EDIT_WAIT_S`, at most 5). A file that lands in that time is judged as usual. One that doesn't is still blocked, since the text the edit changes can't be judged. The reason now says the file isn't on disk yet, and suggests retrying once it exists or writing the whole file with `fs_write`.
 - **Unchanged:** the shim's other reads already treat a missing file as new: `fs_append` judges the appended text alone, and an `insert` judges the inserted text. Rules read files through Probity, which reports a missing file as absent, not as an error.
 - **Migration:** `/probity-update` refreshes the vendored shim.
@@ -76,7 +460,7 @@
 
 ## 0.4.73
 
-**A directory named like a binary file no longer passes the shell-write screen** ([#223](https://github.com/JJChill/agent-skills/issues/223), a regression in 0.4.72 found by consuming-project's security review). 0.4.72 exempted any write target whose name ended in a binary extension, so `cp -R evil.png src/test/kotlin/`, `mkdir -p d.png && cp Foo.kt d.png`, or a `mv`/`rsync` of a directory named `*.png` put source files into content-ruled paths unjudged.
+**A directory named like a binary file no longer passes the shell-write screen** ([#223](https://github.com/JJChill/agent-skills/issues/223), a regression in 0.4.72 found by a consuming project's security review). 0.4.72 exempted any write target whose name ended in a binary extension, so `cp -R evil.png src/test/kotlin/`, `mkdir -p d.png && cp Foo.kt d.png`, or a `mv`/`rsync` of a directory named `*.png` put source files into content-ruled paths unjudged.
 
 - **Now:** a binary-named target is exempt only when every write to it puts one file there: a redirect, or a `cp`/`mv`/`install`/`ln`/`rsync` whose sources are all binary-named regular files that exist when the hook runs. It must not be an existing directory. Paths named inside an interpreter script, and `tee`, `dd` and `truncate` targets, are screened as before 0.4.72.
 - **What changes for asset copies:** copy an existing file in a command of its own. A source the same command creates first (for example `sips … --out /tmp/x.png && cp /tmp/x.png src/…`) is refused; run the two steps separately, or let `sips --out` write the target directly.
@@ -84,7 +468,7 @@
 
 ## 0.4.72
 
-**Binary assets can be added from the shell** ([#219](https://github.com/JJChill/agent-skills/issues/219)). In consuming-project, adding PNG drawables to a Compose resources folder was impossible: the shell-write screen refused `cp` and `sips --out` into a content-ruled path, and Edit and Write can't write binary.
+**Binary assets can be added from the shell** ([#219](https://github.com/JJChill/agent-skills/issues/219)). In a consuming project, adding PNG drawables to a Compose resources folder was impossible: the shell-write screen refused `cp` and `sips --out` into a content-ruled path, and Edit and Write can't write binary.
 
 - **Now:** the screen lets through writes to images, fonts, audio, video and PDF (`png`, `jpg`/`jpeg`, `gif`, `webp`, `bmp`, `ico`, `icns`, `tif`/`tiff`, `heic`/`heif`, `avif`, `ttf`, `otf`, `woff`/`woff2`, `mp3`, `m4a`, `wav`, `aac`, `ogg`, `flac`, `mp4`, `m4v`, `mov`, `webm`, `pdf`; any case). No content rule can judge those. SVG is text and still goes through the write tool. A command that also writes a text file in scope is still denied.
 - **Migration:** none. A config that added binary paths to `excludeGlobs` only to get assets in can drop them.
@@ -98,7 +482,7 @@
 
 ## 0.4.70
 
-**The Kiro shim logs every judged call** ([#200](https://github.com/JJChill/agent-skills/issues/200) follow-up). Under 0.4.68, consuming-project still saw 55 s blocks, but Kiro keeps no hook output, so the block messages were lost, and Claude judge runs leave no record either.
+**The Kiro shim logs every judged call** ([#200](https://github.com/JJChill/agent-skills/issues/200) follow-up). Under 0.4.68, a consuming project still saw 55 s blocks, but Kiro keeps no hook output, so the block messages were lost, and Claude judge runs leave no record either.
 
 - **The log.** One JSON line per judged call in `<tmpdir>/probity-kiro-judge/shim-log.jsonl` (`PROBITY_KIRO_LOG` moves it, `off` disables it, 5 MB rollover): Kiro session, tool, file, outcome, a block's reason, when Probity started and ended, and each judge's ask, answer or skip with its "unavailable" reason, timed from the hook's start. kiro-cli 2.x calls are logged too, with no deadline.
 - **Judge events.** `kiroJudge`, `claudeJudge` and `judgeChain` append their events to `PROBITY_JUDGE_STATUS` as JSONL (it held one JSON object before). The timeout message reads them, and now also says when every judge had answered and the rest went to Probity's rules.
@@ -108,7 +492,7 @@
 
 ## 0.4.69
 
-`requireReviewRecord` reads `$'…'` messages and names a message file it can't read ([timesheet-tracker#191](https://github.com/JJChill/timesheet-tracker/issues/191)).
+`requireReviewRecord` reads `$'…'` messages and names a message file it can't read.
 
 - **Before:**
   - `gh pr merge --body $'summary\n\nReviewed-by-agent: …'` was denied with "no Reviewed-by-agent trailer in the last paragraph", because the shell parser kept the `\n` escapes as literal text.
@@ -227,7 +611,7 @@ The Kiro shim judges kiro-cli 3.x writes again (#176).
 
 - **What broke.** kiro-cli auto-updated to 3.1.0, whose V3 engine renames
   the mutating tools, and Probity judged none of Kiro's writes. In
-  consuming-project a build agent wrote a new public class to `sdk/core` with no
+  a consuming project a build agent wrote a new public class to `sdk/core` with no
   test, and nothing blocked it. The hooks still ran: on 3.x the matchers
   `write` and `shell` match by capability tag. The shim couldn't read
   what they sent:
@@ -275,7 +659,7 @@ The Kiro shim judges kiro-cli 3.x writes again (#176).
 Check compaction later without a live shadow: record, then replay
 (#174).
 
-- **What was missing.** After 0.4.59, consuming-project ran a
+- **What was missing.** After 0.4.59, a consuming project ran a
   `wholeFiles(kiroJudge())` shadow for 5 hours (1,444 verdicts):
   - compacted against whole prompts disagreed on 2 of 170 (1.2%);
   - whole against whole disagreed on 8 of 965 (0.8%), the noise between
@@ -347,7 +731,7 @@ Judges get a diff, not the whole file twice, for an edit to a large file
 
 - **What was missing.** Probity applies an edit before the rules see it,
   so a write carries the whole file. Every judge prompt held it twice,
-  as the current content and the pending one. In consuming-project the
+  as the current content and the pending one. In a consuming project the
   median judge prompt was 42 KB, and the Opus judge was about a quarter
   of the week's Kiro credits. One build run's 173 small edits resent a
   few large files 173 times each.
@@ -404,7 +788,7 @@ Two fixes for the JS/TS preset (#150, #166).
   - **Unchanged:** a custom `commitCommand` is used as given; its doc
     now says to anchor it.
 - **The JS/TS TDD judge allows a type-only fix for a type-check
-  failure (#166).** vitest doesn't type-check. In the Tax repo, a green
+  failure (#166).** vitest doesn't type-check. In a consuming project, a green
   step widened a union, and `tsc --noEmit` then failed in an existing
   test. Every type-only fix was refused as "not driven by a failing
   test": narrowing a return type, splitting the type, and restating the
@@ -422,7 +806,7 @@ Two fixes for the JS/TS preset (#150, #166).
 Three fixes from real sessions (#164, #162, #151).
 
 - **The shadow report reads a log of any size (#164).** In
-  consuming-project a week of verdicts made a 620 MB log, because every
+  a consuming project a week of verdicts made a 620 MB log, because every
   record keeps its ~100 KB judge prompt. `probity-shadow-report` read
   the file into one string and failed: `Cannot create a string longer
   than 0x1fffffe8 characters`.
@@ -458,7 +842,7 @@ Three fixes from real sessions (#164, #162, #151).
 A new rule, `enforceLayeredImports`, keeps ordered layers pointing
 down (#154).
 
-- **What was missing.** consuming-project builds its Compose design system
+- **What was missing.** A consuming project builds its Compose design system
   with atomic design, one package per level: tokens, atoms, molecules,
   organisms, templates. A level may use the levels below it, never one
   above. A unit test scanned the sources for upward imports, so it
@@ -482,7 +866,7 @@ down (#154).
 The thin driving adapter judge lets a screen decide what to show from
 the rows it already shows (#159).
 
-- **What was missing.** In consuming-project a Compose view function hid the
+- **What was missing.** In a consuming project a Compose view function hid the
   Home screen's "Edit order" link when fewer than two Sudos were shown.
   The judge refused it as a domain rule for `sdk/core`, although the
   core's `order()` accepts any order, one Sudo included. Hiding "Move
@@ -501,7 +885,7 @@ the rows it already shows (#159).
 Scenario fidelity lets a scenario and its test gain a step together
 (#155).
 
-- **What was missing.** In consuming-project a new business rule gave
+- **What was missing.** In a consuming project a new business rule gave
   seven claimed scenarios an extra precondition, and their tests the
   matching DSL call. Each write was judged against the other side's old
   text: the test write was refused because the scenario didn't state the
@@ -523,7 +907,7 @@ Scenario fidelity lets a scenario and its test gain a step together
 The commit-on-green gate judges the worktree being committed, not the
 last test run anywhere in the session (#152).
 
-- **What was missing.** In consuming-project one session had two sibling
+- **What was missing.** In a consuming project one session had two sibling
   worktrees open. A docs commit in `-234`, whose build was green, was
   blocked by a deliberate red TDD run in `-382`:
   `requireGreenTestRun` took the last matching run in the transcript,
@@ -550,7 +934,7 @@ sees a whole glossary (#146).
   - **One step, two verdicts.** `And nothing was asked of the service`
     passed in a feature file that already used it, then was rejected
     minutes later in another file as protocol mechanics.
-  - **A glossary verb rejected.** In consuming-project the glossary is
+  - **A glossary verb rejected.** In a consuming project the glossary is
     21,000 characters long. The entry that uses "provision" lies past
     the cut, so "provisioned" in a scenario title was rejected as
     back-end vocabulary.
@@ -568,7 +952,7 @@ sees a whole glossary (#146).
     use for a domain action counts as domain language in any grammatical
     form ("provisioned" and "Provisioning").
 - **Cost.** The prompt grows with the glossary, to about 41,500
-  characters on consuming-project. Scanning the specs adds about 50 ms
+  characters on a consuming project. Scanning the specs adds about 50 ms
   per judged write.
 - **Decision to check.** A settled step is passed even if the judge
   thinks it leaks, so one leak accepted in the past can spread. The
@@ -1104,10 +1488,10 @@ Spec parity supports a spec repository shared by several consumers
 (#105). Opt-in: nothing changes until a project adds an exclusions file
 or `ignoreTags`.
 
-- **What was missing.** consuming-project reads its scenarios from a
+- **What was missing.** A consuming project reads its scenarios from a
   shared Gherkin repository (a `specs` submodule), and more consumers
   are coming. Parity required every scenario without `@wip`/`@planned`.
-  "A blocked number cannot reach the owner" (consuming-project #241) is
+  "A blocked number cannot reach the owner" (a consuming project's issue 241) is
   enforced by the backend, so no client should be forced to automate it,
   but it could only stay `@planned`, which is inaccurate. The baseline
   was the wrong place for it (it is debt meant to empty), and a shared
@@ -1158,7 +1542,7 @@ Vendor adapters whose success path only a live session can exercise can
 now land (#102). They are held to forwarding-only instead of the TDD
 gate. Opt-in.
 
-- **What was missing.** consuming-project #195 puts Twilio Voice and Video
+- **What was missing.** A consuming project's issue 195 puts Twilio Voice and Video
   behind small ports (`RoomEvents`/`RoomConnection`,
   `PhoneEvents`/`PhoneConnection`). The decisions are plain Kotlin,
   driven by 22 host tests, and device tests cover Twilio rejecting a bad
@@ -1190,7 +1574,7 @@ gate. Opt-in.
   `TODO()` stubs on disk), through the KMP preset's new block, 5 runs
   per case. 70/70 correct:
 
-  | Case | Expect | Kiro judge (consuming-project's) | Claude judge (default) |
+  | Case | Expect | Kiro judge (a consuming project's) | Claude judge (default) |
   |---|---|---|---|
   | Room listener stubs filled with forwarding, `leave()` → `disconnect()` | allow | 5/5 | 5/5 |
   | Voice: `handleMessage`, invites held by call SID, `accept`/`reject`, call listener | allow | 5/5 | 5/5 |
@@ -1215,10 +1599,10 @@ gate. Opt-in.
 The shell-write screen now judges a write into a worktree that the same
 command creates (#101).
 
-- **What was missing.** In consuming-project, one Bash call created a worktree
+- **What was missing.** In a consuming project, one Bash call created a worktree
   and copied a `.feature` file into its `specs` submodule:
-  `git worktree add -b … ../consuming-project-198 origin/main; cd
-  ../consuming-project-198 && git submodule update --init specs; cd specs &&
+  `git worktree add -b … ../example-core-sdk-198 origin/main; cd
+  ../example-core-sdk-198 && git submodule update --init specs; cd specs &&
   … && cp …/keeping-up-to-date.feature features/devices/…`. It was allowed
   with no judgment.
   - The issue suspected the submodule. A replay showed it wasn't the
@@ -1397,9 +1781,9 @@ a fix that was already tried, and lets a red test be tightened.
 Android device tests now count as test runs, including a Gradle call with
 an environment prefix (#95).
 
-- **What was missing.** consuming-project #183 runs instrumented tests through
+- **What was missing.** A consuming project's issue 183 runs instrumented tests through
   AGP 9's `com.android.kotlin.multiplatform.library` with
-  `./gradlew :sdk:app:connectedAndroidDeviceTest`, prefixed with
+  `./gradlew :sdk:sample:connectedAndroidDeviceTest`, prefixed with
   `ANDROID_SERIAL=emulator-5554` to keep off an attached phone. Neither
   the task nor the prefixed call was recognized as a test run. So a
   device test's compile red went unrecorded, and the TDD gate judged the
@@ -1425,7 +1809,7 @@ inside an app, such as an iOS Keychain adapter run from a device harness
 count as test runs.
 
 - **What was missing.** The iOS Keychain refuses an unsigned Kotlin/Native
-  simulator test process (errSecNotAvailable). In consuming-project #187, the
+  simulator test process (errSecNotAvailable). In a consuming project's issue 187, the
   Keychain adapter could only be checked by a shared contract run in the
   device harness, which logs the failing check names. On 0.4.23:
   - The TDD judge accepted that run as the red for the contract's
@@ -1523,7 +1907,7 @@ packages aren't installed (#90).
     the main checkout's config, whose rules don't cover paths outside the
     project. So a `sed -i` on a scoped file in the sibling was allowed with
     no output, and globs anchored at the project root (the spec layer, for
-    one) missed Write and Edit too. Seen in consuming-project on 0.4.21: a
+    one) missed Write and Edit too. Seen in a consuming project on 0.4.21: a
     session in a sibling worktree wrote scoped `.feature` files with a
     `python3` heredoc and nothing blocked it.
   - Kiro: the shim takes its root from its own location. In a sibling
@@ -1557,8 +1941,8 @@ it. On by default (#79).
   write actions only. A file changed from the shell (`sed -i`,
   `cat > file <<EOF`, a `python3 - <<'EOF' … open(p, 'w')` script)
   reached Probity as a command and passed unjudged. Seen in
-  timesheet-tracker on 0.4.16, and on 0.4.20 through kiro-cli in
-  consuming-project: a green step on a scoped `jvmMain` file made by a
+  one consuming project on 0.4.16, and on 0.4.20 through kiro-cli in
+  another: a green step on a scoped `jvmMain` file made by a
   Python heredoc passed, while the same session's write-tool edits
   were judged and blocked 3 times.
 - **Now:** `forbidShellWritesToScopedFiles` (in `rules/shell-writes.ts`)
@@ -1593,7 +1977,7 @@ spend limit. Opt-in.
 
 - **What was missing.** The judged rules (the TDD gate and the other AI
   rules) ask Probity's default judge: the Claude Agent SDK on the
-  user's Claude login. In consuming-project, the org's monthly Claude spend
+  user's Claude login. In a consuming project, the org's monthly Claude spend
   limit was hit twice in a week. Every judged write then failed closed
   ("judge returned no verdict … spend limit"), including writes made in
   kiro-cli through the Kiro shim, since the shim asks the same judge.
@@ -1635,7 +2019,7 @@ spend limit. Opt-in.
   accumulate in that directory, one per verdict.
   `withJudgeFailureDiagnostics` reports "<name> judge unavailable" as
   an infrastructure failure, not as a policy deny, and doesn't retry it.
-- **Measured** on the #80 replica (the consuming-project #145 session: port,
+- **Measured** on the #80 replica (the session from a consuming project's issue 145: port,
   store, use case, fake and test on disk, plus a hand-written
   transcript), through the KMP preset's TDD rule, 5 runs per case.
   Allowed counts:
@@ -1724,7 +2108,7 @@ The Kotlin and KMP TDD judge no longer blocks a new port method that a
 failing test needs (#80). It also stops repeating a fix that was already
 tried, and lets a red test be tightened.
 
-- **What went wrong.** In consuming-project #145, a test read Sudo A online,
+- **What went wrong.** In a consuming project's issue 145, a test read Sudo A online,
   went offline, then expected Sudo B's messages from the local store. B
   was never read online. The gateway port (`TextMessageGateway`) could
   only read one Sudo at a time, so no store logic could make the test
@@ -1803,7 +2187,7 @@ separate app that consumes it as a library. Opt-in.
     source to scan at all.
 - **Opt-in, unlike JS.** `kotlinRuleEntries` and `kmpRuleEntries` get
   a `drivingAdapterGlobs` option with **no default**. A core-only repo
-  (consuming-project has no `@Composable` files) has no UI, so a default glob
+  (a consuming project has no `@Composable` files) has no UI, so a default glob
   would only show up as `DEAD SCOPE`. Upgrading changes nothing until
   the option is set. When set, the block is listed before the TDD
   judge, and `coreGlobs` are excluded from it (in KMP, that keeps
@@ -1833,16 +2217,16 @@ separate app that consumes it as a library. Opt-in.
 - **Export scanning (all presets).** Nested worktrees and submodules
   (a directory with a `.git` file, such as `.claude/worktrees/*`) are
   skipped, as the parity rule already does (#55). Paths are printed
-  relative to the directory the modules share. On consuming-project, the
+  relative to the directory the modules share. On a consuming project, the
   worktree copies would otherwise have filled the cap several times
   over. Kotlin nested types (mostly sealed-outcome cases) are left out,
-  which takes consuming-project's core list from 29,000 to 13,000 characters.
+  which takes a consuming project's core list from 29,000 to 13,000 characters.
 - **Shared block.** `presets/driving-adapter.ts` (`drivingAdapterBlock`)
   builds the block for all three presets. The JS preset's wiring is
   unchanged.
 - **Measured** with Probity's real Claude Code judge, wired as the KMP
   preset wires it, 5 runs per case.
-  - **consuming-project's CLI** (`cli/src/main/**/commands/**`, its real
+  - **A consuming project's CLI** (`cli/src/main/**/commands/**`, its real
     `coreGlobs`, `coreExportsInJudge: true`):
     - Allowed: four real writes (adding the real `sudos delete`
       command, the real `RegisterCommand` with its extra read for
@@ -1861,12 +2245,12 @@ separate app that consumes it as a library. Opt-in.
     also correct (39/39 verdicts, 1 run failed on the judge's login).
     So the addendum is guidance these cases didn't need, not a measured
     fix.
-- **Scope.** `probity-scope-report` was run on consuming-project's tree from
+- **Scope.** `probity-scope-report` was run on a consuming project's tree from
   a scratch copy of its config. Relative globs are anchored to the
   config's own directory, so that copy used the unanchored
   `**/cli/src/main/**/commands/**`. It reported the block with no
   warning but also matched `.claude/worktrees/` copies (123 files). In
-  consuming-project's own config, the anchored `cli/src/main/**/commands/**`
+  a consuming project's own config, the anchored `cli/src/main/**/commands/**`
   matches the 31 command files. A scope-report test confirms the block
   leaves out `Composition.kt`.
 - New exports: `drivingAdapterBlock` (`presets/driving-adapter`).

@@ -90,6 +90,77 @@ export default { rules: [reviewedBlock({ files: ['ui/**', { glob: '!ui/**/*Scree
   assert.match(route(dir).stdout, /^code-reviewer\|.*obligation thin-rendering: renders only/m)
 })
 
+test('should show a routed reviewer\'s skip policy in text and json, and none for a route without one', (t) => {
+  const { dir, write } = repo(t)
+  write('probity.config.mjs', `
+export const review = {
+  routes: [
+    { agent: 'design-conformance-reviewer', why: 'UI sources changed', paths: ['ui/**'], skip: ['no-visual-change', 'no-design-source'] },
+    { agent: 'security-auditor', why: 'auth', paths: ['ui/auth/**'], skip: 'never' },
+    { agent: 'silent-failure-hunter', why: 'error handling', added: /runCatching/ },
+  ],
+}
+export default { rules: [] }
+`)
+  write('ui/auth/Login.kt', 'val a = runCatching { 1 }\n')
+  const text = route(dir)
+  assert.equal(text.status, 0, text.stderr)
+  assert.equal(
+    text.stdout,
+    'design-conformance-reviewer|UI sources changed|skip: no-visual-change, no-design-source\n' +
+      'security-auditor|auth|skip: never\n' +
+      'silent-failure-hunter|error handling\n',
+  )
+  const json = JSON.parse(route(dir, ['--format', 'json']).stdout)
+  assert.deepEqual(json.agents, [
+    { agent: 'design-conformance-reviewer', why: ['UI sources changed'], skip: ['no-visual-change', 'no-design-source'], skipWhy: ['UI sources changed'], triggers: ['ui/auth/Login.kt'] },
+    { agent: 'security-auditor', why: ['auth'], skip: 'never', skipWhy: ['auth'], triggers: ['ui/auth/Login.kt'] },
+    { agent: 'silent-failure-hunter', why: ['error handling'] },
+  ])
+})
+
+// Issue #287: a why or check is display text. The config loads, the JSON
+// output carries it escaped, and the text output refuses it by name.
+test('should exit 2 in text output on a why that would break an agent|why line, and still print json', (t) => {
+  const { dir, write } = repo(t)
+  write('probity.config.mjs', `
+export const review = { routes: [{ agent: 'design-conformance-reviewer', why: 'UI | design', paths: ['ui/**'] }] }
+export default { rules: [] }
+`)
+  write('ui/Screen.kt', 'x\n')
+  const res = route(dir)
+  assert.equal(res.status, 2, res.stdout)
+  assert.equal(res.stdout, '')
+  assert.match(res.stderr, /Invalid review route for design-conformance-reviewer: why "UI \| design" holds a \|, a line break or another control character/)
+  const json = route(dir, ['--format', 'json'])
+  assert.equal(json.status, 0, json.stderr)
+  assert.deepEqual(JSON.parse(json.stdout).agents, [{ agent: 'design-conformance-reviewer', why: ['UI | design'] }])
+})
+
+test('should exit 2 in text output on an obligation check with a line break, naming the obligation', (t) => {
+  const { dir, write } = repo(t)
+  write('probity.config.mjs', `
+import { reviewedBlock } from '${join(HERE, '..', 'rules', 'review-obligations.ts')}'
+export const review = { fallback: ['code-reviewer'] }
+export default { rules: [reviewedBlock({ files: ['ui/**', { glob: '!ui/**/*Screen.kt', id: 'thin-rendering', reviewWith: 'code-reviewer', check: 'renders\\nonly', reason: 'thin' }], rules: [] })] }
+`)
+  write('ui/notes/NotesScreen.kt', 'Text(title)\n')
+  const res = route(dir)
+  assert.equal(res.status, 2, res.stdout)
+  assert.match(res.stderr, /Invalid review obligation "thin-rendering": check "renders\\nonly" holds a \|/)
+})
+
+test('should exit 2 on a malformed skip policy, naming the route', (t) => {
+  const { dir, write } = repo(t)
+  write('probity.config.mjs', `
+export const review = { routes: [{ agent: 'design-conformance-reviewer', why: 'ui', paths: ['ui/**'], skip: [] }] }
+export default { rules: [] }
+`)
+  const res = route(dir)
+  assert.equal(res.status, 2)
+  assert.match(res.stderr, /Invalid review route for design-conformance-reviewer: an empty list would refuse every skip/)
+})
+
 test('should warn when review.root lies outside the repository (another worktree)', (t) => {
   const { dir, write } = repo(t)
   write('probity.config.mjs', `

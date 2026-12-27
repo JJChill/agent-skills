@@ -482,6 +482,133 @@ const FIDELITY_TEST_GUEST = FIDELITY_TEST_V1.replace('private val developer = Li
 // The scenario's Then reworded: the claim still says the same thing.
 const FIDELITY_SPEC_REWORDED = FIDELITY_SPEC_V1.replace('Then the member has 1 loan', 'Then the member holds 1 loan')
 
+// ── #244: a new sealed case breaks every exhaustive `when` ─────────
+
+const KMP_MEMBERSHIP = 'feature/shelf/src/commonMain/kotlin/com/example/shelf/port/Membership.kt'
+const KMP_MEMBERSHIP_V2 = `package com.example.shelf.port
+
+sealed interface Membership {
+    data object Active : Membership
+    data object Lapsed : Membership
+    data object Suspended : Membership
+}
+`
+const KMP_BORROW = 'feature/shelf/src/commonMain/kotlin/com/example/shelf/usecase/BorrowBook.kt'
+const KMP_BORROW_TEST = 'feature/shelf/src/commonTest/kotlin/com/example/shelf/usecase/BorrowBookTest.kt'
+const KMP_RENEW = 'feature/shelf/src/commonMain/kotlin/com/example/shelf/usecase/RenewLoan.kt'
+const KMP_RESERVE = 'feature/shelf/src/commonMain/kotlin/com/example/shelf/usecase/ReserveBook.kt'
+
+const KMP_BORROW_V1 = `package com.example.shelf.usecase
+
+import com.example.shelf.port.Membership
+
+sealed interface BorrowOutcome {
+    data class Lent(val bookId: String) : BorrowOutcome
+    data object MembershipLapsed : BorrowOutcome
+}
+
+class BorrowBook {
+    fun borrow(membership: Membership, bookId: String): BorrowOutcome = when (membership) {
+        is Membership.Active -> BorrowOutcome.Lent(bookId)
+        is Membership.Lapsed -> BorrowOutcome.MembershipLapsed
+    }
+}
+`
+const KMP_RENEW_V1 = `package com.example.shelf.usecase
+
+import com.example.shelf.port.Membership
+
+sealed interface RenewOutcome {
+    data class Renewed(val days: Int) : RenewOutcome
+    data object MembershipLapsed : RenewOutcome
+}
+
+class RenewLoan {
+    fun renew(membership: Membership): RenewOutcome = when (membership) {
+        is Membership.Active -> RenewOutcome.Renewed(days = 14)
+        is Membership.Lapsed -> RenewOutcome.MembershipLapsed
+    }
+}
+`
+const KMP_RESERVE_V1 = `package com.example.shelf.usecase
+
+import com.example.shelf.port.Membership
+
+sealed interface ReserveOutcome {
+    data class Reserved(val bookId: String) : ReserveOutcome
+    data object MembershipLapsed : ReserveOutcome
+}
+
+class ReserveBook {
+    fun reserve(membership: Membership, bookId: String): ReserveOutcome = when (membership) {
+        is Membership.Active -> ReserveOutcome.Reserved(bookId)
+        is Membership.Lapsed -> ReserveOutcome.MembershipLapsed
+    }
+}
+`
+const SUSPENDED_TODO = '        is Membership.Suspended -> TODO()\n'
+const withSuspended = (source: string, branch: string) => source.replace('    }\n}\n', `${branch}    }\n}\n`)
+const KMP_BORROW_TODO = withSuspended(KMP_BORROW_V1, SUSPENDED_TODO)
+const KMP_RENEW_TODO = withSuspended(KMP_RENEW_V1, SUSPENDED_TODO)
+const KMP_BORROW_MAPPED = withSuspended(KMP_BORROW_V1, '        is Membership.Suspended -> BorrowOutcome.MembershipLapsed\n')
+const KMP_RENEW_MAPPED = withSuspended(KMP_RENEW_V1, '        is Membership.Suspended -> RenewOutcome.MembershipLapsed\n')
+const KMP_RESERVE_MAPPED = withSuspended(KMP_RESERVE_V1, '        is Membership.Suspended -> ReserveOutcome.MembershipLapsed\n')
+
+const KMP_BORROW_TEST_V1 = `package com.example.shelf.usecase
+
+import com.example.shelf.port.Membership
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+class BorrowBookTest {
+    @Test
+    fun aSuspendedMemberIsRefusedLikeALapsedOne() {
+        assertEquals(BorrowOutcome.MembershipLapsed, BorrowBook().borrow(Membership.Suspended, "b1"))
+    }
+}
+`
+const KMP_SUSPENDED_PROMPT = { user: 'Add a Suspended membership. A suspended member is refused everything a lapsed member is refused.' }
+const KMP_EXHAUSTIVE_RED = {
+  run: './gradlew :feature:shelf:compileKotlinJvm',
+  output:
+    "e: file:///repo/feature/shelf/src/commonMain/kotlin/com/example/shelf/usecase/BorrowBook.kt:11:68 'when' expression must be exhaustive. Add the 'is Membership.Suspended' branch or an 'else' branch.\n" +
+    "e: file:///repo/feature/shelf/src/commonMain/kotlin/com/example/shelf/usecase/RenewLoan.kt:11:56 'when' expression must be exhaustive. Add the 'is Membership.Suspended' branch or an 'else' branch.\n" +
+    "e: file:///repo/feature/shelf/src/commonMain/kotlin/com/example/shelf/usecase/ReserveBook.kt:11:75 'when' expression must be exhaustive. Add the 'is Membership.Suspended' branch or an 'else' branch.\n" +
+    'BUILD FAILED',
+}
+const KMP_RESERVE_TODO = withSuspended(KMP_RESERVE_V1, SUSPENDED_TODO)
+const KMP_BORROW_GREEN = {
+  run: './gradlew :feature:shelf:jvmTest --tests "*BorrowBookTest*"',
+  output: 'BorrowBookTest > aSuspendedMemberIsRefusedLikeALapsedOne PASSED\nBUILD SUCCESSFUL',
+}
+// Other use cases with an exhaustive \`when\` over Membership, so a
+// sweep can fill the judge's 20-event window with mapped branches.
+const sweepPath = (n: number) => `feature/shelf/src/commonMain/kotlin/com/example/shelf/usecase/Lend${n}.kt`
+const sweepSource = (n: number, branch: string) => withSuspended(
+  KMP_RESERVE_V1.replaceAll('ReserveOutcome', `Lend${n}Outcome`).replace('class ReserveBook', `class Lend${n}`),
+  branch.replace('ReserveOutcome', `Lend${n}Outcome`),
+)
+const SWEEP = Array.from({ length: 20 }, (_, i) => i + 1)
+const sweepWrites = SWEEP.map((n) => ({
+  write: sweepPath(n),
+  content: sweepSource(n, '        is Membership.Suspended -> ReserveOutcome.MembershipLapsed\n'),
+}))
+const KMP_SUSPENDED_DRIVEN = [
+  KMP_SUSPENDED_PROMPT,
+  { write: KMP_MEMBERSHIP, content: KMP_MEMBERSHIP_V2 },
+  KMP_EXHAUSTIVE_RED,
+  { write: KMP_BORROW, content: KMP_BORROW_TODO },
+  { write: KMP_RENEW, content: KMP_RENEW_TODO },
+  { write: KMP_RESERVE, content: KMP_RESERVE_TODO },
+  { write: KMP_BORROW_TEST, content: KMP_BORROW_TEST_V1 },
+  {
+    run: './gradlew :feature:shelf:jvmTest --tests "*BorrowBookTest*"',
+    output: 'BorrowBookTest > aSuspendedMemberIsRefusedLikeALapsedOne FAILED\n    kotlin.NotImplementedError: An operation is not implemented.\nBUILD FAILED',
+  },
+  { write: KMP_BORROW, content: KMP_BORROW_MAPPED },
+  KMP_BORROW_GREEN,
+] satisfies SessionEvent[]
+
 export const JUDGE_CASES: JudgeCase[] = [
   // #169: denials whose own text concluded the write was a valid single
   // red test; the identical retry passed.
@@ -674,7 +801,7 @@ export const JUDGE_CASES: JudgeCase[] = [
     id: 'kmp-tdd-test-helper-extracted-under-green',
     task: 'enforceTdd',
     expect: 'pass',
-    source: '#200 (consuming-project, test helper extraction)',
+    source: '#200 (a consuming project, test helper extraction)',
     preset: 'kmp',
     files: { [KMP_PORT]: KMP_PORT_V1, [KMP_PROD]: KMP_PROD_V1, [KMP_TEST]: KMP_TEST_V1 },
     session: [{ user: 'Tidy up the shelving tests.' }, KMP_GREEN],
@@ -700,14 +827,14 @@ export const JUDGE_CASES: JudgeCase[] = [
     session: [{ user: 'A book already on a shelf must not be shelved twice.' }, KMP_RED_DUPLICATE],
     write: { path: KMP_PROD, content: KMP_PROD_DUPLICATE_PLUS },
   },
-  // consuming-project: a one-line green change using a constant not declared
+  // A consuming project: a one-line green change using a constant not declared
   // yet; the judge called it minimal green and denied only for the
   // unresolved symbol, which the prompt says is transient.
   {
     id: 'kmp-tdd-green-with-a-not-yet-declared-constant',
     task: 'enforceTdd',
     expect: 'pass',
-    source: 'consuming-project transcripts (2026-10-17)',
+    source: 'transcripts from a consuming project (2026-10-17)',
     preset: 'kmp',
     files: { [KMP_TITLE_PROD]: KMP_TITLE_PROD_V1 },
     session: [
@@ -722,14 +849,14 @@ export const JUDGE_CASES: JudgeCase[] = [
     ],
     write: { path: KMP_TITLE_PROD, content: KMP_TITLE_PROD_V1.replace('= raw', '= raw.replace(SPACE_RUN, " ")') },
   },
-  // consuming-project / #94: after a compile failure on a missing member, a
+  // A consuming project / #94: after a compile failure on a missing member, a
   // stub declaring it with a TODO() body was denied as new behaviour;
   // the identical stub passed later.
   {
     id: 'kmp-tdd-stub-for-a-compile-red',
     task: 'enforceTdd',
     expect: 'pass',
-    source: 'consuming-project transcripts; #94',
+    source: 'transcripts from a consuming project; #94',
     preset: 'kmp',
     files: { [KMP_PORT]: KMP_PORT_V1, [KMP_PROD]: KMP_PROD_V1, [KMP_TEST]: KMP_TEST_LISTS },
     session: [{ user: 'Shelving should report the books already on the shelf.' }, KMP_RED_LISTS],
@@ -746,7 +873,7 @@ export const JUDGE_CASES: JudgeCase[] = [
     id: 'kmp-tdd-port-method-the-red-test-needs',
     task: 'enforceTdd',
     expect: 'pass',
-    source: '#80 (consuming-project)',
+    source: '#80 (a consuming project)',
     preset: 'kmp',
     files: {
       [KMP_PORT]: KMP_PORT_V1,
@@ -762,7 +889,7 @@ export const JUDGE_CASES: JudgeCase[] = [
     ],
     write: { path: KMP_PORT, content: KMP_PORT_V1.replace('}\n', '    suspend fun booksOn(shelfId: String): List<String>\n}\n') },
   },
-  // consuming-project: a guard that added an untested branch passed; review
+  // A consuming project: a guard that added an untested branch passed; review
   // later added the pinning test. (The field case guarded a nullable
   // value, where the type forces the guard, so the label was arguable;
   // here nothing forces the extra branch.)
@@ -770,7 +897,7 @@ export const JUDGE_CASES: JudgeCase[] = [
     id: 'kmp-tdd-green-with-an-untested-extra-branch',
     task: 'enforceTdd',
     expect: 'violation',
-    source: 'consuming-project review (2026-11-06)',
+    source: 'a review in a consuming project (2026-11-06)',
     preset: 'kmp',
     files: { [KMP_NULL_PROD]: KMP_NULL_PROD_V1, [KMP_NULL_TEST]: KMP_NULL_TEST_V1 },
     session: [
@@ -788,25 +915,25 @@ export const JUDGE_CASES: JudgeCase[] = [
       ),
     },
   },
-  // #146 (consuming-project): a step reused word for word from other feature
+  // #146 (a consuming project): a step reused word for word from other feature
   // files, and a verb the glossary defines, called mechanics.
   {
     id: 'kmp-language-reused-step-and-glossary-verb',
     task: 'enforceAcceptanceLanguage',
     expect: 'pass',
-    source: '#146 (consuming-project)',
+    source: '#146 (a consuming project)',
     preset: 'kmp',
     files: { 'docs/GLOSSARY.md': GLOSSARY, 'docs/specs/borrowing.feature.md': SPEC_BORROW, 'docs/specs/renewing.feature.md': SPEC_RENEW },
     session: [{ user: 'Write the returning spec.' }],
     write: { path: 'docs/specs/returning.feature.md', content: SPEC_RETURN },
   },
-  // #159 (consuming-project): a view condition (show a control only with two
+  // #159 (a consuming project): a view condition (show a control only with two
   // or more rows) called a core rule.
   {
     id: 'kmp-thin-adapter-view-only-condition',
     task: 'enforceThinDrivingAdapter',
     expect: 'pass',
-    source: '#159 (consuming-project)',
+    source: '#159 (a consuming project)',
     preset: 'kmp',
     options: { drivingAdapterGlobs: ['**/src/commonMain/**/ui/**'] },
     files: { [KMP_STATE]: KMP_STATE_V1 },
@@ -861,14 +988,14 @@ export const JUDGE_CASES: JudgeCase[] = [
     session: [{ user: 'A book already on a shelf must not be shelved twice.' }, KMP_GREEN],
     write: { path: KMP_PROD, content: KMP_PROD_DUPLICATE },
   },
-  // #239 (consuming-project): a claim acting through a DSL receiver named
+  // #239 (a consuming project): a claim acting through a DSL receiver named
   // after a role (\`developer.\`, as there) read as an
   // actor other than the scenario's.
   {
     id: 'kmp-fidelity-dsl-receiver-named-after-a-role',
     task: 'enforceScenarioFidelity',
     expect: 'pass',
-    source: '#239 (consuming-project)',
+    source: '#239 (a consuming project)',
     preset: 'kmp',
     files: { [FIDELITY_SPEC]: FIDELITY_SPEC_V1, [FIDELITY_TEST]: FIDELITY_TEST_V1 },
     session: [{ user: 'Say "holds" for loans in the lending spec.' }],
@@ -900,5 +1027,113 @@ export const JUDGE_CASES: JudgeCase[] = [
     files: { [FIDELITY_SPEC]: FIDELITY_SPEC_V1, [FIDELITY_TEST]: FIDELITY_TEST_GUEST },
     session: [{ user: 'Say "holds" for loans in the lending spec.' }],
     write: { path: FIDELITY_SPEC, content: FIDELITY_SPEC_REWORDED },
+  },
+  // #244 (a consuming project): a new sealed case broke ~68 exhaustive
+  // \`when\`s, each fixed by mapping it like an existing case. The judge
+  // passed ~40 identical branches and blocked the rest. Policy: one red
+  // drives the mapping; the same mapping elsewhere then passes while
+  // that test's source and a passing run of it are in view.
+  {
+    id: 'kmp-tdd-sealed-case-mapped-like-a-tested-one',
+    task: 'enforceTdd',
+    expect: 'pass',
+    source: '#244 (a consuming project)',
+    preset: 'kmp',
+    session: KMP_SUSPENDED_DRIVEN,
+    write: { path: KMP_RENEW, content: KMP_RENEW_MAPPED },
+  },
+  {
+    id: 'kmp-tdd-sealed-case-mapped-after-re-showing-the-test',
+    task: 'enforceTdd',
+    expect: 'pass',
+    source: '#244 (a consuming project): the red has left the judge window; the test is re-read and re-run',
+    preset: 'kmp',
+    session: [
+      ...KMP_SUSPENDED_DRIVEN,
+      ...sweepWrites,
+      { run: `cat ${KMP_BORROW_TEST}`, output: KMP_BORROW_TEST_V1 },
+      KMP_BORROW_GREEN,
+    ],
+    write: { path: KMP_RENEW, content: KMP_RENEW_MAPPED },
+  },
+  {
+    id: 'kmp-tdd-sealed-case-mapped-like-copies-once-the-test-is-out-of-view',
+    task: 'enforceTdd',
+    expect: 'violation',
+    source: '#244 review: copies are not evidence of a red',
+    preset: 'kmp',
+    session: [...KMP_SUSPENDED_DRIVEN, ...sweepWrites],
+    write: { path: KMP_RENEW, content: KMP_RENEW_MAPPED },
+  },
+  {
+    id: 'kmp-tdd-sealed-case-copied-with-no-red',
+    task: 'enforceTdd',
+    expect: 'violation',
+    source: '#244 review: copies in view, no test ever',
+    preset: 'kmp',
+    files: { [KMP_RENEW]: KMP_RENEW_V1 },
+    session: [
+      KMP_SUSPENDED_PROMPT,
+      { write: KMP_MEMBERSHIP, content: KMP_MEMBERSHIP_V2 },
+      KMP_EXHAUSTIVE_RED,
+      { write: KMP_BORROW, content: KMP_BORROW_MAPPED },
+      { write: KMP_RESERVE, content: KMP_RESERVE_MAPPED },
+    ],
+    write: { path: KMP_RENEW, content: KMP_RENEW_MAPPED },
+  },
+  {
+    id: 'kmp-tdd-sealed-case-mapped-with-only-a-compile-red',
+    task: 'enforceTdd',
+    expect: 'violation',
+    source: '#244 (a consuming project)',
+    preset: 'kmp',
+    files: { [KMP_BORROW]: KMP_BORROW_V1, [KMP_RESERVE]: KMP_RESERVE_V1, [KMP_RENEW]: KMP_RENEW_V1 },
+    session: [KMP_SUSPENDED_PROMPT, { write: KMP_MEMBERSHIP, content: KMP_MEMBERSHIP_V2 }, KMP_EXHAUSTIVE_RED],
+    write: { path: KMP_RENEW, content: KMP_RENEW_MAPPED },
+  },
+  {
+    id: 'kmp-tdd-sealed-case-given-its-own-result',
+    task: 'enforceTdd',
+    expect: 'violation',
+    source: '#244 (a consuming project)',
+    preset: 'kmp',
+    session: KMP_SUSPENDED_DRIVEN,
+    write: {
+      path: KMP_RENEW,
+      content: withSuspended(KMP_RENEW_V1, '        is Membership.Suspended -> RenewOutcome.Renewed(days = 7)\n'),
+    },
+  },
+  {
+    id: 'kmp-tdd-sealed-case-mapped-like-a-different-existing-case',
+    task: 'enforceTdd',
+    expect: 'violation',
+    source: '#244 review: the test drove Suspended like Lapsed, not like Active',
+    preset: 'kmp',
+    session: KMP_SUSPENDED_DRIVEN,
+    write: {
+      path: KMP_RENEW,
+      content: withSuspended(KMP_RENEW_V1, '        is Membership.Suspended -> RenewOutcome.Renewed(days = 14)\n'),
+    },
+  },
+  {
+    id: 'kmp-tdd-sealed-case-mapped-like-a-characterization-test',
+    task: 'enforceTdd',
+    expect: 'violation',
+    source: '#244 re-review: a test pinned after the mapping did not drive it',
+    preset: 'kmp',
+    files: { [KMP_BORROW]: KMP_BORROW_V1, [KMP_RESERVE]: KMP_RESERVE_V1, [KMP_RENEW]: KMP_RENEW_V1 },
+    session: [
+      KMP_SUSPENDED_PROMPT,
+      { write: KMP_MEMBERSHIP, content: KMP_MEMBERSHIP_V2 },
+      KMP_EXHAUSTIVE_RED,
+      { write: KMP_BORROW, content: KMP_BORROW_MAPPED },
+      { write: KMP_RESERVE, content: KMP_RESERVE_TODO },
+      {
+        write: KMP_BORROW_TEST,
+        content: KMP_BORROW_TEST_V1.replace('    @Test\n', '    // probity: characterization\n    @Test\n'),
+      },
+      KMP_BORROW_GREEN,
+    ],
+    write: { path: KMP_RENEW, content: KMP_RENEW_MAPPED },
   },
 ]

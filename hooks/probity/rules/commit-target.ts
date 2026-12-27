@@ -24,13 +24,13 @@ export const GIT_COMMIT =
 // is not a commit (issue #121). Every other command might run the text
 // (a shell, `eval`, `xargs`, `find -exec`, an interpreter), so for those
 // the words still count wherever they appear.
-const DATA_COMMANDS = new Set([
+export const DATA_COMMANDS = new Set([
   'cat', 'echo', 'printf', 'tee', 'gh', 'glab', 'grep', 'egrep', 'fgrep', 'rg', 'head', 'tail',
   'wc', 'jq', 'yq', 'ls', 'mkdir', 'touch', 'cd', 'pushd', 'popd', 'test', '[', 'true', 'false',
   'sort', 'uniq', 'cut', 'tr', 'diff', 'column', 'base64', 'pbcopy',
 ])
 // git's global options that take a separate value (`git -C <dir> commit`).
-const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix'])
+export const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix'])
 export function gitSubcommand(args: string[]): string | undefined {
   for (let k = 0; k < args.length; k++) {
     const arg = args[k]!
@@ -78,15 +78,16 @@ export function canonical(path: string): string {
 }
 
 // The directory a `git commit` command acts in: `git -C <dir>`, else a
-// leading `cd <dir> &&`, else the hook's own working directory.
-export function commitDirectory(command: string): string {
+// leading `cd <dir> &&`, else `from` (default: the hook's own working
+// directory), against which a relative one resolves.
+export function commitDirectory(command: string, from: string = process.cwd()): string {
   const unquote = (value: string) => value.replace(/^(['"])(.*)\1$/, '$2')
   const gitDashC = command.match(/\bgit\s+-C\s+("[^"]+"|'[^']+'|\S+)[^;&|]*\bcommit\b/)
   const cd = command.match(/(?:^|&&|;)\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)[^]*\bgit\b[^;&|]*\bcommit\b/)
   const target = gitDashC?.[1] ?? cd?.[1]
-  if (!target) return process.cwd()
+  if (!target) return from
   const dir = unquote(target)
-  return isAbsolute(dir) ? dir : resolve(process.cwd(), dir)
+  return isAbsolute(dir) ? dir : resolve(from, dir)
 }
 
 export function gitToplevel(dir: string): string | null {
@@ -112,8 +113,8 @@ export function isWithin(parent: string, child: string): boolean {
  * tree is nested strictly inside `base` (a linked worktree or submodule
  * below the project); otherwise null, meaning "check `base` as usual".
  */
-export function nestedCommitTree(command: string, base: string): string | null {
-  const dir = commitDirectory(command)
+export function nestedCommitTree(command: string, base: string, from: string = process.cwd()): string | null {
+  const dir = commitDirectory(command, from)
   const top = existsSync(dir) ? gitToplevel(dir) : null
   if (!top) return null
   const [outer, inner] = [canonical(base), canonical(top)]

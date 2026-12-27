@@ -1,6 +1,6 @@
 import picomatch from 'picomatch'
 
-import { posix } from 'node:path'
+import { posix, resolve } from 'node:path'
 import type { Action, RuleBlock, RuleEntry } from '@nizos/probity'
 
 /**
@@ -82,6 +82,22 @@ export function actionMatchesFilesScope(
 }
 
 /**
+ * A files glob for one absolute path. Probity joins every glob that
+ * doesn't start with `**` onto the config's directory, so an absolute
+ * path can't be a glob as it stands; `**` followed by the path (glob
+ * characters escaped) passes through unanchored and matches that file.
+ * It also matches the same path nested under another root, which only
+ * a write outside the project could hit.
+ */
+export function exactPathGlob(path: string): string {
+  // Resolved first: `..` and `./` segments would never match a write's
+  // normalised path, and a relative path would become `**/docs/…`,
+  // matching that file in every package of a monorepo.
+  const posixPath = resolve(path).replace(/\\/g, '/').replace(/^\/+/, '')
+  return `**/${posixPath.replace(/[*?[\]{}()!+@|]/g, '\\$&')}`
+}
+
+/**
  * `**`-prefixed globs are intentional "match anywhere" patterns;
  * anchoring them at the config dir would defeat the user's intent.
  * Negations carry the same convention through the `!` prefix.
@@ -121,14 +137,21 @@ export function anchorEntries(
  * actions carry no `files` scope) pass through untouched, and an
  * empty `excludeGlobs` list is a no-op — the "disable it" escape
  * hatch a preset option exposes by accepting `[]`.
+ *
+ * A block whose `files` is empty (a glob option set to `[]`) is dropped,
+ * so its rules are off. Probity reads a list of negations alone as `**`
+ * minus them, so appending them would scope the block to every file, and
+ * its config loader turns an empty list into `[undefined]`, which throws
+ * on every write.
  */
 export function withExcludeGlobs(
   entries: readonly RuleEntry[],
   excludeGlobs: readonly string[],
 ): RuleEntry[] {
-  if (excludeGlobs.length === 0) return [...entries]
+  const kept = entries.filter((entry) => !(isRuleBlock(entry) && entry.files && entry.files.length === 0))
+  if (excludeGlobs.length === 0) return kept
   const negations = excludeGlobs.map((glob) => (glob.startsWith('!') ? glob : `!${glob}`))
-  return entries.map((entry) => {
+  return kept.map((entry) => {
     if (!isRuleBlock(entry) || !entry.files) return entry
     const [first, ...rest] = [...entry.files, ...negations]
     return { ...entry, files: [first!, ...rest] as const }

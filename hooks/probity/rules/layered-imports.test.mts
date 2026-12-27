@@ -231,6 +231,28 @@ test('Swift: a module import from a lower layer is blocked, the file placed by p
   assert.match(result.reason ?? '', /atoms → molecules/)
 })
 
+test('Swift: a relative paths glob is anchored at root, so its upward import blocks (#256 review)', async () => {
+  // Before this change a relative glob never matched the absolute path
+  // a write carries, so this layer order enforced nothing.
+  const rule = enforceLayeredImports({
+    root: '/proj',
+    layers: [
+      { name: 'atoms', packages: ['Atoms'], paths: ['Sources/Atoms/**'] },
+      { name: 'molecules', packages: ['Molecules'], paths: ['Sources/Molecules/**'] },
+    ],
+  })
+  const upward = await rule(
+    write('import Molecules\n', '/proj/Sources/Atoms/Badge.swift'),
+    onDisk(undefined),
+  )
+  assert.equal(upward.kind, 'violation')
+  const elsewhere = await rule(
+    write('import Molecules\n', '/other/Sources/Atoms/Badge.swift'),
+    onDisk(undefined),
+  )
+  assert.equal(elsewhere.kind, 'pass', 'anchored at root, not matched anywhere')
+})
+
 test('Swift: importing a lower module, or a system one, passes', async () => {
   const result = await swiftLayers(
     write('import SwiftUI\nimport struct Atoms.Icon\n', '/repo/Sources/Molecules/Card.swift'),

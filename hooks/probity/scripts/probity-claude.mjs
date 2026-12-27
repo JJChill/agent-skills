@@ -65,6 +65,35 @@
  * edits to it pass through to the normal permission flow while every
  * other call stays blocked, with a deny that says how to recover.
  *
+ * Claude Code lets a call through when its hook exits with a status
+ * other than 0 or 2, or runs past its timeout (issue #289). So a Probity
+ * run that ends without a verdict (a signal, or another exit without a
+ * deny) blocks the call, in any tree, and so does the wrapper itself
+ * failing: an error, an exit before it gave a verdict (13 for a config
+ * that never finishes loading, 1 for an error thrown from a callback),
+ * or still running 3 seconds past the deadline. A child that answered
+ * and exited keeps its verdict even when a process it started holds its
+ * pipe; the processes in its process group are stopped. A deny a rule's
+ * stdout output surrounds, which the host could not parse, goes to
+ * stdout alone and the rest to stderr; the last deny wins. The runs get
+ * a deadline PROBITY_CLAUDE_TIMEOUT_S seconds (a plain number; default
+ * 540, below Claude Code's 600) after the wrapper started, or an earlier
+ * PROBITY_HOOK_DEADLINE_MS from the host (a plain integer later than the
+ * wrapper's start); past it the wrapper stops each run's process group
+ * and blocks the call. A signal to the wrapper stops every process group
+ * still running before it ends with that signal, with nothing written
+ * to stdout. The runs themselves are supervised in
+ * probity-claude-runs.mjs.
+ *
+ * It also writes one decision line per hook call (issue #267). It takes
+ * `--debug` over: each run writes a private file in a `0700` temp
+ * directory, the user's own debug log (the first `--debug`, else
+ * PROBITY_DEBUG) gets each entry copied on, and the line is made from
+ * the run that answered (rules/decision-line.ts) and handed to a
+ * detached child (decision-log-writer.mjs) that the hook does not wait
+ * for. With PROBITY_DECISION_LOG off and no debug log asked for, no
+ * `--debug` is passed and no child starts.
+ *
  * Use it in place of the probity bin in `.claude/settings.json`:
  *
  *   "command": "cd \"$CLAUDE_PROJECT_DIR\" && ./node_modules/.bin/probity-claude"
@@ -74,22 +103,30 @@
  * directory's node_modules, exactly as the direct bin would be.
  */
 import { execFileSync, spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import {
   closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdtempSync,
   openSync,
   readFileSync,
   readSync,
+  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs'
 import Module, { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+
+import { OUTSIDE, decisionLogOff, formatDecisionLine } from './decision-log.mjs'
+import { forwardedSignal, runDeadline, runUntil, startProbity, timeoutWarning, timerDelay } from './probity-claude-runs.mjs'
 
 /** The sub-agent transcript for a payload, or null to keep the original. */
 export function subagentTranscript(payload) {
@@ -184,13 +221,64 @@ export function withoutRequestBlobs(path) {
   return copy
 }
 
+const RECORD_ID = /^[\w-]{1,128}$/
+
+/**
+ * The session record the agent-skills plugin's `probity-session-record`
+ * hook writes for a payload's session (and sub-agent), or null when its
+ * ids are unusable (issue #338). A claude.ai cloud project thread keeps
+ * the transcript in the host, so `transcript_path` names a file that is
+ * never in the container; the hook writes the calls' tool_use and
+ * tool_result lines here instead, in the transcript's format. Keep this
+ * in step with `sessionRecordPath` in hooks/probity-session-record.mjs
+ * (a test checks they agree): $PROBITY_SESSION_RECORD_DIR, else
+ * <$CLAUDE_CONFIG_DIR or ~/.claude>/probity/session-record, holding
+ * `<session_id>.jsonl` and `<session_id>.agent-<agent_id>.jsonl`.
+ */
+export function sessionRecordPath(payload, env = process.env) {
+  const { session_id: session, agent_id: agent } = payload ?? {}
+  if (typeof session !== 'string' || !RECORD_ID.test(session)) return null
+  if (agent !== undefined && (typeof agent !== 'string' || !RECORD_ID.test(agent))) return null
+  const own = env.PROBITY_SESSION_RECORD_DIR
+  const config = env.CLAUDE_CONFIG_DIR && isAbsolute(env.CLAUDE_CONFIG_DIR) ? env.CLAUDE_CONFIG_DIR : join(homedir(), '.claude')
+  const dir = own && isAbsolute(own) ? own : join(config, 'probity', 'session-record')
+  return join(dir, agent === undefined ? `${session}.jsonl` : `${session}.agent-${agent}.jsonl`)
+}
+
+/**
+ * The session record to read in place of a missing transcript, or null.
+ * The judged agent can write that file (issue #342), so it counts only in
+ * a cloud session, where Claude Code sets `CLAUDE_CODE_REMOTE` to `true`
+ * and the transcript can be out of reach. Elsewhere a missing transcript
+ * is an empty history. Under Kiro it never counts: the shim leaves
+ * `transcript_path` out when it can't translate Kiro's own session.
+ */
+function recordForMissingTranscript(payload, transcript, env) {
+  if (env.CLAUDE_CODE_REMOTE !== 'true') return null
+  if (fromKiroShim(env) || harnessOf(env, payload) === 'kiro') return null
+  if (typeof transcript === 'string' && transcript !== '' && existsSync(transcript)) return null
+  const path = sessionRecordPath(payload, env)
+  return path && asRecorderLeavesIt(path) ? path : null
+}
+
+/** Whether `path` is a file as the recorder leaves it: regular, `0600`, one link, owned by this user. */
+function asRecorderLeavesIt(path) {
+  try {
+    const found = lstatSync(path)
+    return found.isFile() && (found.mode & 0o777) === 0o600 && found.nlink === 1 && found.uid === process.getuid?.()
+  } catch {
+    return false
+  }
+}
+
 /**
  * The stdin to hand Probity — the payload with its transcript repointed
- * at a sub-agent's transcript and/or at the tail of an oversized one,
+ * at a sub-agent's transcript, or at the session record when the
+ * transcript is missing, and/or at the tail of an oversized one,
  * without request blobs — plus a cleanup that deletes any temp copy.
  * Unparseable input passes through unchanged.
  */
-export function preparePayload(raw, limits = {}) {
+export function preparePayload(raw, limits = {}, env = process.env) {
   const unchanged = { input: raw, cleanup: () => {} }
   let payload
   try {
@@ -199,7 +287,8 @@ export function preparePayload(raw, limits = {}) {
     return unchanged
   }
   const original = payload?.transcript_path
-  const transcript = subagentTranscript(payload) ?? original
+  const found = subagentTranscript(payload) ?? original
+  const transcript = recordForMissingTranscript(payload, found, env) ?? found
   if (typeof transcript !== 'string') return unchanged
   const tail = transcriptTail(transcript, limits)
   const filtered = withoutRequestBlobs(tail ?? transcript)
@@ -377,6 +466,20 @@ export function landedInput(input, root, landedWithin) {
  * arrives as an absolute or `../` path from the main checkout.
  */
 export function writtenTrees(payload, projectDir, workDir, shellWritePaths) {
+  const skip = canonical(workDir)
+  const trees = new Set()
+  for (const { tree } of writeTargets(payload, projectDir, shellWritePaths)) {
+    if (tree && tree !== skip) trees.add(tree)
+  }
+  return [...trees]
+}
+
+/**
+ * Each path the shell-write screen reads from a Bash command, with the
+ * canonical tree whose config covers it, or null outside every tree.
+ * [] for any other call, or when the screen can't read the command.
+ */
+export function writeTargets(payload, projectDir, shellWritePaths) {
   const command = payload?.tool_input?.command
   if (payload?.tool_name !== 'Bash' || typeof command !== 'string' || !shellWritePaths) return []
   const cwd = typeof payload.cwd === 'string' ? payload.cwd : projectDir
@@ -387,15 +490,12 @@ export function writtenTrees(payload, projectDir, workDir, shellWritePaths) {
     return []
   }
   const project = canonical(projectDir)
-  const skip = canonical(workDir)
-  const trees = new Set()
-  for (const file of paths) {
+  return paths.map((file) => {
     const tree =
       probityDirectory({ cwd, tool_name: 'Edit', tool_input: { file_path: file } }, projectDir) ??
       (isBelow(project, canonical(file)) ? project : null)
-    if (tree && canonical(tree) !== skip) trees.add(canonical(tree))
-  }
-  return [...trees]
+    return { file, tree: tree ? canonical(tree) : null }
+  })
 }
 
 /** Whether `response` (Probity's stdout) is a deny. */
@@ -407,24 +507,139 @@ function isDeny(response) {
   }
 }
 
-/** Runs Probity in `dir` on `input`; resolves with its output and exit. */
-function runProbity(bin, args, dir, env, input) {
-  return new Promise((resolveRun) => {
-    const child = spawn(process.execPath, [bin, ...args], { cwd: dir, env, stdio: ['pipe', 'pipe', 'pipe'] })
-    const out = []
-    const err = []
-    child.stdout.on('data', (chunk) => out.push(chunk))
-    child.stderr.on('data', (chunk) => err.push(chunk))
-    child.stdin.end(input)
-    child.on('close', (code, signal) =>
-      resolveRun({
-        dir,
-        stdout: Buffer.concat(out).toString('utf8'),
-        stderr: Buffer.concat(err).toString('utf8'),
-        status: signal ? 1 : (code ?? 1),
-      }),
-    )
+/** The end (exclusive) of the JSON object that opens at `from`, before `limit`, or -1. */
+function objectEnd(text, from, limit) {
+  let depth = 0
+  let inString = false
+  for (let i = from; i < limit; i++) {
+    const c = text[i]
+    if (inString) {
+      if (c === '\\') i++
+      else if (c === '"') inString = false
+    } else if (c === '"') inString = true
+    else if (c === '{') depth++
+    else if (c === '}' && --depth === 0) return i + 1
+  }
+  return -1
+}
+
+const RESPONSE_START = '{"hookSpecificOutput"'
+
+/**
+ * A run's stdout read as its verdict. Empty output, and output that
+ * parses as JSON as a whole, stay exactly as they are. Otherwise
+ * something else wrote to stdout (a rule's `console.log`, say) around
+ * Probity's response, which the host could not parse: a deny is found
+ * inside it, the last one winning, and the rest becomes `noise`.
+ * Output with no deny in it stays as it is, even when it holds another
+ * response: read out of noise, an allow would skip the host's
+ * permission prompt. A response that parsed as a whole is never
+ * re-read.
+ *
+ * Probity writes its response as one `JSON.stringify` line starting
+ * with `{"hookSpecificOutput"`, and no such text can occur inside it
+ * (its quotes in strings are escaped). So each candidate is scanned
+ * only up to the end of its line or the next candidate, and the whole
+ * read stays linear in the output's length.
+ */
+export function hookVerdict(stdout) {
+  const unchanged = { stdout, noise: '' }
+  if (stdout.trim() === '') return unchanged
+  try {
+    JSON.parse(stdout)
+    return unchanged
+  } catch {
+    // Not one response: look inside it.
+  }
+  const starts = []
+  for (let at = stdout.indexOf(RESPONSE_START); at !== -1; at = stdout.indexOf(RESPONSE_START, at + RESPONSE_START.length)) {
+    starts.push(at)
+  }
+  let chosen = null
+  let lineEnd = -1
+  starts.forEach((at, index) => {
+    if (lineEnd < at) {
+      lineEnd = stdout.indexOf('\n', at)
+      if (lineEnd === -1) lineEnd = stdout.length
+    }
+    const end = objectEnd(stdout, at, Math.min(lineEnd, starts[index + 1] ?? stdout.length))
+    // Only a deny is read out of noise; any other response stays in it.
+    if (end !== -1 && isDeny(stdout.slice(at, end))) chosen = { at, end }
   })
+  if (!chosen) return unchanged
+  return { stdout: stdout.slice(chosen.at, chosen.end), noise: stdout.slice(0, chosen.at) + stdout.slice(chosen.end) }
+}
+
+/**
+ * Whether a run ended without an answer the host can act on. Probity
+ * itself always exits 0 with a response on stdout (empty for allow,
+ * a deny when a rule blocks, when a rule throws, when the config fails
+ * to load, or when the payload is bad), or 2 with a reason on stderr
+ * for a bad command line, which Claude Code blocks on. Anything else is
+ * a crash: a signal, a start that failed and a timeout all settle with
+ * status 1, and Claude Code would let any other status without a deny
+ * through.
+ */
+function hasNoAnswer(run) {
+  return run.status !== 0 && run.status !== 2 && !isDeny(run.stdout)
+}
+
+/**
+ * Which of the runs answers the call. The first deny that arrived in
+ * time stands (`run`), then a bad-command-line exit 2, which Claude
+ * Code blocks on. Otherwise the call is blocked when any tree timed out
+ * (`late`, every such run) or ended without an answer (`failed`, the
+ * first), since Claude Code would let it through. Else the first run's
+ * answer stands.
+ */
+export function pickAnswer(runs) {
+  const answer = runs.find((run) => isDeny(run.stdout) && !run.timedOut) ?? runs.find((run) => run.status === 2)
+  if (answer) return { run: answer }
+  const late = runs.filter((run) => run.timedOut)
+  if (late.length > 0) return { late }
+  const failed = runs.find(hasNoAnswer)
+  if (failed) return { failed }
+  return { run: runs[0] }
+}
+
+/** The deny reason for a run that ended without an answer (see {@link hasNoAnswer}). */
+export function noAnswerReason(run, command) {
+  const how = run.error
+    ? `could not start (${run.error})`
+    : run.signal
+      ? `was killed by ${run.signal}`
+      : `exited with status ${run.status}`
+  const tail = run.stderr.trim().slice(-500)
+  return (
+    `Probity: Probity in ${run.dir} ${how} without a verdict, so no rule judged this call and it is ` +
+    `blocked; to see the failure, run ${command} in ${run.dir} with the hook payload on stdin.` +
+    (tail ? ` Its stderr ended with: ${tail}` : '')
+  )
+}
+
+/**
+ * The deny reason for runs still going at the deadline. When the
+ * deadline had already passed before the runs could start (`passed`),
+ * it says so instead of a duration; when `seconds` rounds to nothing
+ * positive (a host deadline moments after the wrapper's start), it says
+ * the deadline passed while Probity ran. It never gives zero or
+ * negative seconds.
+ */
+export function timeoutReason(dirs, seconds, fromHost, passed = false) {
+  const where = dirs.join(', ')
+  const deadline = fromHost ? "the host's hook deadline" : 'the hook deadline'
+  const rounded = Math.round(seconds * 10) / 10
+  if (passed) {
+    return `Probity: ${deadline} had already passed before Probity could run in ${where}, so probity-claude blocks this call. Retry the call.`
+  }
+  const lets = fromHost ? 'the host lets a call through when its hook deadline passes' : 'Claude Code lets a call through when its hook times out'
+  if (!(rounded > 0)) {
+    return `Probity: Probity was still running in ${where} when ${deadline} passed, and ${lets}, so probity-claude blocks it. Retry the call.`
+  }
+  return (
+    `Probity: Probity took longer than ${rounded} second${rounded === 1 ? '' : 's'} in ${where}, and ${lets}, ` +
+    'so probity-claude blocks it. Retry the call.'
+  )
 }
 
 /**
@@ -454,11 +669,367 @@ export function isInstallCommand(command) {
   return typeof command === 'string' && INSTALL_COMMAND.test(command)
 }
 
-/** `args` with a relative `--debug <path>` anchored to `projectDir`, so the log stays put when Probity runs elsewhere. */
-export function debugArgs(args, projectDir) {
-  return args.map((arg, i) =>
-    args[i - 1] === '--debug' && !isAbsolute(arg) ? join(projectDir, arg) : arg,
-  )
+/**
+ * `args` without any `--debug <path>` pair, and the user's debug log:
+ * the first `--debug` path, else `env.PROBITY_DEBUG`, anchored to
+ * `projectDir` when relative; null when neither is given. As on
+ * origin/main, the word after a `--debug` is its path whatever it
+ * starts with, so `--debug --agent claude-code` names a log called
+ * `--agent` and leaves `claude-code` behind, which Probity ignores.
+ * Probity reads only the first `--debug`, so one left behind would
+ * replace the wrapper's private file. An empty first path, like an
+ * empty `PROBITY_DEBUG`, is no log, as Probity treats it, and
+ * PROBITY_DEBUG then applies. A `--debug` is bare only as the last
+ * word: then it stays when it is the first, so Probity still rejects
+ * the command line as before, and after a pair it is dropped, since
+ * Probity, reading only the first, never reached it.
+ */
+export function splitDebugArgs(args, projectDir, env = {}) {
+  const forwarded = []
+  let paired = false
+  let userLog = null
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--debug') {
+      if (i + 1 < args.length) {
+        const value = args[i + 1]
+        if (!paired && value !== '') userLog = isAbsolute(value) ? value : join(projectDir, value)
+        paired = true
+        i++
+        continue
+      }
+      if (paired) continue
+    }
+    forwarded.push(args[i])
+  }
+  const fromEnv = typeof env.PROBITY_DEBUG === 'string' ? env.PROBITY_DEBUG.trim() : ''
+  if (userLog === null && fromEnv) userLog = isAbsolute(fromEnv) ? fromEnv : join(projectDir, fromEnv)
+  return { args: forwarded, userLog }
+}
+
+const flag = (name) => (typeof constants[name] === 'number' ? constants[name] : 0)
+/** How the user's debug log is opened: append, created `0600`, never through a symlink or waiting on a FIFO. */
+const DEBUG_LOG_FLAGS = flag('O_WRONLY') | flag('O_APPEND') | flag('O_CREAT') | flag('O_NOFOLLOW') | flag('O_NONBLOCK')
+
+/**
+ * Appends each of `entries` (Buffers) to the user's debug log at `path`,
+ * in order: null when written, else a fixed reason. It must be a
+ * regular file of this user's with one link; its mode bits are left as
+ * they are, so a log Probity made `0644` keeps working. A missing
+ * directory is not made, as Probity's own `appendFile` does not. Never
+ * throws.
+ */
+export function appendDebugEntries(path, entries) {
+  if (entries.length === 0) return null
+  let fd
+  try {
+    fd = openSync(path, DEBUG_LOG_FLAGS, 0o600)
+    const stats = fstatSync(fd)
+    const uid = process.getuid?.()
+    if (!stats.isFile()) return 'not a regular file'
+    if (uid !== undefined && stats.uid !== uid) return 'owner'
+    if (stats.nlink !== 1) return 'links'
+    for (const entry of entries) {
+      for (let at = 0; at < entry.length; ) at += writeSync(fd, entry, at, entry.length - at)
+    }
+    return null
+  } catch (error) {
+    return typeof error?.code === 'string' && /^E[A-Z0-9]+$/.test(error.code) ? `open failed: ${error.code}` : 'error'
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {}
+    }
+  }
+}
+
+/** The program the decision line is handed to. */
+const WRITER = fileURLToPath(new URL('./decision-log-writer.mjs', import.meta.url))
+
+/** The only variables the writer gets: where the log goes, and what Node needs on Windows. */
+const WRITER_ENV = ['HOME', 'XDG_STATE_HOME', 'PROBITY_DECISION_LOG', 'PROBITY_DECISION_LOG_PATHS', 'SystemRoot']
+
+/**
+ * Hands one formatted decision line to `writer` in a detached child and
+ * returns at once: the line goes on its standard input (a command line
+ * shows in `ps`), the child shares no stdout or stderr with the hook,
+ * and nothing waits for it, so a stalled file system holds up only the
+ * child. A line fits in a pipe's buffer, so the write completes before
+ * this returns, even when the process exits right after. `start` is the
+ * spawn, for tests. Never throws.
+ */
+export function handOff(text, projectDir, env, writer = WRITER, start = spawn) {
+  try {
+    const childEnv = {}
+    for (const name of WRITER_ENV) if (typeof env[name] === 'string') childEnv[name] = env[name]
+    // windowsHide: a detached child on Windows gets a console of its own, which would show as a window.
+    const child = start(process.execPath, [writer, projectDir], { cwd: resolve('/'), detached: true, windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'], env: childEnv })
+    child.on('error', () => {})
+    child.stdin.on('error', () => {})
+    child.stdin.end(text)
+    child.unref()
+  } catch {
+    // The line is lost; the verdict is not.
+  }
+}
+
+/** `PROBITY_HOOK_ID` when it is 16 lowercase hex digits (the Kiro shim sets it), else a random id. */
+export function hookId(env) {
+  const given = env.PROBITY_HOOK_ID
+  return typeof given === 'string' && /^[0-9a-f]{16}$/.test(given) ? given : randomBytes(8).toString('hex')
+}
+
+/** What the Kiro shim exports as `PROBITY_KIRO_HOOK_STARTED`: its start in epoch seconds (`date +%s`), whole or with a fraction. */
+const KIRO_STARTED = /^[1-9]\d{0,11}(?:\.\d{1,9})?$/
+
+/** Whether the call came through the Kiro shim: its start-time marker is in the environment and well formed. */
+function fromKiroShim(env) {
+  return typeof env.PROBITY_KIRO_HOOK_STARTED === 'string' && KIRO_STARTED.test(env.PROBITY_KIRO_HOOK_STARTED)
+}
+
+/** The most of `PROBITY_KIRO_STAGES` read, and the most stages taken from it. */
+const KIRO_STAGES_CHARS = 4096
+const KIRO_STAGES_KEPT = 16
+const KIRO_STAGE_MAX_MS = 3_600_000
+/** The judge report's `NAME` form (`rules/trace-forms.ts`), which `rules/decision-line` keeps a stage name to. */
+const STAGE_NAME = /^[A-Za-z][\w.:()-]{0,79}$/
+
+/**
+ * The Kiro shim's timings for the line's `kiro` object: each stage of
+ * `PROBITY_KIRO_STAGES` (`name=epoch-seconds ...`, a comma allowed as the
+ * decimal mark, as some locales give `EPOCHREALTIME`) as whole
+ * milliseconds from `PROBITY_KIRO_HOOK_STARTED`. A stage that is not a
+ * number, or falls before the start or an hour after it, is dropped;
+ * `rules/decision-line` keeps only names of the report's `NAME` form.
+ * Undefined outside the shim or with no stage left.
+ */
+export function kiroFacts(env) {
+  if (!fromKiroShim(env) || typeof env.PROBITY_KIRO_STAGES !== 'string') return undefined
+  const started = Number(env.PROBITY_KIRO_HOOK_STARTED)
+  const stages = {}
+  let kept = 0
+  for (const item of env.PROBITY_KIRO_STAGES.slice(0, KIRO_STAGES_CHARS).split(/\s+/)) {
+    if (kept >= KIRO_STAGES_KEPT) break
+    const at = item.indexOf('=')
+    if (at <= 0 || !/^\d{1,12}(?:[.,]\d{1,9})?$/.test(item.slice(at + 1))) continue
+    const name = item.slice(0, at)
+    // Checked before it is counted, so names the line would drop cannot crowd out good ones.
+    if (!STAGE_NAME.test(name)) continue
+    const ms = Math.round((Number(item.slice(at + 1).replace(',', '.')) - started) * 1000)
+    if (!(ms >= 0 && ms <= KIRO_STAGE_MAX_MS)) continue
+    if (!Object.hasOwn(stages, name)) kept++
+    stages[name] = ms
+  }
+  return kept > 0 ? { stages } : undefined
+}
+
+/**
+ * `PROBITY_HARNESS` when well formed; else `kiro` when the Kiro shim's
+ * own marker, a well-formed `PROBITY_KIRO_HOOK_STARTED`, is in the
+ * environment (the shim exports it and its run step passes it on); else
+ * `claude-code` when the payload has `hook_event_name`, which the Kiro
+ * translation never sets; else `unknown`.
+ */
+export function harnessOf(env, payload) {
+  const given = env.PROBITY_HARNESS
+  if (typeof given === 'string' && /^[a-z][a-z0-9-]{0,31}$/.test(given)) return given
+  if (fromKiroShim(env)) return 'kiro'
+  return payload && typeof payload === 'object' && 'hook_event_name' in payload ? 'claude-code' : 'unknown'
+}
+
+/** How many characters of a deny reason the line keeps: `PROBITY_DECISION_LOG_REASONS` (at most 500), else 500 under Kiro and 0 elsewhere. */
+export function reasonChars(env, harness) {
+  const raw = typeof env.PROBITY_DECISION_LOG_REASONS === 'string' ? env.PROBITY_DECISION_LOG_REASONS.trim() : ''
+  if (/^\d+$/.test(raw)) return Math.min(Number(raw), 500)
+  return harness === 'kiro' ? 500 : 0
+}
+
+const SESSION_ID = /^[\w.:-]{1,128}$/
+const TOOL_NAME = /^[A-Za-z][\w.:-]{0,63}$/
+
+/** `path` relative to `tree`, or {@link OUTSIDE} when it is not inside it. A name such as `..foo` is inside. */
+function inTree(tree, path) {
+  const rel = relative(canonical(tree), canonical(path))
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) ? rel : OUTSIDE
+}
+
+/** `main` for the project, else the tree directory's name. */
+function treeLabel(tree, projectDir) {
+  return canonical(tree) === canonical(projectDir) ? 'main' : basename(tree)
+}
+
+/**
+ * The facts of the hook call the decision line starts from, as far as
+ * they are known yet: before the payload is read only the id and the
+ * harness. Filled in by {@link main}, read by every ending.
+ */
+const hook = {
+  logOn: false,
+  started: Date.now(),
+  projectDir: null,
+  facts: null,
+  reasons: 0,
+  /** `rules/decision-line`, once loaded; null when it would not load. */
+  lines: undefined,
+  written: false,
+  /** The private `--debug` directory while it exists. */
+  privateDir: null,
+  /** Whether a verdict has gone to stdout, and the status it goes with, so no later ending writes a second. */
+  answered: false,
+  answeredStatus: 0,
+  /** Seams {@link runAsHook} sets: whether the host has user ids, how the line module loads, and the hand-off. */
+  userIds: true,
+  loadLines: () => loadRulesModule('decision-line'),
+  handOff,
+  /** Whether the wait for the line module gave up, so the hook ends without waiting for the load. */
+  lineGaveUp: false,
+}
+
+/**
+ * The longest the hook waits for `rules/decision-line` once it has its
+ * answer. A cold jiti compile of the module measured 74 ms in review
+ * and 72 to 76 ms here, and a warm one 6 ms, so this leaves room for a slow
+ * disk without the line holding up the hook.
+ */
+export const LINE_MODULE_WAIT_MS = 250
+
+/**
+ * Resolves once `lineModule` settles or {@link LINE_MODULE_WAIT_MS}
+ * passes, whichever is first; then the line is made with what is
+ * there. The timer is cleared once the race is decided, so it holds
+ * the process only while the wait lasts.
+ */
+function lineModuleWithin(lineModule) {
+  let timer
+  const bound = new Promise((done) => {
+    timer = setTimeout(() => {
+      hook.lineGaveUp = hook.lines === undefined
+      done()
+    }, LINE_MODULE_WAIT_MS)
+  })
+  return Promise.race([lineModule, bound]).finally(() => clearTimeout(timer))
+}
+
+/**
+ * Writes a verdict to stdout and notes that one is out, with the status
+ * it goes with, so the `exit` listener, the backstop and the error path
+ * write no second one.
+ */
+export function writeVerdict(text, status = 0) {
+  hook.answered = true
+  hook.answeredStatus = status
+  process.stdout.write(text)
+}
+
+/**
+ * The facts from the payload for a call judged in `tree`. Under the Kiro
+ * shim, `KIRO_SESSION_ID` is the root conversation (kiro-cli 3.x) and the
+ * payload's `session_id` the event's own session, which the shim copies
+ * from the event: when both are well formed and differ, the root is
+ * `session` and the event's session `agent`, a sub-agent's.
+ */
+function payloadFacts(payload, tree, projectDir, env = process.env) {
+  const facts = {}
+  for (const [key, from] of [['session', 'session_id'], ['agent', 'agent_id']]) {
+    const value = payload?.[from]
+    if (typeof value === 'string' && SESSION_ID.test(value)) facts[key] = value
+  }
+  const root = env.KIRO_SESSION_ID
+  if (fromKiroShim(env) && typeof root === 'string' && SESSION_ID.test(root)) {
+    if (facts.session !== undefined && facts.session !== root && facts.agent === undefined) facts.agent = facts.session
+    facts.session = root
+  }
+  facts.tree = treeLabel(tree, projectDir)
+  const name = payload?.tool_name
+  facts.tool = typeof name === 'string' && TOOL_NAME.test(name) ? name : '(other)'
+  const input = payload?.tool_input ?? {}
+  const file = [input.file_path, input.notebook_path].find((value) => typeof value === 'string' && value !== '')
+  if (file) {
+    const base = typeof payload.cwd === 'string' && isAbsolute(payload.cwd) ? payload.cwd : tree
+    facts.file = inTree(tree, isAbsolute(file) ? file : resolve(base, file))
+  }
+  const kiro = kiroFacts(env)
+  if (kiro) facts.kiro = kiro
+  return facts
+}
+
+/** Removes the private `--debug` directory, if there is one. */
+function removePrivateDir() {
+  if (hook.privateDir === null) return
+  try {
+    rmSync(hook.privateDir, { recursive: true, force: true })
+  } catch {}
+  hook.privateDir = null
+}
+
+/**
+ * Makes the line with `make(lines, facts, options)` and hands it off,
+ * once per hook call and only while the log is on. `lines` is the
+ * decision-line module, or null when it did not load, and `make` then
+ * gives the line it can. Never throws, so the verdict stands whatever
+ * happens here.
+ */
+function writeLine(make, extra = {}) {
+  if (!hook.logOn || hook.written) return
+  hook.written = true
+  try {
+    const facts = { id: hook.id, at: new Date().toISOString(), ms: Math.max(0, Math.round(Date.now() - hook.started)), harness: hook.harness, tool: '(other)', ...hook.facts, ...extra }
+    const line = make(hook.lines ?? null, facts, { reasons: hook.reasons })
+    const text = formatDecisionLine(line)
+    if (text) hook.handOff(text, hook.projectDir ?? safeCwd(), process.env)
+  } catch {
+    // No line, and nothing else changes.
+  }
+}
+
+function safeCwd() {
+  try {
+    return process.cwd()
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * The line when `rules/decision-line` did not load in time: only what
+ * is known, marked as such. The tree name and the paths are text the
+ * judged agent chose, which only that module checks and cuts
+ * (`cutPath`, the `NAME` form), so they are left out unless the tree
+ * is `main`. So are the Kiro shim's stage names (`kiro`).
+ */
+function bareLine(facts, decision, fixed = {}) {
+  const { ms, tree, file, writes, kiro, ...rest } = facts
+  return { v: 1, ...rest, ...(tree === 'main' && { tree }), decision, ...fixed, ms, missing: ['decision-line'] }
+}
+
+/** Writes the line for an outcome the wrapper decided itself (`rules/decision-line`'s `outcomeLine`). */
+function writeOutcome(outcome, extra) {
+  writeLine((lines, facts, options) =>
+    lines ? lines.outcomeLine(facts, outcome, options) : bareLine(facts, outcome.decision, { by: outcome.by, class: outcome.class }),
+  extra)
+}
+
+/** The parsed `--debug` entry Probity wrote, or null when it is missing, empty or not JSON. */
+function parsedEntry(buffer) {
+  if (!buffer || buffer.length === 0) return null
+  try {
+    const text = buffer.toString('utf8')
+    const end = text.indexOf('\n')
+    return JSON.parse(end === -1 ? text : text.slice(0, end))
+  } catch {
+    return null
+  }
+}
+
+/** Each run's private `--debug` file, read whole; null for one that is missing. */
+function readEntries(files) {
+  return files.map((file) => {
+    try {
+      return file ? readFileSync(file) : null
+    } catch {
+      return null
+    }
+  })
 }
 
 /**
@@ -510,28 +1081,94 @@ export function afterState(payload, path) {
 }
 
 /**
+ * The config check's scratch copy while it exists, so that the ways the
+ * wrapper ends on its own (exit 13 from a config that never loads, the
+ * backstop) can remove it from the user's working tree.
+ */
+let checkCopy = null
+
+/** Removes the config check's scratch copy, if there is one. */
+function removeCheckCopy() {
+  if (checkCopy === null) return
+  rmSync(checkCopy, { force: true })
+  checkCopy = null
+}
+
+/** Whether process `pid` is gone (any answer but "no such process" counts as running). */
+function processGone(pid) {
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (error) {
+    return error.code === 'ESRCH'
+  }
+}
+
+/**
+ * Removes the scratch copies beside `config` that an earlier wrapper,
+ * killed or signalled during its check, left behind: exactly
+ * `.probity-config-check-<pid><the config's extension>`, for a pid
+ * that is not this process and no longer running. An entry it cannot
+ * remove (a directory of that name, say) is left: a throw here would
+ * keep every later check from running. The check installs no signal
+ * listener of its own, since one would keep a config that loops
+ * synchronously from being ended by a signal.
+ */
+function removeStaleCopies(config) {
+  const ext = extname(config).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const pattern = new RegExp(`^\\.probity-config-check-([1-9]\\d*)${ext}$`)
+  const dir = dirname(config)
+  let names
+  try {
+    names = readdirSync(dir)
+  } catch {
+    return
+  }
+  for (const name of names) {
+    const pid = pattern.exec(name)?.[1]
+    if (pid === undefined || Number(pid) === process.pid || !processGone(Number(pid))) continue
+    try {
+      rmSync(join(dir, name), { force: true })
+    } catch {
+      // Not removable: leave it and go on to the check.
+    }
+  }
+}
+
+/**
  * Loads `config` with Probity's own loader and returns the error
  * message, or null when it loads. With `content`, loads that text
  * instead, from a scratch file beside the config so its relative and
  * node_modules imports resolve the same way; the scratch file's name
- * is not one Probity would ever pick up, and it is always removed.
+ * is not one Probity would ever pick up, an existing file of that name
+ * is never overwritten, and the copy is always removed.
  * Throws only when the check itself cannot run (no loader, no scratch).
  */
 export async function configLoadError(probityRoot, config, content) {
   // loadConfig is not on the package's exports map; import it by path.
   const { loadConfig } = await import(pathToFileURL(join(probityRoot, 'dist', 'config.js')).href)
   let target = config
-  if (content !== undefined) {
-    target = join(dirname(config), `.probity-config-check-${process.pid}${extname(config)}`)
-    writeFileSync(target, content)
-  }
   try {
-    await loadConfig(target)
-    return null
-  } catch (error) {
-    return error instanceof Error ? error.message : String(error)
+    if (content !== undefined) {
+      removeStaleCopies(config)
+      const copy = join(dirname(config), `.probity-config-check-${process.pid}${extname(config)}`)
+      const fd = openSync(copy, 'wx')
+      checkCopy = copy
+      try {
+        writeFileSync(fd, content)
+      } finally {
+        closeSync(fd)
+      }
+      target = copy
+    }
+    try {
+      await loadConfig(target)
+      return null
+    } catch (error) {
+      return error instanceof Error ? error.message : String(error)
+    }
   } finally {
-    if (target !== config) rmSync(target, { force: true })
+    removeCheckCopy()
   }
 }
 
@@ -602,7 +1239,22 @@ function probityRoot() {
   throw new Error('package root not found')
 }
 
-async function main() {
+/** The hook itself; `timing` is the runs' deadline from {@link runAsHook}. Exported so tests can run it with seams. */
+export async function main(timing) {
+  // Loaded while stdin is read; only the line needs it, and the hook waits for it only so long.
+  const lineModule = hook.logOn
+    ? Promise.resolve()
+        .then(hook.loadLines)
+        .then(
+          (lines) => {
+            hook.lines = lines ?? null
+          },
+          () => {
+            hook.lines = null
+          },
+        )
+    : Promise.resolve()
+  const lineReady = () => lineModuleWithin(lineModule)
   const chunks = []
   for await (const chunk of process.stdin) chunks.push(chunk)
   const raw = Buffer.concat(chunks).toString('utf8')
@@ -614,12 +1266,17 @@ async function main() {
     payload = null
   }
   const projectDir = process.cwd()
+  hook.projectDir = projectDir
+  hook.harness = harnessOf(process.env, payload)
+  hook.reasons = reasonChars(process.env, hook.harness)
+  hook.facts = payloadFacts(payload, projectDir, projectDir)
   const workDir = probityDirectory(payload, projectDir) ?? projectDir
   // A tool write is judged, config guard included, where it lands (#221).
   const toolFile = [payload?.tool_input?.file_path, payload?.tool_input?.notebook_path].some((value) => typeof value === 'string')
   const landedWithin = toolFile ? (await loadRulesModule('landing'))?.landedWithin : undefined
   const judgedInput = landedWithin ? landedInput(input, workDir, landedWithin) : input
   const judged = judgedInput === input ? payload : JSON.parse(judgedInput)
+  hook.facts = payloadFacts(judged, workDir, projectDir)
 
   // In-process config checks load the worktree's config too.
   const env = withPackageFallback(process.env, projectDir)
@@ -628,8 +1285,12 @@ async function main() {
     Module._initPaths()
   }
 
-  const args = debugArgs(process.argv.slice(2), projectDir)
+  // The wrapper takes --debug over: each run writes a private file, from
+  // which the decision line is made and the user's log gets its entry.
+  // A host with no user ids gets no decision log, so nothing is taken over.
+  const { args, userLog } = splitDebugArgs(process.argv.slice(2), projectDir, process.env)
   if (!args.includes('--agent')) args.unshift('--agent', 'claude-code')
+  let takeOver = hook.userIds && (hook.logOn || userLog !== null)
 
   let probity
   try {
@@ -637,11 +1298,13 @@ async function main() {
   } catch (error) {
     console.error(`probity-claude: cannot find @nizos/probity from ${process.cwd()}: ${error.message}`)
     cleanup()
+    await lineReady()
+    writeOutcome({ decision: 'error', by: 'probity-claude:no-probity', class: 'infra' })
     process.exit(2)
   }
 
-  // A crash here would exit non-zero, which Claude Code treats as
-  // "proceed": when the check itself cannot run, leave it to Probity.
+  // When the check itself cannot run, leave the edit to Probity instead
+  // of blocking it here.
   const config = activeConfig(workDir, args)
   if (targetsConfig(judged, config)) {
     try {
@@ -649,13 +1312,19 @@ async function main() {
         // Broken already: let the fix through to the normal permission flow.
         console.error(`probity-claude: ${config} fails to load; not blocking this edit to it`)
         cleanup()
+        writeVerdict('')
+        await lineReady()
+        writeOutcome({ decision: 'allow', by: 'probity-claude:config-broken', class: 'config' })
         process.exit(0)
       }
       const after = afterState(judged, config)
       const error = after === null ? null : await configLoadError(probity.root, config, after)
       if (error) {
-        process.stdout.write(denyResponse(brokenEditReason(config, error)))
+        const reason = brokenEditReason(config, error)
+        writeVerdict(denyResponse(reason))
         cleanup()
+        await lineReady()
+        writeOutcome({ decision: 'deny', by: 'probity-claude:config-guard', class: 'config', reason })
         process.exit(0)
       }
     } catch (error) {
@@ -670,10 +1339,63 @@ async function main() {
   // into, so each write is judged by the config that covers it. The
   // first deny stands; otherwise workDir's answer does.
   const shellWritePaths = payload?.tool_name === 'Bash' ? await loadShellWritePaths() : null
+  const targets = writeTargets(payload, projectDir, shellWritePaths)
   const dirs = [workDir, ...writtenTrees(payload, projectDir, workDir, shellWritePaths)]
-  const runs = await Promise.all(dirs.map((dir) => runProbity(probity.bin, args, dir, runEnv, judgedInput)))
+  const shared = {
+    ...(dirs.length > 1 && { trees: dirs.length }),
+    ...(targets.length > 0 && { writes: targets.slice(0, 5).map(({ file, tree }) => (tree ? inTree(tree, file) : OUTSIDE)) }),
+  }
+  const { deadline, started, fromHost } = timing
+  if (Date.now() >= deadline) {
+    // Spent before the runs could start (on the config check, say).
+    cleanup()
+    const reason = timeoutReason(dirs, (deadline - started) / 1000, fromHost, true)
+    writeVerdict(denyResponse(reason))
+    await lineReady()
+    writeOutcome({ decision: 'timeout', by: 'probity-claude:deadline', class: 'timeout', reason }, shared)
+    return
+  }
+  const childEnv = fromHost ? runEnv : { ...runEnv, PROBITY_HOOK_DEADLINE_MS: String(deadline) }
+  if (takeOver) {
+    try {
+      hook.privateDir = mkdtempSync(join(tmpdir(), 'probity-claude-debug-'))
+    } catch {
+      // No private directory (an unwritable or full temp folder): run as
+      // before the take-over, the user's log passed to Probity as it is.
+      takeOver = false
+    }
+  }
+  const debugFiles = dirs.map((_, i) => (takeOver ? join(hook.privateDir, `run-${i}.jsonl`) : null))
+  const passed = !takeOver && userLog !== null ? ['--debug', userLog] : []
+  const handles = dirs.map((dir, i) =>
+    startProbity(probity.bin, debugFiles[i] ? [...args, '--debug', debugFiles[i]] : [...args, ...passed], dir, childEnv, judgedInput),
+  )
+  const runs = (await runUntil(handles, deadline)).map((run) => ({ ...run, ...hookVerdict(run.stdout) }))
+  const entries = readEntries(debugFiles)
+  removePrivateDir()
   cleanup()
-  const run = runs.find((candidate) => isDeny(candidate.stdout)) ?? runs[0]
+  if (takeOver && userLog !== null) {
+    const problem = appendDebugEntries(userLog, entries.filter((entry) => entry && entry.length > 0))
+    if (problem) process.stderr.write(`probity-claude: the debug log ${userLog} was not written: ${problem}\n`)
+  }
+  // The wrapper is about to end by a forwarded signal: the host ignores
+  // its output, and a deny would blame Probity for the host's signal.
+  if (forwardedSignal()) return
+  const { run, late, failed } = pickAnswer(runs)
+  if (late) {
+    const reason = timeoutReason(late.map((candidate) => candidate.dir), (deadline - started) / 1000, fromHost)
+    writeVerdict(denyResponse(reason))
+    await lineReady()
+    writeOutcome({ decision: 'timeout', by: 'probity-claude:timeout', class: 'timeout', reason }, shared)
+    return
+  }
+  if (failed) {
+    const reason = noAnswerReason(failed, `node ${probity.bin} ${args.join(' ')}`)
+    writeVerdict(denyResponse(reason))
+    await lineReady()
+    writeOutcome({ decision: 'error', by: 'probity-claude:no-answer', class: 'infra', reason }, { ...shared, tree: treeLabel(failed.dir, projectDir) })
+    return
+  }
   let stdout = run.stdout
   const runConfig = run.dir === workDir ? config : activeConfig(run.dir, args)
   // Probity writes `Probity: <reason>` to stderr only when it fails
@@ -687,13 +1409,121 @@ async function main() {
   } catch {
     // Forward Probity's deny as it is.
   }
-  process.stdout.write(stdout)
-  process.stderr.write(run.stderr)
-  process.exitCode = run.status
+  // A deny counts only with exit 0; exit 2 blocks on its own.
+  process.exitCode = run.status === 2 ? 2 : 0
+  writeVerdict(stdout, process.exitCode)
+  // What else the run wrote to stdout, kept where the host won't parse it.
+  process.stderr.write(run.noise + run.stderr)
+  await lineReady()
+  const extra = { ...shared, tree: treeLabel(run.dir, projectDir), ...(run.dir !== workDir && { file: undefined }) }
+  if (run.status === 2) {
+    writeOutcome({ decision: 'error', by: 'probity:usage', class: 'config' }, extra)
+    return
+  }
+  const entry = parsedEntry(entries[runs.indexOf(run)])
+  writeLine((lines, facts, options) => (lines ? lines.decisionLine(entry, stdout, facts, options) : bareLine(facts, isDeny(stdout) ? 'deny' : 'allow')), extra)
+}
+
+/** The deny reason when the wrapper itself fails before any rule ran. */
+export function wrapperFailureReason(error) {
+  const message = error instanceof Error ? error.message : String(error)
+  return `Probity: probity-claude failed before any rule judged this call, so it is blocked: ${message}`
+}
+
+/** How long after the runs' deadline the backstop ends a wrapper that is still running. */
+const BACKSTOP_MS = 3000
+
+/** Writes `response` to stdout at once: the process may end right after. */
+function writeNow(response) {
+  try {
+    writeSync(1, response)
+  } catch {
+    // Nowhere left to write.
+  }
+}
+
+/**
+ * Runs `entry` as the hook, with the runs' deadline ({@link runDeadline},
+ * computed once here). Every way the wrapper could end without a
+ * verdict, which Claude Code treats as "proceed", becomes a deny:
+ * - an error `entry` throws;
+ * - the process ending before `entry` finishes with a status other
+ *   than 0 or 2 (the deliberate exits): 13 for a top-level await that
+ *   never settles, such as a config that never finishes loading, or 1
+ *   for an error thrown from an event callback or a rejection nobody
+ *   handles;
+ * - `entry` still running {@link BACKSTOP_MS} after the deadline, an
+ *   asynchronous hang outside the runs. A synchronous loop holds the
+ *   event loop, so no timer can end it.
+ * Once a verdict is out ({@link writeVerdict}), none of these writes a
+ * second one: the process keeps the verdict's status. `options` are
+ * seams for tests: `userIds` (whether the host has them; without them
+ * the decision log is off and `--debug` is not taken over),
+ * `loadLines` (how `rules/decision-line` loads) and `handOff`.
+ */
+export async function runAsHook(entry, { userIds = typeof process.getuid === 'function', loadLines, handOff: hand } = {}) {
+  const timing = runDeadline(process.env)
+  hook.started = timing.started
+  hook.userIds = userIds
+  hook.logOn = userIds && !decisionLogOff(process.env)
+  if (loadLines) hook.loadLines = loadLines
+  if (hand) hook.handOff = hand
+  hook.id = hookId(process.env)
+  hook.harness = harnessOf(process.env, null)
+  const warning = timeoutWarning(process.env)
+  if (warning) process.stderr.write(warning)
+  const onExit = (code) => {
+    // Whatever the ending, the config check's copy leaves with the wrapper.
+    removeCheckCopy()
+    removePrivateDir()
+    if (code === 0 || code === 2) return
+    if (hook.answered) {
+      process.exitCode = hook.answeredStatus
+      return
+    }
+    const cause = code === 13 ? ' (a top-level await never settled: a config that never finishes loading, for example)' : ''
+    const reason = wrapperFailureReason(`it ended with status ${code} before giving a verdict${cause}`)
+    writeNow(denyResponse(reason))
+    process.exitCode = 0
+    // A spawn and a pipe write still complete here: both are synchronous system calls.
+    writeOutcome({ decision: 'error', by: 'probity-claude:exit', class: 'infra', reason })
+  }
+  process.on('exit', onExit)
+  const backstop = setTimeout(() => {
+    if (hook.answered) process.exit(hook.answeredStatus)
+    let dir = 'this project'
+    try {
+      dir = process.cwd()
+    } catch {
+      // The working directory is gone.
+    }
+    const reason = timeoutReason([dir], (timing.deadline - timing.started) / 1000, timing.fromHost)
+    writeNow(denyResponse(reason))
+    writeOutcome({ decision: 'timeout', by: 'probity-claude:backstop', class: 'timeout', reason })
+    process.exit(0)
+  }, timerDelay(timing.deadline + BACKSTOP_MS - Date.now()))
+  backstop.unref()
+  try {
+    await entry(timing)
+  } catch (error) {
+    if (!hook.answered) {
+      const reason = wrapperFailureReason(error)
+      writeVerdict(denyResponse(reason))
+      writeOutcome({ decision: 'error', by: 'probity-claude:error', class: 'infra', reason })
+    }
+    process.exitCode = hook.answeredStatus
+  } finally {
+    clearTimeout(backstop)
+    process.off('exit', onExit)
+    removePrivateDir()
+  }
+  // A line module still loading (a slow disk, say) must not hold the
+  // exit: its line has been made without it, and the verdict is out.
+  if (hook.lineGaveUp) process.exit()
 }
 
 // Run only as a program (npm links bins through node_modules/.bin, so
 // compare real paths), not when imported by tests.
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
-  await main()
+  await runAsHook(main)
 }

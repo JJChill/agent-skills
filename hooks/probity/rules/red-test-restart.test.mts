@@ -13,7 +13,7 @@ import { kmpRuleEntries } from '../presets/kmp.ts'
 import { kotlinRuleEntries } from '../presets/kotlin.ts'
 
 const presets = [
-  ['KMP', kmpRuleEntries, '/repo/sdk/app/src/iosTest/kotlin/AnswerCallTest.kt'],
+  ['KMP', kmpRuleEntries, '/repo/sdk/sample/src/iosTest/kotlin/AnswerCallTest.kt'],
   ['classic Kotlin', kotlinRuleEntries, '/repo/app/src/test/kotlin/AnswerCallTest.kt'],
 ] as const
 
@@ -67,6 +67,11 @@ for (const [preset, factory, testPath] of presets) {
       assert.match(text, /revert the production change/i)
       assert.match(text, /fail/i)
       assert.match(text, /new test/i)
+      // Issue #243: a whole-file checkout discards other uncommitted
+      // work and is denied in Kiro lanes, so it is only a fallback.
+      assert.match(text, /edit tool/i)
+      assert.match(text, /only for a file with no other uncommitted/i)
+      assert.match(text, /needs no probe marker/i)
     })
 
     test(`${preset}: a retrofit denial does not offer the characterization or probe markers — "${reason.slice(0, 40)}…"`, async () => {

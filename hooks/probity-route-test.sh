@@ -1,0 +1,108 @@
+#!/bin/bash
+# probity-route-test.sh - Tests for the plugin's Probity router (PreToolUse)
+
+set -euo pipefail
+
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "$tmp_dir"' EXIT
+
+# A fake probity-claude: denies with the directory it ran in and the tool it saw.
+fake_probity() {
+  mkdir -p "$1/node_modules/.bin"
+  cat > "$1/node_modules/.bin/probity-claude" <<'FAKE'
+#!/bin/bash
+tool="$(node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).tool_name))')"
+printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"ran in %s for %s"}}' "$PWD" "$tool"
+FAKE
+  chmod +x "$1/node_modules/.bin/probity-claude"
+}
+
+# Fixture: a parent folder (the opened project) holding a repository with
+# Probity installed, one with a config but no install, a workspace repo
+# with a code repo cloned inside it, and a repository outside the parent.
+parent="$tmp_dir/parent"
+repo_a="$parent/repo-a"
+repo_b="$parent/repo-b"
+workspace="$parent/workspace"
+nested="$workspace/projects/x/repo"
+outside="$tmp_dir/outside"
+mkdir -p "$repo_a/.git" "$repo_a/src" "$repo_b/.git" "$workspace/.git" "$workspace/notes" "$nested/.git" "$outside/.git" "$parent/notes"
+for repo in "$repo_a" "$repo_b" "$workspace" "$nested" "$outside"; do touch "$repo/probity.config.ts"; done
+fake_probity "$repo_a"
+fake_probity "$workspace"
+fake_probity "$nested"
+fake_probity "$outside"
+
+payload() { # tool cwd key value
+  node -e '
+    const [tool, cwd, key, value] = process.argv.slice(1)
+    process.stdout.write(JSON.stringify({ session_id: "s", transcript_path: "/tmp/t.jsonl", cwd,
+      hook_event_name: "PreToolUse", tool_name: tool, tool_input: { [key]: value, content: "x" } }))
+  ' "$@"
+}
+route() { # project tool cwd key value
+  local project="$1"
+  shift
+  payload "$@" | CLAUDE_PROJECT_DIR="$project" bash hooks/probity-route.sh
+}
+
+fail=0
+expect_ran() { # name dir output
+  if [[ "$3" == *"ran in $2 "* ]]; then echo "ok   $1"; else echo "FAIL $1: expected a run in $2, got: $3"; fail=1; fi
+}
+expect_none() { # name output
+  if [ -z "$2" ]; then echo "ok   $1"; else echo "FAIL $1: expected no output, got: $2"; fail=1; fi
+}
+expect_has() { # name text output
+  if [[ "$3" == *"$2"* ]]; then echo "ok   $1"; else echo "FAIL $1: expected \"$2\" in: $3"; fail=1; fi
+}
+
+expect_ran "a write in a repository runs that repository's Probity" "$repo_a" \
+  "$(route "$parent" Write "$parent" file_path "$repo_a/src/A.kt")"
+expect_ran "a relative path resolves from the session's cwd" "$repo_a" \
+  "$(route "$parent" Edit "$parent" file_path "repo-a/src/A.kt")"
+expect_ran "a write in a repository cloned inside another runs the inner one's Probity" "$nested" \
+  "$(route "$parent" Write "$parent" file_path "$nested/src/B.kt")"
+expect_ran "a write in the outer repository runs the outer one's Probity" "$workspace" \
+  "$(route "$parent" Write "$parent" file_path "$workspace/notes/n.md")"
+expect_none "a write outside every repository passes" \
+  "$(route "$parent" Write "$parent" file_path "$parent/notes/n.md")"
+expect_none "a write outside the opened project passes" \
+  "$(route "$parent" Write "$parent" file_path "$outside/src/C.kt")"
+expect_none "a project with its own config is left to its own hook" \
+  "$(route "$repo_a" Write "$repo_a" file_path "$repo_a/src/A.kt")"
+
+out="$(route "$parent" Write "$parent" file_path "$repo_b/src/D.kt")"
+expect_has "a repository whose Probity isn't installed is denied" '"permissionDecision":"deny"' "$out"
+expect_has "that deny says how to install it" "npm ci" "$out"
+expect_has "that deny names the repository" "$repo_b" "$out"
+expect_none "installing that repository's packages is allowed" \
+  "$(route "$parent" Bash "$parent" command "cd $repo_b && npm ci")"
+# Issue #346: the space form of --prefix was denied, and the deny named no form.
+expect_none "npm ci --prefix <repo> is allowed" \
+  "$(route "$parent" Bash "$parent" command "npm ci --prefix $repo_b")"
+expect_none "npm ci --prefix=<repo> is allowed" \
+  "$(route "$parent" Bash "$parent" command "npm ci --prefix=$repo_b")"
+expect_none "cd <repo> on its own is allowed" \
+  "$(route "$parent" Bash "$parent" command "cd $repo_b")"
+expect_has "the deny names the accepted install commands" "npm ci --prefix $repo_b" "$out"
+expect_has "the deny names the cd form" "cd $repo_b && npm ci" "$out"
+for cmd in "cd a;touch x" "cd \$(touch x)" "npm ci --prefix \`id\`" "npm ci --prefix \$(id)" "npm ci --prefix >$repo_b/x" "npm ci --prefix=a;id" "cd $repo_b && npm ci --prefix=\$(id)"; do
+  out="$(route "$parent" Bash "$repo_b" command "$cmd")"
+  expect_has "an install-looking command with shell syntax in a value is denied: $cmd" '"permissionDecision":"deny"' "$out"
+done
+out="$(route "$parent" Bash "$parent" command "cd $repo_b && npm ci && git commit -m x")"
+expect_has "an install chained with more work is still denied" '"permissionDecision":"deny"' "$out"
+
+expect_ran "git -C <repo> runs in that repository" "$repo_a" \
+  "$(route "$parent" Bash "$parent" command "git -C $repo_a commit -m x")"
+expect_ran "a leading cd <repo> && runs in that repository" "$repo_a" \
+  "$(route "$parent" Bash "$parent" command "cd repo-a && git commit -m x")"
+expect_ran "a command whose cwd is inside a repository runs there" "$repo_a" \
+  "$(route "$parent" Bash "$repo_a/src" command "git commit -m x")"
+expect_ran "a command naming a repository's file runs that repository's Probity" "$repo_a" \
+  "$(route "$parent" Bash "$parent" command "sed -i s/a/b/ repo-a/src/A.kt")"
+expect_none "a command touching no repository passes" \
+  "$(route "$parent" Bash "$parent" command "ls notes")"
+
+exit "$fail"

@@ -11,6 +11,17 @@ Multi-dimensional code review with quality gates. Every change gets reviewed bef
 
 **The approval standard:** Approve a change when it definitely improves overall code health, even if it isn't perfect. Perfect code doesn't exist — the goal is continuous improvement. Don't block a change because it isn't exactly how you would have written it. If it improves the codebase and follows the project's conventions, approve it.
 
+## Always-On Rules
+
+- Every change is reviewed before merge, on five axes: correctness, readability, architecture, security and performance.
+- Review the tests first: they exist and test behaviour rather than implementation.
+- Label findings Critical (blocks merge), Required (no prefix), Optional, Nit or FYI, and lead with correctness and security. Don't rubber-stamp, and don't soften a real issue.
+- A new synonym for a glossary term, a domain term with no glossary entry, or a new call from core code to an unowned dependency without a port is a Required finding.
+- Keep a change to one self-contained thing with its tests; split one nearing 1000 changed lines, and submit refactoring apart from new behaviour.
+- Close every review with a review record: git trailers in the last paragraph of the merge commit message, one line per reviewer considered, ran or skipped with a reason. `ran` means a separate agent ran; a review you did yourself lists the persona as skipped. When you merge, use `git merge --no-ff`.
+- Ask before deleting code a change left unused.
+- Prefer the standard library and existing utilities over a new dependency.
+
 ## When to Use
 
 - Before merging any PR or change
@@ -191,13 +202,13 @@ Before reporting a finding, check it against the callers, guards and tests that 
 
 Label every comment with its severity so the author knows what's required vs optional:
 
-| Prefix | Meaning | Author Action |
-|--------|---------|---------------|
-| *(no prefix)* | Required change | Must address before merge |
-| **Critical:** | Blocks merge | Security vulnerability, data loss, broken functionality |
-| **Nit:** | Minor, optional | Author may ignore — formatting, style preferences |
-| **Optional:** / **Consider:** | Suggestion | Worth considering but not required |
-| **FYI** | Informational only | No action needed — context for future reference |
+| Prefix | Meaning | Author Action | In the record (Step 6) |
+|--------|---------|---------------|------------------------|
+| *(no prefix)* | Required change | Must address before merge | `required` |
+| **Critical:** | Blocks merge | Security vulnerability, data loss, broken functionality | `critical` |
+| **Nit:** | Minor, optional | Author may ignore — formatting, style preferences | `nit` |
+| **Optional:** / **Consider:** | Suggestion | Worth considering but not required | `optional` |
+| **FYI** | Informational only | No action needed — context for future reference | `fyi` |
 
 This prevents authors from treating all feedback as mandatory and wasting time on optional suggestions.
 
@@ -224,20 +235,55 @@ A merge with no review fixes looks the same whether the code was reviewed and fo
 ```
 Merge feat/notes-sync: sync notes offline
 
-Reviewed-by-agent: code-reviewer (ran, 3 findings, 3 fixed)
+Reviewed-by-agent: code-reviewer (ran, 5 findings: 1 required, 3 optional, 1 nit; 3 fixed)
 Reviewed-by-agent: security-auditor (ran, 0 findings)
-Reviewed-by-agent: design-conformance-reviewer (skipped: no UI paths in diff)
+Reviewed-by-agent: design-conformance-reviewer (skipped: offline banner reuses the existing Banner component; no token, layout or golden changed)
+Review-finding: code-reviewer required/missing-test fixed
+Review-finding: code-reviewer optional/error-handling deferred #412
+Review-finding: code-reviewer nit rejected: matches the formatter the project already runs
 Review-obligation: thin-rendering (addressed by code-reviewer)
 Visual-check: ran (390w webkit, 1280w chromium; states: loading, empty, error, populated)
 ```
 
-- `Reviewed-by-agent: <agent> (ran, <N> findings[, <M> fixed])` or `(skipped: <reason>)`. List a reviewer that found nothing as `0 findings`. Don't leave it out. A skip without a reason is invalid.
+A session that reviewed the change itself, with no separate reviewer:
+
+```
+Merge fix/fee-rounding: round fees half-even
+
+Review by this session: read the diff and its tests; 1 required finding (no test for a zero fee), fixed.
+
+Reviewed-by-agent: code-reviewer (skipped: no separate reviewer ran; this session reviewed it, see above)
+```
+
+- `Reviewed-by-agent: <agent> (ran, <N> findings[: <count> <severity>, …][; <M> fixed])` or `(skipped: <reason>)`. List a reviewer that found nothing as `0 findings`. Don't leave it out. A skip without a reason is invalid. A skip reason names what in this diff makes the reviewer unnecessary, and is true of this diff; a reason that would fit any diff ("not needed", "n/a") is not a reason. The one reason that fits any diff is a review this session did itself (next bullet). The tallies use the Step 4 labels in lower case (`critical`, `required`, `optional`, `nit`, `fyi`) and sum to N; without tallies the form is `, <M> fixed`.
+- `ran` means the reviewer ran as a separate agent, so a trace of it exists: a subagent started for the review (for example an Agent or Task tool call), or another session given that persona's file or a brief that asks for its review. The session that writes the record reading the diff itself is not a run, however carefully it reviewed and even when it followed the persona's checklist. In that case list the persona as skipped, `Reviewed-by-agent: code-reviewer (skipped: no separate reviewer ran; this session reviewed it, see above)`, and say in the body of the message, above the trailer block, what your own review covered and found. Your review's findings go in that text, not in `Review-finding:` lines, which belong to reviewers that ran; a critical finding still blocks the merge. Where the router's skip policy (`|skip: never`, or keys that are not true of this diff) or an obligation refuses that skip, start the reviewer as a subagent or another session; don't pick a skip key to get past it.
+- `Review-finding: <agent> <severity> deferred <issue>` or `Review-finding: <agent> <severity> rejected: <reason>`: one line for each finding not fixed, so the record says what happened to all N, not only the M fixed. The issue is `#123`, `group/repo#123`, `group/repo!123`, `PROJ-123` or a URL. FYI notes need no line. A critical finding can't be deferred, because it blocks the merge: fix it, or reject it with a reason if the reviewer was wrong.
+- A class after the severity names the kind of finding in one kebab-case word (`optional/error-handling`), so a report over many merges can show which kinds recur and deserve a rule. It is optional. `Review-finding: <agent> <severity>/<class> fixed` classes a fixed finding; it needs the class and is optional too.
+- The report counts classes by exact name, and each review starts with no memory of the names earlier reviews used, so pick the closest class from this list:
+  - `missing-test`: behaviour changed with no test for it
+  - `weak-test`: a test that would not fail if the behaviour broke
+  - `edge-case`: an unhandled boundary, empty or null input
+  - `error-handling`: a failure path that is swallowed, wrong or missing
+  - `input-validation`: untrusted input used without a check
+  - `naming`: a name that misleads or breaks the project's vocabulary
+  - `dead-code`: unused or unreachable code left behind
+  - `duplication`: a near copy of something that already exists
+  - `complexity`: more branches, layers or concepts than the job needs
+  - `boundary-violation`: a dependency reached without going through its port, or logic placed in the wrong layer
+  - `dependency`: a new or upgraded dependency that is unneeded or unvetted
+  - `docs-mismatch`: docs, comments or messages that disagree with the code
+  - `security`: a vulnerability not covered by a narrower class
+  - `performance`: avoidable cost on a hot or unbounded path
+  - `concurrency`: a race, ordering or shared-state problem
+
+  Coin a new kebab-case class only when none fits, and name the kind of problem, not the specific bug: `error-handling`, not `retry-loop-swallows-timeout`. A project can keep its own additions in its agent instructions. A class not on the list is still valid.
 - `Review-obligation: <id> (addressed by <agent>)`: one line for each review obligation the diff incurred (a TDD exemption that requires a reviewer).
+- When `probity-review-route` prints a third field for a reviewer, it is that route's skip policy. `|skip: never`: run the reviewer. `|skip: <key>, …`: run it, or record `(skipped: <key>)` or `(skipped: <key>: <explanation>)` with one of those keys and one space after the colon; any other reason is refused at the merge.
 - `Visual-check:` records what the visual verification checkpoint captured, or `skipped: <reason>`.
 - Keep the record and any other trailers (`Co-Authored-By`, `Signed-off-by`) in **one** final block, with no blank line between them. A trailer paragraph after the record hides it from git and from the gate.
 - Merge with `git merge --no-ff <branch> -m "…"`. A fast-forward merge creates no commit to hold the record.
 
-If the project configures a review router (`probity-review-route`), run every agent it selects, or list it as skipped with a reason. Don't drop a reviewer silently. When the router selects no agents, the record still needs a line, because a merge with no record looks unreviewed: `Reviewed-by-agent: code-reviewer (skipped: router selected no agents)`. Agent names are the persona file names in `agents/`. A plugin prefix (`agent-skills:code-reviewer`) is accepted and matched as the bare name. The record states what happened. It does not claim the review was enough: a skip with an honest reason beats a reviewer listed as ran when it never did. A project can enforce the record at merge time and in CI. See `requireReviewRecord` and `probity-review-record` in [the Probity options reference](../../hooks/probity/docs/options.md#review-record-requirereviewrecord).
+If the project configures a review router (`probity-review-route`), run every agent it selects, or list it as skipped with a reason. Don't drop a reviewer silently. When the router selects no agents, the record still needs a line, because a merge with no record looks unreviewed: `Reviewed-by-agent: code-reviewer (skipped: router selected no agents)`. Without a router, decide from the diff which reviewers to consider: a change to UI source or page assets that has a design source considers `design-conformance-reviewer`, a change to what a user sees or operates considers `accessibility-auditor`, and a new or reshaped integration point considers `observability-coverage-auditor`. The Composition block at the end of each file in `agents/` says when that persona runs. The proxy personas (`domain-expert-proxy`, `product-owner-proxy`) are not reviewers: they stand in for people during discovery and specification, and are never listed in a review record. Agent names are the persona file names in `agents/`. A plugin prefix (`agent-skills:code-reviewer`) is accepted and matched as the bare name. The record states what happened. It does not claim the review was enough: a skip with an honest reason beats a reviewer listed as ran when it never did. A session's own review recorded as a persona that ran is that case, which is why it goes in the message body with the persona skipped. A project can enforce the record at merge time and in CI, and can require the tallies and `Review-finding:` lines with `record.requireFindingDispositions`. See `requireReviewRecord` and `probity-review-record` in [the Probity options reference](../../hooks/probity/docs/options.md#review-record-requirereviewrecord); `probity-review-report` summarizes the records over a branch's history.
 
 ## Multi-Model Review Pattern
 
@@ -262,7 +308,7 @@ This catches issues that a single model might miss — different models have dif
 ```
 Review this code change for correctness, security, and adherence to
 our project conventions. The spec says [X]. The change should [Y].
-Flag any issues as Critical, Required, Optional, or Nit.
+Flag any issues as Critical, Required, Optional, Nit, or FYI.
 ```
 
 ## Dead Code Hygiene
@@ -408,11 +454,13 @@ For triaging `npm audit` findings and supply-chain risk (typosquatting, compromi
 | "I'll upgrade everything in one PR to save time" | A bulk bump that breaks the build hides which package did it. One dependency per change keeps the cause and the revert clean. |
 | "It's one direct call to the SDK/clock, a port is overkill" | One direct call is how the boundary erodes — the next reviewer cites this one as precedent. The port already has a second implementation waiting: the test fake. |
 | "The test mocks our internal class, but it's green" | Green while welded to today's structure. Doubles swapped anywhere but a port shrink the real code under test and break on refactor. |
+| "I did the review the persona would do, so it ran" | A `ran` line tells the merge reader a separate agent looked at the change, and no gate can check it. Your own pass is still one session's view: list the persona as skipped and describe your review above the trailers (Step 6). |
 
 ## Red Flags
 
 - PRs merged without any review
 - A merge into the main branch with no review record, or one that lists only the reviewers who found something
+- A reviewer recorded as `ran` when no separate agent ran it: no subagent call (such as Agent or Task) in the session, and no other session given its brief
 - Review that only checks if tests pass (ignoring other axes)
 - "LGTM" without evidence of actual review
 - Security-sensitive changes without security-focused review
@@ -441,7 +489,7 @@ After review is complete:
 - [ ] Tests pass
 - [ ] Build succeeds
 - [ ] The verification story is documented (what changed, how it was verified)
-- [ ] The merge message ends with a review record that lists every reviewer considered, ran or skipped with a reason
+- [ ] The merge message ends with a review record that lists every reviewer considered, ran or skipped with a reason, with `ran` only for a reviewer that ran as a separate agent
 - [ ] Dependency upgrades were reviewed against their changelog, isolated per package, and verified by a green suite with the lockfile diff reviewed
 
 **Presumptive blockers:** surface and propose the simpler design for each of these; escalate to Required only when the change actively makes structure worse: a refactor that relocates complexity instead of reducing it; a change that pushes a file past the size boundary with no decomposition; feature logic added to a shared module; a near-duplicate of an existing canonical helper; a silent fallback that hides an unclear invariant.

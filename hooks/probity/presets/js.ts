@@ -18,7 +18,6 @@
  * only the options its layout needs.
  */
 import { splitReviewedGlobs, tagReviewedBlock, type ReviewedExemption, type ReviewedGlobs } from '../rules/review-obligations.js'
-import { basename } from 'node:path'
 
 import { forbidContentPattern, type RuleEntry } from '@nizos/probity'
 
@@ -33,12 +32,13 @@ import {
   JS_FIXED_WAIT_PATTERNS,
 } from '../rules/gates.js'
 import { enforceJsTdd } from '../rules/js-tdd.js'
+import type { LayeredImportsOptions } from '../rules/layered-imports.js'
 import {
   enforcePortsBoundary,
   forbidInternalModuleMocks,
 } from '../rules/ports-and-adapters.js'
 import type { Globs } from '../rules/scoping.js'
-import { withExcludeGlobs } from '../rules/scoping.js'
+import { exactPathGlob, withExcludeGlobs } from '../rules/scoping.js'
 import { withShellWriteScreen } from '../rules/shell-writes.js'
 import { withJudgeTasks } from '../rules/judge-task.js'
 import { type CompactJudgeFilesOptions, compactingPreset } from '../rules/compact-judge-files.js'
@@ -46,6 +46,7 @@ import { drivingAdapterBlock } from './driving-adapter.js'
 import { testIsolationBlock } from './test-isolation.js'
 import { scenarioFidelityBlock } from './scenario-fidelity.js'
 import { fixedWaitBlock } from './fixed-waits.js'
+import { layeredImportsBlock } from './layered-imports.js'
 import {
   enforceSpecTestParity,
   JS_TEST_DECLARATION,
@@ -60,9 +61,19 @@ import { surfaceGlossaryTermBreakage } from '../rules/ubiquitous-language.js'
  * framework/vendor/OS-I/O imports never belong in core code, so block
  * them without spending an AI call. Extend with your stack's usual
  * suspects; enforcePortsBoundary catches what this list misses.
+ *
+ * Matches every way a module gets loaded: `from '<x>'` (imports and
+ * re-exports), a side-effect `import '<x>'`, a dynamic `import('<x>')`
+ * and `require('<x>')`, and any subpath of a listed module
+ * (`fs/promises`, `node:child_process`, `express/lib/router`). A
+ * look-alike package (`fs-extra`, `idbx`) and a relative path don't
+ * match, nor does a method named `import` or `require`
+ * (`loader.import('fs')`). `path` and `node:path` are left out on
+ * purpose: joining paths is computation, not I/O. Comments and strings
+ * aren't stripped, so a commented-out import still matches.
  */
 export const KNOWN_INFRASTRUCTURE_IMPORTS =
-  /from\s+['"](?:node:(?:fs|http|https|net|child_process|process)|fs|http|https|express|fastify|@nestjs\/[^'"]+|next\/[^'"]+|pg|mysql2?|mongodb|mongoose|redis|ioredis|@prisma\/client|typeorm|knex|axios|node-fetch|got|undici|stripe|@aws-sdk\/[^'"]+|aws-sdk|firebase-admin)['"]/
+  /(?:\bfrom|(?<![.\w$])import(?:\s*\()?|(?<![.\w$])require\s*\()\s*['"](?:node:(?:fs|http|https|net|os|child_process|process)|fs|os|child_process|http|https|express|fastify|@nestjs\/[^'"]+|next\/[^'"]+|pg|mysql2?|mongodb|mongoose|redis|ioredis|@prisma\/client|typeorm|knex|axios|node-fetch|got|undici|ws|stripe|@aws-sdk\/[^'"]+|aws-sdk|firebase-admin|idb|dexie|localforage)(?:\/[^'"]*)?['"]/
 
 export type JsPresetOptions = {
   /** Core/domain globs — adapters and composition roots import
@@ -80,6 +91,13 @@ export type JsPresetOptions = {
    *  and stories. Pass `[]` to switch
    *  the thinness rules off. */
   drivingAdapterGlobs?: readonly string[]
+  /** Adapter files (driven adapters: HTTP clients, repositories, SDK
+   *  wrappers) that `presetReviewRoutes` routes to
+   *  observability-coverage-auditor. Default `src/adapters/**`, the
+   *  layout this preset's template describes. Read only by
+   *  `presetReviewRoutes`: no write-time rule uses it. Pass `[]` for no
+   *  observability route. */
+  adapterGlobs?: readonly string[]
   /** Field names whose comparison to a literal in a driving adapter is
    *  a domain decision (e.g. `['role', 'plan']`). OFF by default —
    *  `status === 'loading'` is ordinary view state, so only your model
@@ -120,6 +138,13 @@ export type JsPresetOptions = {
   commitSuccessPattern?: RegExp
   /** Your runner's failure summary line. */
   commitFailurePattern?: RegExp
+  /**
+   * Demand the green run only for a commit that stages a file whose
+   * repo-relative path matches (e.g. `/^(src|scripts)\//`), so a
+   * docs-only commit needs none. Unset, every commit needs it. A
+   * command too complex to read is gated anyway (fail safe).
+   */
+  commitEnforceForPaths?: RegExp
   /**
    * Absolute path to the specs directory (e.g. `docs/specs`). OFF by
    * default — no behavior change until set. Setting it switches on
@@ -209,6 +234,15 @@ export type JsPresetOptions = {
    *  (issue #168). Rules still see the whole file. Default on:
    *  `{ minBytes: 8000, contextLines: 20 }`; `false` sends whole files. */
   compactJudgeFiles?: false | CompactJudgeFilesOptions
+  /** Ordered layers (issues #251, #253): a file may import only the
+   *  layers below it, enforced by `enforceLayeredImports` with no AI
+   *  call. Lowest first, each placed by `paths` globs, e.g.
+   *  `[{ name: 'domain', paths: ['src/domain/**'] }, { name: 'adapters',
+   *  paths: ['src/adapters/**'] }]`; or the rule's full options, to add
+   *  `aliases`, `strict`, `hint` or `root`. Scoped to the JS/TS files
+   *  under the layers' paths, minus tests, stories, mocks and
+   *  fixtures. OFF by default. */
+  layers?: LayeredImportsOptions['layers'] | LayeredImportsOptions
 }
 
 /**
@@ -251,7 +285,8 @@ export function jsRuleEntries(options: JsPresetOptions = {}): RuleEntry[] {
             'the dependency through an adapter (see the ' +
             'ports-and-adapters skill).',
         }),
-        // Clock, randomness, and environment are ports too. Delta-based:
+        // Clock, randomness, environment, and browser I/O globals are
+        // ports too. Delta-based:
         // existing call sites don't block; net-new ones do. Point
         // seamHint at your canonical ports once they exist.
         forbidNewAmbientEffects({
@@ -275,6 +310,11 @@ export function jsRuleEntries(options: JsPresetOptions = {}): RuleEntry[] {
     // Delta-based, so waits already in a file don't block edits to it.
     ...fixedWaitBlock(options.fixedWaitGlobs, JS_FIXED_WAIT_PATTERNS),
   ]
+
+  // Ordered layers (issue #253): opt-in, deterministic, so it sits
+  // with the free screens ahead of every AI-validated rule.
+  const layered = layeredImportsBlock(options.layers)
+  if (layered) entries.push(layered)
 
   // Driving adapters must be thin (issue #72). The core-purity block
   // above stops vendors getting INTO core code; this stops business
@@ -352,13 +392,11 @@ export function jsRuleEntries(options: JsPresetOptions = {}): RuleEntry[] {
     if (options.glossaryPath) {
       // Ubiquitous-language drift: renaming or removing a glossary
       // term that specs, tests, or code still use blocks the glossary
-      // edit with the list of users. The JS preset has no `root` to
-      // anchor a relative glob against (unlike the KMP/Kotlin
-      // presets), so this scopes by basename anywhere in the tree —
-      // broader than an exact path, but safe regardless of where
-      // `glossaryPath` (an absolute path) points.
+      // edit with the list of users. Scoped to `glossaryPath` itself,
+      // not every file with its basename: a monorepo's other
+      // GLOSSARY.md files stay out of it (issue #252).
       entries.push({
-        files: [`**/${basename(options.glossaryPath)}`],
+        files: [exactPathGlob(options.glossaryPath)],
         rules: [surfaceGlossaryTermBreakage({ searchRoots: testRoots })],
       })
     }
@@ -436,7 +474,10 @@ export function jsRuleEntries(options: JsPresetOptions = {}): RuleEntry[] {
       commandPredicate: options.commitCommand ? undefined : isJsTestInvocation,
       successPattern:
         options.commitSuccessPattern ?? /Test Files\s+\d+ passed|Tests:\s+.*\b\d+ passed/,
-      failurePattern: options.commitFailurePattern ?? /\d+ failed|FAIL\s/,
+      // vitest's `Errors  N error(s)` line (issue #252): unhandled
+      // errors fail the run even when every test passed.
+      failurePattern: options.commitFailurePattern ?? /\d+ failed|FAIL\s|^[ \t]*Errors[ \t]+[1-9]\d*[ \t]+errors?\b/m,
+      enforceForPaths: options.commitEnforceForPaths,
     }),
   )
 

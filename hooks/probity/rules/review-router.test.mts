@@ -1,7 +1,6 @@
 // Issue #181: deterministic review routing. A diff maps to the review
 // agents it warrants by configured greps, with zero model tokens. The
-// routes below are homelab's .claude/hooks/review-router.sh, ported, so
-// these tests double as the parity check against that script.
+// routes below were ported from a consuming project's shell router.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -9,10 +8,10 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 
-import { reviewConfig, type ReviewConfig } from './review-config.ts'
+import { reviewConfig, textOutputProblems, validateReviewConfig, type ReviewConfig, type ReviewRoute } from './review-config.ts'
 import { collectDiff, formatRouting, routeReview, type DiffInput } from './review-router.ts'
 
-const HOMELAB: ReviewConfig = reviewConfig({
+const CONFIG: ReviewConfig = reviewConfig({
   ignore: ['.claude/curator/**'],
   routes: [
     {
@@ -45,7 +44,7 @@ const HOMELAB: ReviewConfig = reviewConfig({
       agent: 'architecture-conformance-reviewer',
       why: 'third-party imports added in production source',
       added: /^\s*(import |from .+ import |use |require\()/,
-      notAdded: /^\s*import (homelab|kotlin|kotlinx\.(coroutines|serialization|datetime|collections)|java\.(util|time|math|text|lang)|javax\.annotation)\./,
+      notAdded: /^\s*import (myapp|kotlin|kotlinx\.(coroutines|serialization|datetime|collections)|java\.(util|time|math|text|lang)|javax\.annotation)\./,
     },
     {
       agent: 'agent-skills:security-auditor',
@@ -60,7 +59,7 @@ const ROOT = '/repo'
 function diff(added: Record<string, string[]>, extraFiles: string[] = []): DiffInput {
   return { files: [...Object.keys(added), ...extraFiles], added, binary: [] }
 }
-const agentsOf = (input: DiffInput, config = HOMELAB) => routeReview(config, input, ROOT).agents.map((a) => a.agent)
+const agentsOf = (input: DiffInput, config = CONFIG) => routeReview(config, input, ROOT).agents.map((a) => a.agent)
 
 test('should route a manifest change by path alone', () => {
   assert.deepEqual(agentsOf(diff({}, ['services/api/build.gradle.kts'])), ['dependency-auditor'])
@@ -87,9 +86,9 @@ test('should honour regex flags: case-insensitive and case-sensitive routes', ()
 })
 
 test('should fire "added and not notAdded" on the same line', () => {
-  const own = diff({ 'a/src/main/A.kt': ['import homelab.core.Notes', 'import kotlinx.coroutines.flow.Flow'] })
+  const own = diff({ 'a/src/main/A.kt': ['import myapp.core.Notes', 'import kotlinx.coroutines.flow.Flow'] })
   assert.deepEqual(agentsOf(own), ['code-reviewer', 'silent-failure-hunter'])
-  const thirdParty = diff({ 'a/src/main/A.kt': ['import homelab.core.Notes', 'import io.ktor.client.HttpClient'] })
+  const thirdParty = diff({ 'a/src/main/A.kt': ['import myapp.core.Notes', 'import io.ktor.client.HttpClient'] })
   assert.deepEqual(agentsOf(thirdParty), ['architecture-conformance-reviewer', 'resilience-reviewer'])
 })
 
@@ -98,7 +97,7 @@ test('should list an agent once, gathering every reason, in configured spelling'
     'a/src/main/A.kt': ['import io.ktor.Foo'],
     'a/src/test/ATest.kt': ['every { mockk<X>() }'],
   })
-  const routing = routeReview(HOMELAB, input, ROOT)
+  const routing = routeReview(CONFIG, input, ROOT)
   assert.deepEqual(routing.agents, [
     {
       agent: 'architecture-conformance-reviewer',
@@ -121,13 +120,13 @@ test('should route nothing for a docs- or config-only diff', () => {
   assert.deepEqual(agentsOf(input), [])
 })
 
-// Homelab bug: YAML/Markdown hit code triggers (timeout-minutes fired resilience).
+// Regression: YAML/Markdown hit code triggers (timeout-minutes fired resilience).
 test('should keep non-code files out of content greps', () => {
   const input = diff({ '.github/workflows/ci.yml': ['timeout-minutes: 10'], 'a/src/main/A.kt': ['val x = 1'] })
   assert.deepEqual(agentsOf(input), ['code-reviewer', 'silent-failure-hunter'])
 })
 
-// Homelab bug: stray untracked curator reports triggered routes.
+// Regression: stray untracked curator reports triggered routes.
 test('should drop ignored paths entirely', () => {
   const input = diff({ '.claude/curator/REPORT-1.md': ['oauth'], '.claude/curator/x.kt': ['runCatching {}'] })
   assert.deepEqual(agentsOf(input), [])
@@ -139,7 +138,7 @@ test('should keep binary files out of greps and out of the fallback', () => {
 })
 
 test('should add always-agents to every diff that has changes', () => {
-  const config = reviewConfig({ ...HOMELAB, always: ['code-reviewer'] })
+  const config = reviewConfig({ ...CONFIG, always: ['code-reviewer'] })
   assert.deepEqual(agentsOf(diff({ 'a/src/main/A.kt': ['runCatching {}'] }), config), ['code-reviewer', 'silent-failure-hunter'])
   assert.deepEqual(agentsOf(diff({}), config), [])
 })
@@ -152,12 +151,187 @@ test('should match route paths relative to the review root', () => {
 })
 
 test('should format text output as agent|why lines', () => {
-  const routing = routeReview(HOMELAB, diff({ 'a/src/main/A.kt': ['runCatching {}', 'import io.x.Y'] }), ROOT)
+  const routing = routeReview(CONFIG, diff({ 'a/src/main/A.kt': ['runCatching {}', 'import io.x.Y'] }), ROOT)
   assert.equal(
     formatRouting(routing, 'text'),
     'architecture-conformance-reviewer|third-party imports added in production source\n' +
       'silent-failure-hunter|error-handling constructs added/changed\n',
   )
+})
+
+// --- #264: per-route skip policy ---------------------------------------------
+
+const UI_ROUTE = { agent: 'design-conformance-reviewer', why: 'UI sources changed', paths: ['ui/**'] }
+const skipConfig = (...routes: ReviewRoute[]) => reviewConfig({ routes })
+
+test('should carry no skip policy or triggers for a route without one, or with skip: reason', () => {
+  for (const route of [UI_ROUTE, { ...UI_ROUTE, skip: 'reason' as const }]) {
+    const routing = routeReview(skipConfig(route), diff({}, ['ui/Screen.kt']), ROOT)
+    assert.deepEqual(routing.agents, [{ agent: 'design-conformance-reviewer', why: ['UI sources changed'] }])
+  }
+})
+
+test('should carry a route\'s skip policy and the files that fired it', () => {
+  const never = routeReview(skipConfig({ ...UI_ROUTE, skip: 'never' }), diff({}, ['ui/Screen.kt', 'src/A.kt']), ROOT)
+  assert.deepEqual(never.agents, [
+    { agent: 'design-conformance-reviewer', why: ['UI sources changed'], skip: 'never', skipWhy: ['UI sources changed'], triggers: ['ui/Screen.kt'] },
+  ])
+  const keys = routeReview(skipConfig({ ...UI_ROUTE, skip: ['no-visual-change'] }), diff({}, ['ui/Screen.kt']), ROOT)
+  assert.deepEqual(keys.agents[0]?.skip, ['no-visual-change'])
+})
+
+test('should name the file, never the line text, that an added line fired a policy route in', () => {
+  const route = { agent: 'security-auditor', why: 'secrets', added: /apiKey/, skip: 'never' as const }
+  const input = diff({ 'a/src/main/A.kt': ['val x = 1', '  val apiKey = "sk-live-123"'], 'a/src/main/B.kt': ['apiKey()'] })
+  const routing = routeReview(skipConfig(route), input, ROOT)
+  assert.deepEqual(routing.agents[0]?.triggers, ['a/src/main/A.kt (an added line)', 'a/src/main/B.kt (an added line)'])
+  assert.doesNotMatch(JSON.stringify(routing), /sk-live/)
+})
+
+test('should keep the reasons of policy routes apart from the reviewer\'s other reasons', () => {
+  const config = reviewConfig({
+    routes: [
+      { agent: 'agent-skills:design-conformance-reviewer', why: 'UI sources changed', paths: ['ui/**'], skip: ['no-visual-change'] },
+      { agent: 'design-conformance-reviewer', why: 'theme touched', paths: ['theme/**'] },
+    ],
+    always: ['design-conformance-reviewer'],
+  })
+  const obligation = { glob: '!ui/**', id: 'thin-ui', reviewWith: 'design-conformance-reviewer', check: 'renders only', reason: 'r' }
+  const routing = routeReview(config, diff({}, ['ui/Screen.kt', 'theme/Colors.kt']), ROOT, [obligation])
+  assert.deepEqual(routing.agents, [
+    {
+      agent: 'agent-skills:design-conformance-reviewer',
+      why: ['UI sources changed', 'theme touched', 'obligation thin-ui: renders only', 'runs on every change'],
+      skip: ['no-visual-change'],
+      skipWhy: ['UI sources changed'],
+      triggers: ['ui/Screen.kt'],
+    },
+  ])
+})
+
+test('should combine the policies of every route that selects one reviewer, strictest first', () => {
+  const ui = diff({}, ['ui/Screen.kt'])
+  const both = (a: ReviewRoute[], b: ReviewRoute[]) =>
+    routeReview(skipConfig(...a, ...b), ui, ROOT).agents[0]?.skip
+  const list = (skip: string[]) => [{ ...UI_ROUTE, skip }]
+  const plain = [{ ...UI_ROUTE, why: 'other' }]
+  // never wins over a list and over reason
+  assert.equal(both([{ ...UI_ROUTE, skip: 'never' }], list(['no-visual-change'])), 'never')
+  assert.equal(both(list(['no-visual-change']), [{ ...UI_ROUTE, skip: 'never' }]), 'never')
+  // reason adds no constraint
+  assert.deepEqual(both(plain, list(['no-visual-change'])), ['no-visual-change'])
+  // two lists: a reason must satisfy both, so only shared keys remain
+  assert.deepEqual(both(list(['no-visual-change', 'no-design-source']), list(['no-design-source', 'copy-only'])), ['no-design-source'])
+  // two lists sharing no key: nothing is accepted, only a run
+  assert.deepEqual(both(list(['no-visual-change']), list(['copy-only'])), [])
+})
+
+test('should leave always and fallback agents at the default policy', () => {
+  const config = reviewConfig({ routes: [{ ...UI_ROUTE, skip: 'never' }], always: ['code-reviewer'] })
+  const routing = routeReview(config, diff({}, ['ui/Screen.kt']), ROOT)
+  assert.deepEqual(routing.agents.find((a) => a.agent === 'code-reviewer'), { agent: 'code-reviewer', why: ['runs on every change'] })
+})
+
+test('should show a skip policy as a third text field, and only when there is one', () => {
+  const routes = [
+    { ...UI_ROUTE, skip: ['no-visual-change', 'no-design-source'] },
+    { agent: 'code-reviewer', why: 'source', paths: ['ui/**'] },
+    { agent: 'security-auditor', why: 'auth', paths: ['ui/**'], skip: 'never' as const },
+  ]
+  assert.equal(
+    formatRouting(routeReview(skipConfig(...routes), diff({}, ['ui/Screen.kt']), ROOT), 'text'),
+    'code-reviewer|source\n' +
+      'design-conformance-reviewer|UI sources changed|skip: no-visual-change, no-design-source\n' +
+      'security-auditor|auth|skip: never\n',
+  )
+  const clash = skipConfig({ ...UI_ROUTE, skip: ['a-key'] }, { ...UI_ROUTE, why: 'other', skip: ['b-key'] })
+  assert.equal(
+    formatRouting(routeReview(clash, diff({}, ['ui/Screen.kt']), ROOT), 'text'),
+    'design-conformance-reviewer|UI sources changed; other|skip: never (its routes share no skip key)\n',
+  )
+})
+
+const badSkips: [string, unknown, RegExp][] = [
+  ['an unknown word', 'sometimes', /skip must be 'reason', 'never' or a list of kebab-case keys/],
+  ['an empty list', [], /an empty list would refuse every skip; write skip: 'never'/],
+  ['a key that is not kebab-case', ['No_Visual'], /skip key "No_Visual" is not kebab-case/],
+  ['a key that is not a string', [7], /skip key 7 is not kebab-case/],
+  ['a list with a key twice', ['no-visual-change', 'copy-only', 'no-visual-change'], /skip key "no-visual-change" is listed twice/],
+]
+for (const [label, skip, expected] of badSkips) {
+  test(`should refuse a route whose skip is ${label}, naming the agent`, () => {
+    const config = skipConfig({ ...UI_ROUTE, skip: skip as never })
+    assert.throws(() => routeReview(config, diff({}, ['ui/Screen.kt']), ROOT), (error: Error) => {
+      assert.match(error.message, /^Invalid review route for design-conformance-reviewer: /)
+      assert.match(error.message, expected)
+      return true
+    })
+    assert.throws(() => validateReviewConfig(config), expected)
+  })
+}
+
+// Issue #287: probity-review-route prints `agent|why`, one line per agent,
+// so a `|`, a line break or another control character in a printed field
+// would corrupt that output. An agent name with one can never match a
+// record, so the config is refused when it loads.
+const badAgent: [string, ReviewConfig, RegExp][] = [
+  ['a route agent with a |', reviewConfig({ routes: [{ ...UI_ROUTE, agent: 'design|reviewer' }] }),
+    /^Error: Invalid review route for "design\|reviewer": agent holds a \|, a line break or another control character/],
+  ['an always agent with a newline', reviewConfig({ always: ['code-reviewer\nsecurity-auditor'] }),
+    /^Error: Invalid review config: always agent "code-reviewer\\nsecurity-auditor" holds a \|, a line break or another control character/],
+  ['a fallback agent with a |', reviewConfig({ fallback: ['code|reviewer'] }),
+    /^Error: Invalid review config: fallback agent "code\|reviewer" holds a \|, a line break or another control character/],
+  ['an always agent with a tab', reviewConfig({ always: ['code-reviewer\t'] }),
+    /^Error: Invalid review config: always agent "code-reviewer\\t" holds a \|, a line break or another control character/],
+]
+for (const [label, config, expected] of badAgent) {
+  test(`should refuse ${label}, since it would break the agent|why text output`, () => {
+    assert.throws(() => validateReviewConfig(config), expected)
+    assert.throws(() => routeReview(config, diff({}, ['ui/Screen.kt']), ROOT), expected)
+  })
+}
+
+test("should refuse a requireFindingDispositions value other than true, false or 'unfixed', instead of reading a typo as the full check", () => {
+  const typo = { record: { requireFindingDispositions: 'unfix' } } as unknown as ReviewConfig
+  assert.throws(() => validateReviewConfig(typo), /^Error: Invalid review config: record\.requireFindingDispositions must be true, false or 'unfixed', not "unfix"/)
+  validateReviewConfig(reviewConfig({ record: { requireFindingDispositions: 'unfixed' } }))
+})
+
+// A route's why is display text: the config loads and the merge gate
+// routes as before; only the commands that print it as text refuse it.
+const badWhy: [string, string, RegExp][] = [
+  ['a |', 'UI | design', /why "UI \| design" holds a \|/],
+  ['a newline', 'UI\nchanged', /why "UI\\nchanged" holds a \|/],
+  ['a carriage return', 'UI\rchanged', /why "UI\\rchanged" holds a \|/],
+  ['a vertical tab', 'UI\vchanged', /why "UI\\u000bchanged" holds a \|/],
+  ['an escape', 'UI\x1b[2Kchanged', /why "UI\\u001b\[2Kchanged" holds a \|/],
+  ['a next-line (U+0085)', 'UI\u0085changed', /why "UI\\u0085changed" holds a \|/],
+  ['a line separator (U+2028)', 'UI\u2028changed', /why "UI\\u2028changed" holds a \|/],
+  ['a paragraph separator (U+2029)', 'UI\u2029changed', /why "UI\\u2029changed" holds a \|/],
+]
+for (const [label, why, expected] of badWhy) {
+  test(`should load and route a why with ${label}, and name it as unprintable`, () => {
+    const config = reviewConfig({ routes: [{ ...UI_ROUTE, why }] })
+    validateReviewConfig(config)
+    assert.deepEqual(routeReview(config, diff({}, ['ui/Screen.kt']), ROOT).agents.map((a) => a.agent), [UI_ROUTE.agent])
+    const [problem, ...rest] = textOutputProblems(config)
+    assert.deepEqual(rest, [])
+    assert.match(problem!, /^Invalid review route for design-conformance-reviewer: /)
+    assert.match(problem!, expected)
+  })
+}
+
+test('should name an obligation whose check cannot be printed, and pass a printable config', () => {
+  const obligation = { id: 'thin-rendering', check: 'renders | only' }
+  assert.deepEqual(textOutputProblems(reviewConfig({ routes: [UI_ROUTE] }), [obligation]), [
+    'Invalid review obligation "thin-rendering": check "renders | only" holds a |, a line break or another control character, ' +
+      'which would break the agent|why lines probity-review-route prints',
+  ])
+  assert.deepEqual(textOutputProblems(reviewConfig({ routes: [UI_ROUTE] }), [{ id: 'ok', check: 'renders only' }]), [])
+})
+
+test('should accept a why with ; and : in it, which the text output can carry', () => {
+  validateReviewConfig(reviewConfig({ routes: [{ ...UI_ROUTE, why: 'UI changed: check it; then the theme' }] }))
 })
 
 // --- collecting the diff from git -------------------------------------------
@@ -248,7 +422,7 @@ const THIN = {
 
 test('should list an obligation the diff incurs, with its files, and route its reviewer', () => {
   const input = diff({ 'ui/web/src/commonMain/notes/NotesScreen.kt': ['Text(state.title)'] })
-  const routing = routeReview(HOMELAB, input, ROOT, [THIN])
+  const routing = routeReview(CONFIG, input, ROOT, [THIN])
   assert.deepEqual(routing.obligations, [
     { id: 'thin-rendering', reviewWith: 'agent-skills:code-reviewer', check: 'no branching on domain state', reason: THIN.reason, files: ['ui/web/src/commonMain/notes/NotesScreen.kt'] },
   ])
@@ -260,13 +434,13 @@ test('should list an obligation the diff incurs, with its files, and route its r
 
 test('should not let an obligation suppress the fallback, nor duplicate its reviewer', () => {
   const input = diff({ 'ui/web/src/commonMain/notes/NotesScreen.kt': ['Text(state.title)'] })
-  const agents = routeReview(HOMELAB, input, ROOT, [THIN]).agents.map((a) => a.agent)
+  const agents = routeReview(CONFIG, input, ROOT, [THIN]).agents.map((a) => a.agent)
   // fallback code-reviewer and the obligation's agent-skills:code-reviewer are one persona
   assert.deepEqual(agents, ['code-reviewer', 'silent-failure-hunter'])
 })
 
 test('should incur nothing when no changed file matches the exemption', () => {
-  const routing = routeReview(HOMELAB, diff({ 'ui/web/src/commonMain/notes/NotesViewModel.kt': ['val x = 1'] }), ROOT, [THIN])
+  const routing = routeReview(CONFIG, diff({ 'ui/web/src/commonMain/notes/NotesViewModel.kt': ['val x = 1'] }), ROOT, [THIN])
   assert.deepEqual(routing.obligations, [])
 })
 

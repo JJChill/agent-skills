@@ -54,6 +54,16 @@ for (const [name, override] of invalid) {
   })
 }
 
+// Issue #287: the check is display text, printed in probity-review-route's
+// agent|why line. It no longer stops the config from loading; that
+// command refuses it instead (rules/review-router.test.mts).
+for (const check of ['renders | only', 'renders\nonly', 'renders\u2028only']) {
+  test(`should accept a check of ${JSON.stringify(check)} when the config loads`, () => {
+    const split = splitReviewedGlobs(['src/**', { ...THIN, check }])
+    assert.equal(split.obligations[0]!.check, check)
+  })
+}
+
 test('should reject two obligations with the same id', () => {
   assert.throws(() => splitReviewedGlobs(['src/**', THIN, { ...THIN, glob: '!x/**' }]), /thin-rendering.*twice/)
 })

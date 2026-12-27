@@ -8,14 +8,14 @@ Back to the [overview](../../../PROBITY.md). Other presets: [Kotlin and KMP](kot
 
 - **The TDD gate** (`enforceJsTdd`) on `src/**`, `test/**` and `tests/**` (`tddGlobs`).
 - **Core purity** on `src/core/**` and `src/domain/**` (`coreGlobs`):
-  - known infrastructure imports blocked free (`KNOWN_INFRASTRUCTURE_IMPORTS`, extend it with `infrastructureImports`);
-  - new clock, randomness and environment reads (`JS_AMBIENT_EFFECT_PATTERNS`);
+  - known infrastructure imports blocked free, in every load form (`from`, side-effect `import`, dynamic `import()`, `require()`) and with subpaths (`KNOWN_INFRASTRUCTURE_IMPORTS`, extend it with `infrastructureImports`);
+  - new clock, randomness and environment reads and browser I/O globals (`fetch`, `localStorage`, `document.` and the like; `JS_AMBIENT_EFFECT_PATTERNS`);
   - the boundary judge.
 - **No mocking of your own modules** (`forbidInternalModuleMocks`, `mockGlobs`).
 - **The Language Test** on spec files (`specGlobs`: `specs/**`, `acceptance/**`, `**/*.feature`).
 - **Thin driving adapters** (`drivingAdapterGlobs`: `src/ui/**`, `src/components/**`, `src/**/*.tsx`, minus tests and stories). The free discriminant screen is off until `domainDiscriminants` is set.
 - **No fixed waits** in acceptance code (`fixedWaitGlobs`).
-- **A green test run before every commit.** The default command counts `npm`/`pnpm`/`yarn`/`bun` `test` or `run test[:…]`, or `vitest`/`jest` directly or through `npx` (`isJsTestInvocation`). A custom `commitCommand` is used as given, so anchor it.
+- **A green test run before every commit.** The default command counts `npm`/`pnpm`/`yarn`/`bun` `test` or `run test[:…]`, or `vitest`/`jest` directly or through `npx` (`isJsTestInvocation`). A custom `commitCommand` is used as given, so anchor it. Set `commitEnforceForPaths` (a regex over repo-relative paths) to demand the run only for commits that stage matching files, so a docs-only commit needs none.
 - **The shell-write screen** and **judge prompt compaction**, as in every preset.
 
 Each rule is described in the [rule catalogue](../rules.md); the shared options are in the [options reference](../options.md).
@@ -26,6 +26,7 @@ Each rule is described in the [rule catalogue](../rules.md); the shared options 
 - **Glossary drift** is off until `glossaryPath` is set.
 - **The mutation-probe and characterization round-trips** aren't wired in this preset. They are language-neutral (`@jjchill/probity-rules` or `@jjchill/probity-rules/rules/round-trips`); wire them when you start backfilling coverage, as the [Kotlin preset](../../presets/kotlin.ts) does around its TDD rule.
 - **Test isolation** of the acceptance DSL is off until `dslIsolationGlobs` is set.
+- **Layered imports** are off until `layers` is set: `domain/` importing `../adapters/x` or `@/adapters/x` is then blocked free, at write time. See [Layered imports](../options.md#layered-imports-enforcelayeredimports).
 
 ## Spec-first
 

@@ -13,6 +13,8 @@
  *
  *   - DEAD SCOPE: a block whose globs match zero files
  *   - core-purity rules claiming adapter/DI/UI-looking production paths
+ *     (the container above the last src/ or Sources/ in the claiming
+ *     glob's literal base is skipped; --allow-core confirms the rest)
  *   - the acceptance-language rule claiming Robot/driver/DSL files
  *
  * Globs are resolved exactly as Probity resolves them — anchoring and
@@ -25,6 +27,14 @@
  *                             [--root .] [--strict]
  *
  *   npx probity-scope-report --strict --allow-empty 'src/adapters/**'
+ *   npx probity-scope-report --strict --allow-core 'ui/palace/domain/**'
+ *
+ * --allow-core <glob> (repeatable) confirms that the files it matches
+ * really are core, so the adapter/DI/UI-looking check skips them. Use
+ * it when a core lives under a directory with such a name that the
+ * report can't tell is a container: no src/ or Sources/ below it in
+ * the glob, or a glob naming a single file. A flag matching no file is
+ * a warning.
  *
  * --config defaults to probity.config.{ts,mts,js,mjs} found in
  * --root; --root defaults to the current working directory. --strict
@@ -36,9 +46,10 @@
  * reported as "empty (expected)" instead of DEAD SCOPE. This lets a
  * greenfield repository run --strict in CI from the first commit —
  * list the globs for layers that don't exist yet, and drop each flag
- * once its first file lands (the report notes a flag that has gone
- * stale). A flag naming no block's glob is a warning — a typo would
- * otherwise silently allow nothing.
+ * once its first file lands. A flag whose blocks all have files is a
+ * warning (it has gone stale, and left in place it would silently
+ * re-allow the scope if it emptied again), as is a flag naming no
+ * block's glob — a typo would otherwise silently allow nothing.
  *
  * The config is loaded via jiti — the same TypeScript loader Probity
  * itself uses — rather than a bare dynamic `import()` of a .ts file,
@@ -49,12 +60,15 @@ import { existsSync, readdirSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 
 import { createJiti } from 'jiti'
+import picomatch from 'picomatch'
 
 import type { Config, RuleBlock } from '@nizos/probity'
 
 import { isWithin } from '../rules/commit-target.js'
+import type { ReviewConfig } from '../rules/review-config.js'
 import { obligationsOf, unreviewedExemptionsOf } from '../rules/review-obligations.js'
 import { anchorGlob, buildMatcher, isRuleBlock } from '../rules/scoping.js'
+import { resourceOnlyDesignPreset } from '../presets/review-routes.js'
 
 const jiti = createJiti(import.meta.url)
 
@@ -86,10 +100,10 @@ const TEST_FILE = /(?:Tests?|Spec)\.\w+$|\.(?:test|spec)\.\w+$/
 const LANGUAGE_RULES = /AcceptanceLanguage/
 const DRIVERISH_FILE = /(Robot|Driver|Dsl)\.\w+$|[/\\](drivers?|dsl)[/\\]/
 
-type Args = { config?: string; root?: string; strict: boolean; allowEmpty: string[] }
+type Args = { config?: string; root?: string; strict: boolean; allowEmpty: string[]; allowCore: string[] }
 
 function parseArgs(argv: string[]): Args {
-  const out: Args = { strict: false, allowEmpty: [] }
+  const out: Args = { strict: false, allowEmpty: [], allowCore: [] }
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--config') out.config = argv[++i]
     else if (argv[i] === '--root') out.root = argv[++i]
@@ -101,6 +115,13 @@ function parseArgs(argv: string[]): Args {
         process.exit(2)
       }
       out.allowEmpty.push(glob)
+    } else if (argv[i] === '--allow-core') {
+      const glob = argv[++i]
+      if (!glob) {
+        console.error('--allow-core needs a glob')
+        process.exit(2)
+      }
+      out.allowCore.push(glob)
     }
     else {
       console.error(`Unknown argument: ${argv[i]}`)
@@ -136,6 +157,65 @@ function walk(dir: string, out: string[] = []): string[] {
   return out
 }
 
+type Include = { matches: (path: string) => boolean; base: string }
+
+// A source root: the directory a module's code starts below. What sits
+// above it in a glob's literal base is a container (a client's home
+// directory, a package), not a layer.
+const SOURCE_ROOT_SEGMENT = /^(?:src|Sources)$/
+
+/**
+ * The part of a literal base above its last source-root segment, or
+ * '' when it has none (issue #245): `…/ui/palace/src/domain` gives
+ * `…/ui/palace`; `…/src/adapters/http` gives the directory holding
+ * `src`, and `…/ui/palace/domain` gives ''. A container at or above
+ * the report root is ignored by the caller, so a `src` above the repo
+ * skips nothing.
+ */
+function containerOf(base: string): string {
+  const segments = base.split('/')
+  for (let i = segments.length - 1; i > 0; i--) {
+    if (SOURCE_ROOT_SEGMENT.test(segments[i]!)) return segments.slice(0, i).join('/')
+  }
+  return ''
+}
+
+/**
+ * Compiles a block's include globs once, each with the directory the
+ * adapter check may skip: the container above the last source root in
+ * its literal base, where the author pointed the block. So the `ui` in
+ * `ui/palace/src/domain/**` says nothing about a file under it, while
+ * every segment from the source root down is checked and
+ * `src/adapters/http/**` is still flagged. A base with no source root,
+ * and a glob with no wildcard, skip nothing: confirm such paths with
+ * --allow-core.
+ */
+function compileIncludes(globs: readonly string[]): Include[] {
+  return globs
+    .filter((glob) => !glob.startsWith('!'))
+    .map((glob) => {
+      const scan = picomatch.scan(glob)
+      return {
+        matches: picomatch(glob, { dot: true }),
+        base: scan.isGlob ? containerOf(scan.base) : '',
+      }
+    })
+}
+
+/**
+ * The segments of `file` the adapter check tests: those below the
+ * deepest skippable directory among the includes that claim it, or the
+ * whole root-relative path when none applies (a `**`-prefixed glob).
+ */
+function segmentsBelowBase(file: string, includes: readonly Include[]): string[] {
+  let base = root
+  for (const include of includes) {
+    if (!include.matches(file)) continue
+    if (include.base.length > base.length && isWithin(include.base, file)) base = include.base
+  }
+  return relative(base, file).split(/[/\\]/)
+}
+
 function ruleNames(block: RuleBlock): string {
   return block.rules.map((rule) => rule.name || '(unnamed)').join(', ')
 }
@@ -146,6 +226,8 @@ const configPath = resolve(args.config ?? findConfig(root))
 const configDir = dirname(configPath)
 
 const config = await jiti.import<Config>(configPath, { default: true })
+// The `review` export, when there is one, for the design-route check below.
+const { review } = await jiti.import<{ review?: ReviewConfig }>(configPath)
 const tree = walk(root)
 
 console.log(`Scope report for ${configPath}`)
@@ -156,6 +238,17 @@ console.log(`Repo root: ${root} (${tree.length} files scanned)`)
 console.log(`Globs anchored at: ${configDir} (the config's directory, as Probity anchors them)\n`)
 
 const warnings: string[] = []
+// --allow-core (issue #245): paths the user confirms really are core,
+// anchored like the config's own globs.
+const allowCore = args.allowCore.map((glob) => ({ glob, matches: buildMatcher([anchorGlob(glob, configDir)]) }))
+function confirmedCore(file: string): boolean {
+  return allowCore.some((entry) => entry.matches(file))
+}
+for (const { glob, matches } of allowCore) {
+  if (!tree.some(matches)) {
+    warnings.push(`--allow-core ${glob} matches no file — check the spelling, or drop the flag.`)
+  }
+}
 if (!isWithin(root, configDir)) {
   warnings.push(
     `CONFIG OUTSIDE ROOT: ${configPath} is not inside ${root}. Probity anchors the same way at runtime: ` +
@@ -166,7 +259,11 @@ if (!isWithin(root, configDir)) {
   )
 }
 const claimed = new Set<string>()
-const allowEmptyUsed = new Set<string>()
+// --allow-empty globs that name some block, and the blocks each one
+// actually allowed (listed, and empty). A flag naming blocks that all
+// have files has gone stale (issue #252).
+const allowEmptyListedBy = new Map<string, { number: number; rules: string }[]>()
+const allowEmptyAllowed = new Set<string>()
 let flatRules = 0
 
 for (const [index, entry] of config.rules.entries()) {
@@ -196,13 +293,11 @@ for (const [index, entry] of config.rules.entries()) {
     console.log(`  ${glob}${count === null ? '' : `  (${count})`}`)
   }
   const allowedEmpty = entry.files.filter((glob) => args.allowEmpty.includes(glob))
-  allowedEmpty.forEach((glob) => allowEmptyUsed.add(glob))
-  const allowNote =
-    allowedEmpty.length === 0
-      ? ''
-      : matched.length === 0
-        ? ' — empty (expected, --allow-empty)'
-        : ` — still marked --allow-empty ${allowedEmpty[0]}; drop the flag`
+  for (const glob of allowedEmpty) {
+    allowEmptyListedBy.set(glob, [...(allowEmptyListedBy.get(glob) ?? []), { number: index + 1, rules: ruleNames(entry) }])
+    if (matched.length === 0) allowEmptyAllowed.add(glob)
+  }
+  const allowNote = allowedEmpty.length > 0 && matched.length === 0 ? ' — empty (expected, --allow-empty)' : ''
   console.log(`  → ${matched.length} file(s)${allowNote}`)
   for (const file of matched.slice(0, SAMPLE_LIMIT)) console.log(`      ${relative(root, file)}`)
   if (matched.length > SAMPLE_LIMIT) console.log(`      …and ${matched.length - SAMPLE_LIMIT} more`)
@@ -215,12 +310,17 @@ for (const [index, entry] of config.rules.entries()) {
     )
   }
   if (CORE_RULES.test(ruleNames(entry))) {
+    const includes = compileIncludes(globs)
     const suspicious = matched.filter((file) => {
       const segments = relative(root, file).split(/[/\\]/)
       const isTest =
         TEST_FILE.test(segments[segments.length - 1]!) ||
         segments.slice(0, -1).some((segment) => TEST_DIR_SEGMENT.test(segment))
-      return !isTest && segments.some((segment) => ADAPTERISH_SEGMENT.test(segment))
+      return (
+        !isTest &&
+        !confirmedCore(file) &&
+        segmentsBelowBase(file, includes).some((segment) => ADAPTERISH_SEGMENT.test(segment))
+      )
     })
     if (suspicious.length > 0) {
       warnings.push(
@@ -266,11 +366,35 @@ for (const { block, globs } of unreviewedExemptionsOf(config.rules)) {
   }
 }
 
-for (const glob of args.allowEmpty.filter((glob) => !allowEmptyUsed.has(glob))) {
+// Design routing (issue #287): a mobile preset's design route made of
+// visual resources only never routes a change to a screen's source.
+const resourceOnlyPreset = review?.routes ? resourceOnlyDesignPreset(review.routes) : undefined
+if (resourceOnlyPreset) {
   warnings.push(
-    `--allow-empty ${glob} matches no block's files glob exactly — check the ` +
-      'spelling against the globs printed above.',
+    `REVIEW ROUTING: the ${resourceOnlyPreset} preset's design-conformance-reviewer route covers visual resources only, ` +
+      "so a change to a screen's source is never routed to design review. In the options passed to presetReviewRoutes, " +
+      'set designReviewGlobs to your UI source folders (or drivingAdapterGlobs, which also holds them to the ' +
+      'thin-adapter rules), or set designReviewGlobs: [] if the project has no UI source; see docs/options.md, "Review routing".',
   )
+}
+
+for (const glob of new Set(args.allowEmpty)) {
+  const listedBy = allowEmptyListedBy.get(glob)
+  if (!listedBy) {
+    warnings.push(
+      `--allow-empty ${glob} matches no block's files glob exactly — check the ` +
+        'spelling against the globs printed above.',
+    )
+  } else if (!allowEmptyAllowed.has(glob)) {
+    // Every block listing the glob has files, so the flag allows
+    // nothing — and left in place it would silently re-allow a scope
+    // that empties again later.
+    const numbers = listedBy.map((block) => block.number).join(', ')
+    const rules = [...new Set(listedBy.map((block) => block.rules))].join('; ')
+    const blocks =
+      listedBy.length === 1 ? `block ${numbers} [${rules}] now matches` : `blocks ${numbers} [${rules}] now match`
+    warnings.push(`--allow-empty ${glob} is stale: ${blocks} files; drop the flag.`)
+  }
 }
 
 if (flatRules > 0) {

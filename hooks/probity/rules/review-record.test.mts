@@ -2,6 +2,7 @@
 // record of which review agents ran, so "reviewed and clean" and "never
 // reviewed" no longer look the same in history.
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -14,6 +15,8 @@ import {
   requireReviewRecord,
   type ReviewRecordGit,
 } from './review-record.ts'
+import { reviewConfig, routedAgentsRequired, type ReviewConfig } from './review-config.ts'
+import { routeReview, type Routing } from './review-router.ts'
 
 const RECORD = [
   'Merge feat/x: add widget',
@@ -58,6 +61,7 @@ const malformed: [string, string][] = [
   ['uppercase agent name', 'Reviewed-by-agent: Code-Reviewer (ran, 1 finding)'],
   ['obligation without an agent', 'Review-obligation: thin-rendering (addressed)'],
   ['visual check with neither form', 'Visual-check: yes'],
+  ['fixed after a semicolon with no tallies', 'Reviewed-by-agent: code-reviewer (ran, 3 findings; 1 fixed)'],
 ]
 for (const [name, line] of malformed) {
   test(`should reject a malformed record line: ${name}`, () => {
@@ -132,6 +136,21 @@ test('should deny a merge whose record has a malformed line, naming it', async (
 test('should pass a merge into a branch that is not protected', async () => {
   const result = await judge('git merge --no-ff b -m "Merge b"', fakeGit({ currentBranch: () => 'feature' }))
   assert.equal(result.kind, 'pass')
+})
+
+// Issue #287: a why that probity-review-route cannot print as text does not
+// stop the config from loading, so the merge gate keeps working.
+test('should build the merge gate and judge with a route whose why holds a | and a line break', async () => {
+  const review = reviewConfig({
+    routes: [{ agent: 'security-auditor', why: 'auth | session\nchanged', paths: ['src/**'] }],
+    record: { enforceForPaths: /^src\// },
+  })
+  const rule = requireReviewRecord(review, { git: fakeGit(), routeMerge: () => routeReview(review, { files: ['src/app.kt'], added: {}, binary: [] }, '/repo') })
+  const missing = await rule(action(`git merge --no-ff b -m ${VALID}`))
+  assert.equal(missing.kind, 'violation')
+  assert.match(missing.reason ?? '', /security-auditor/)
+  const ran = '"Merge b\n\nReviewed-by-agent: security-auditor (ran, 0 findings)"'
+  assert.equal((await rule(action(`git merge --no-ff b -m ${ran}`))).kind, 'pass')
 })
 
 test('should pass a merge that touches no enforced path', async () => {
@@ -336,17 +355,260 @@ test('should deny (fail safe) when the merge cannot be routed', async () => {
   assert.match(result.reason ?? '', /could not route/)
 })
 
-test('should not route at all unless requireRoutedAgents is on', async () => {
-  let called = false
-  const rule = requireReviewRecord({ record: {} }, {
+// #264: requireRoutedAgents defaults to on for a config that routes anything.
+function countingRule(config: ReviewConfig, routing: () => Routing = () => ({ agents: [] })) {
+  const calls = { n: 0 }
+  const rule = requireReviewRecord(config, {
     git: fakeGit(),
     routeMerge: () => {
-      called = true
-      return { agents: [] }
+      calls.n++
+      return routing()
     },
   })
-  await rule(action(`git merge --no-ff b -m ${VALID}`))
-  assert.equal(called, false)
+  return { calls, judge: async (message = VALID) => rule(action(`git merge --no-ff b -m ${message}`)) }
+}
+const SECURITY_ROUTED = () => ({ agents: [{ agent: 'agent-skills:security-auditor', why: ['secrets'] }] })
+const SECURITY_ROUTE = { agent: 'agent-skills:security-auditor', why: 'secrets', added: /password/ }
+
+test('should not route a config with no routes, fallback or always when requireRoutedAgents is unset', async () => {
+  const { calls, judge } = countingRule({ record: {} }, SECURITY_ROUTED)
+  assert.equal((await judge()).kind, 'pass')
+  assert.equal(calls.n, 0)
+})
+
+test('should require the routed agents by default when the config has routes', async () => {
+  const { calls, judge } = countingRule({ routes: [SECURITY_ROUTE], record: {} }, SECURITY_ROUTED)
+  const result = await judge()
+  assert.equal(calls.n, 1)
+  assert.equal(result.kind, 'violation')
+  assert.match(result.reason ?? '', /security-auditor.*secrets/)
+})
+
+test('should require the routed agents by default when the config has only a fallback or always', async () => {
+  for (const config of [{ fallback: ['code-reviewer'] }, { always: ['code-reviewer'] }] satisfies ReviewConfig[]) {
+    const { judge } = countingRule(config, SECURITY_ROUTED)
+    assert.equal((await judge()).kind, 'violation', JSON.stringify(config))
+  }
+})
+
+test('should not route a config with routes when requireRoutedAgents is false', async () => {
+  const { calls, judge } = countingRule({ routes: [SECURITY_ROUTE], record: { requireRoutedAgents: false } }, SECURITY_ROUTED)
+  assert.equal((await judge()).kind, 'pass')
+  assert.equal(calls.n, 0)
+})
+
+test('should deny (fail safe) a routing error by default only when the config routes something', async () => {
+  const failing = () => {
+    throw new Error('bad ref')
+  }
+  const routed = await countingRule({ routes: [SECURITY_ROUTE] }, failing).judge()
+  assert.equal(routed.kind, 'violation')
+  assert.match(routed.reason ?? '', /could not route/)
+  assert.equal((await countingRule({ record: { enforceForPaths: /^src\// } }, failing).judge()).kind, 'pass')
+})
+
+test('should name the cause and the remedies when a merge cannot be routed', async () => {
+  const failing = () => {
+    throw new Error('bad ref')
+  }
+  const routed = await countingRule({ routes: [SECURITY_ROUTE] }, failing).judge()
+  assert.match(
+    routed.reason ?? '',
+    /could not route the merge to check its reviewers \(bad ref\)\. If this is a shallow clone, fetch full history \(`git fetch --unshallow`\); or set `review\.record\.requireRoutedAgents: false` to stop checking routed reviewers\./,
+  )
+})
+
+test('should route a gh pr diff larger than 1 MiB', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'review-record-big-diff-'))
+  execFileSync('git', ['init', '-q'], { cwd: dir })
+  const bin = mkdtempSync(join(tmpdir(), 'review-record-gh-'))
+  const patch = join(bin, 'patch')
+  const big = Array.from({ length: 40_000 }, (_, i) => `+val line${i} = "${'x'.repeat(30)}"`).join('\n')
+  writeFileSync(patch, `diff --git a/src/app.kt b/src/app.kt\n--- a/src/app.kt\n+++ b/src/app.kt\n@@ -0,0 +1,40000 @@\n${big}\n`)
+  assert.ok(readFileSync(patch).length > 1024 * 1024)
+  writeFileSync(join(bin, 'gh'), `#!/bin/sh\ncat '${patch}'\n`, { mode: 0o755 })
+  const path = process.env.PATH
+  process.env.PATH = `${bin}:${path}`
+  t.after(() => {
+    process.env.PATH = path
+  })
+  const rule = requireReviewRecord({ routes: [{ agent: 'agent-skills:security-auditor', why: 'big', added: /line39999/ }] }, { git: fakeGit() })
+  const result = await rule(action(`cd ${dir} && gh pr merge 7 --merge --body ${VALID}`))
+  assert.equal(result.kind, 'violation')
+  assert.doesNotMatch(result.reason ?? '', /could not route/)
+  assert.match(result.reason ?? '', /security-auditor/)
+})
+
+test('should resolve requireRoutedAgents from the option, else from whether the config routes anything', () => {
+  const cases: [ReviewConfig, boolean][] = [
+    [{}, false],
+    [{ record: {} }, false],
+    [{ routes: [], fallback: [], always: [] }, false],
+    [{ routes: [SECURITY_ROUTE] }, true],
+    [{ fallback: ['code-reviewer'] }, true],
+    [{ always: ['code-reviewer'] }, true],
+    [{ routes: [SECURITY_ROUTE], record: { requireRoutedAgents: false } }, false],
+    [{ record: { requireRoutedAgents: true } }, true],
+  ]
+  for (const [config, expected] of cases) assert.equal(routedAgentsRequired(config), expected, JSON.stringify(config, (_k, v) => (v instanceof RegExp ? String(v) : v)))
+})
+
+// --- #264: a route's skip policy --------------------------------------------
+
+const DESIGN = 'design-conformance-reviewer'
+const skipMessage = (...lines: string[]) => `"Merge b\n\n${lines.join('\n')}"`
+const routedDesign = (skip?: 'never' | string[], why = ['UI sources changed']) => ({
+  agents: [{ agent: `agent-skills:${DESIGN}`, why, ...(skip !== undefined && { skip, skipWhy: why, triggers: ['ui/Screen.kt', 'ui/List.kt'] }) }],
+})
+async function judgeSkip(designLine: string, skip?: 'never' | string[], record: Record<string, unknown> = { requireRoutedAgents: true }, why?: string[]) {
+  const rule = requireReviewRecord({ record }, { git: fakeGit(), routeMerge: () => routedDesign(skip, why) })
+  return rule(action(`git merge --no-ff b -m ${skipMessage('Reviewed-by-agent: code-reviewer (ran, 0 findings)', designLine)}`))
+}
+const skipped = (reason: string) => `Reviewed-by-agent: ${DESIGN} (skipped: ${reason})`
+const RAN = `Reviewed-by-agent: agent-skills:${DESIGN} (ran, 0 findings)`
+const KEYS = ['no-visual-change', 'no-design-source']
+
+test('should accept a routed skip with any reason when the route has no policy', async () => {
+  assert.equal((await judgeSkip(skipped('only strings moved'))).kind, 'pass')
+})
+
+test('should refuse a skip when the route says never, naming the reviewer, policy and files', async () => {
+  const result = await judgeSkip(skipped('only strings moved'), 'never')
+  assert.equal(result.kind, 'violation')
+  assert.match(
+    result.reason ?? '',
+    /`design-conformance-reviewer` must run: the route with a skip policy that selected it \(UI sources changed\) allows no skip \(skip: never\) and fired on ui\/Screen\.kt, ui\/List\.kt; the record has \(skipped: only strings moved\)/,
+  )
+  assert.equal((await judgeSkip(RAN, 'never')).kind, 'pass')
+})
+
+const keyedSkips: [string, string, boolean][] = [
+  ['a bare key', 'no-visual-change', true],
+  ['a key and an explanation', 'no-design-source: strings moved to resources', true],
+  ['an unknown key', 'no-ui-change: strings only', false],
+  ['a key that only prefixes a longer word', 'no-visual-changes', false],
+  ['a key in the wrong case', 'No-visual-change', false],
+  ['a key with an empty explanation', 'no-visual-change:', false],
+  ['a key with no space before its explanation', 'no-visual-change:strings', false],
+  ['free text that merely starts with a key', 'no-visual-change because strings', false],
+  ['a bare key with trailing spaces', 'no-visual-change   ', true],
+  ['a key and an explanation with trailing spaces', 'no-visual-change: copy  ', true],
+  ['a key with only spaces after its colon', 'no-visual-change:   ', false],
+  ['a key with two spaces before its explanation', 'no-visual-change:  copy', false],
+  ['a key with a tab before its explanation', 'no-visual-change:\tcopy', false],
+]
+for (const [label, reason, accepted] of keyedSkips) {
+  test(`should ${accepted ? 'accept' : 'refuse'} ${label} under a key list`, async () => {
+    const result = await judgeSkip(skipped(reason), KEYS)
+    assert.equal(result.kind, accepted ? 'pass' : 'violation', result.reason)
+    if (!accepted) {
+      assert.match(
+        result.reason ?? '',
+        new RegExp(
+          `\`design-conformance-reviewer\` is recorded as \\(skipped: ${reason.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\), but the route with a skip policy that selected it ` +
+            '\\(UI sources changed\\) fired on ui/Screen\\.kt, ui/List\\.kt and accepts a skip only as \\(skipped: <key>\\) or ' +
+            '\\(skipped: <key>: <explanation>\\), with one space after the colon and <key> one of: no-visual-change, no-design-source; ' +
+            'run it, or start the reason with one of those keys',
+        ),
+      )
+    }
+  })
+}
+
+test('should refuse every skip when two routes\' key lists share none, and say only a run passes', async () => {
+  const result = await judgeSkip(skipped('no-visual-change'), [], undefined, ['UI sources changed', 'copy changed'])
+  assert.equal(result.kind, 'violation')
+  assert.match(
+    result.reason ?? '',
+    /`design-conformance-reviewer` must run: the routes with a skip policy that selected it \(UI sources changed; copy changed\) accept different skip keys with none in common, so no skip reason satisfies them all; they fired on ui\/Screen\.kt, ui\/List\.kt; the record has \(skipped: no-visual-change\)/,
+  )
+  assert.equal((await judgeSkip(RAN, [])).kind, 'pass')
+})
+
+test('should ignore the skip policy when requireRoutedAgents is off', async () => {
+  assert.equal((await judgeSkip(skipped('whatever'), 'never', { requireRoutedAgents: false })).kind, 'pass')
+  assert.equal((await judgeSkip(skipped('whatever'), KEYS, { requireRoutedAgents: false, requireFindingDispositions: true })).kind, 'pass')
+})
+
+test('should tell an agent the policy when the record omits a reviewer that has one', async () => {
+  const never = await judgeSkip('Reviewed-by-agent: security-auditor (ran, 0 findings)', 'never')
+  assert.match(never.reason ?? '', /does not list it; run it: the route with a skip policy that selected it \(UI sources changed\) allows no skip/)
+  const keyed = await judgeSkip('Reviewed-by-agent: security-auditor (ran, 0 findings)', KEYS)
+  assert.match(
+    keyed.reason ?? '',
+    /does not list it; run it, or list it as \(skipped: <key>\) or \(skipped: <key>: <explanation>\) with <key> one of: no-visual-change, no-design-source, as the route with a skip policy that selected it \(UI sources changed\) requires/,
+  )
+  const clash = await judgeSkip('Reviewed-by-agent: security-auditor (ran, 0 findings)', [], undefined, ['UI sources changed', 'copy changed'])
+  assert.match(
+    clash.reason ?? '',
+    /does not list it; run it: the routes with a skip policy that selected it \(UI sources changed; copy changed\) accept different skip keys with none in common/,
+  )
+})
+
+// Real routing, so the combinations come from routeReview, not a hand-built Routing.
+const MIXED = reviewConfig({
+  routes: [
+    { agent: `agent-skills:${DESIGN}`, why: 'UI sources changed', paths: ['ui/**'], skip: 'never' },
+    { agent: DESIGN, why: 'theme touched', paths: ['theme/**'] },
+  ],
+  always: [DESIGN],
+  record: { requireRoutedAgents: true },
+})
+const MIXED_ROUTING = () => routeReview(MIXED, { files: ['ui/Screen.kt', 'theme/Colors.kt'], added: {}, binary: [] }, '/repo')
+
+test('should name only the policy routes\' reasons when other routes and always also select the reviewer', async () => {
+  const rule = requireReviewRecord(MIXED, { git: fakeGit(), routeMerge: MIXED_ROUTING })
+  const refused = await rule(action(`git merge --no-ff b -m ${skipMessage(skipped('only colours'))}`))
+  assert.match(
+    refused.reason ?? '',
+    /`design-conformance-reviewer` must run: the route with a skip policy that selected it \(UI sources changed\) allows no skip \(skip: never\) and fired on ui\/Screen\.kt;/,
+  )
+  const missing = await rule(action(`git merge --no-ff b -m ${skipMessage('Reviewed-by-agent: code-reviewer (ran, 0 findings)')}`))
+  assert.match(
+    missing.reason ?? '',
+    /the router selected `agent-skills:design-conformance-reviewer` \(UI sources changed; theme touched; runs on every change\) but the record does not list it; run it: the route with a skip policy that selected it \(UI sources changed\) allows no skip/,
+  )
+  assert.equal((await rule(action(`git merge --no-ff b -m ${skipMessage(RAN)}`))).kind, 'pass')
+})
+
+test('should refuse a skip once each when an obligation and a policy route both name the reviewer', async () => {
+  const obligation = { glob: '!ui/**', id: 'thin-ui', reviewWith: DESIGN, check: 'renders only', reason: 'r' }
+  const routeMerge = () =>
+    routeReview(MIXED, { files: ['ui/Screen.kt'], added: {}, binary: [] }, '/repo', [obligation])
+  const rule = requireReviewRecord(
+    { ...MIXED, record: { requireRoutedAgents: true, requireObligations: true } },
+    { git: fakeGit(), routeMerge, obligationsFrom: [] },
+  )
+  const result = await rule(
+    action(`git merge --no-ff b -m ${skipMessage(skipped('only colours'), `Review-obligation: thin-ui (addressed by ${DESIGN})`)}`),
+  )
+  const reason = result.reason ?? ''
+  assert.match(reason, /`design-conformance-reviewer` must run: the route with a skip policy that selected it \(UI sources changed\) allows no skip/)
+  assert.match(reason, /obligation thin-ui needs design-conformance-reviewer to run/)
+})
+
+test('should judge a plugin-prefixed reviewer line against the policy by its bare name', async () => {
+  assert.equal((await judgeSkip(`Reviewed-by-agent: agent-skills:${DESIGN} (skipped: no-visual-change: copy)`, KEYS)).kind, 'pass')
+  assert.equal((await judgeSkip(`Reviewed-by-agent: agent-skills:${DESIGN} (skipped: copy)`, KEYS)).kind, 'violation')
+})
+
+test('should shorten a long trigger list in the refusal', async () => {
+  const rule = requireReviewRecord(
+    { record: { requireRoutedAgents: true } },
+    {
+      git: fakeGit(),
+      routeMerge: () => ({ agents: [{ agent: DESIGN, why: ['ui'], skip: 'never', triggers: ['a', 'b', 'c', 'd', 'e'] }] }),
+    },
+  )
+  const result = await rule(action(`git merge --no-ff b -m ${skipMessage(skipped('x'))}`))
+  assert.match(result.reason ?? '', /fired on a, b, c and 2 more;/)
+})
+
+test('should refuse a skip policy that is malformed when the rule is built', () => {
+  assert.throws(
+    () => requireReviewRecord({ routes: [{ agent: DESIGN, why: 'ui', paths: ['ui/**'], skip: ['Bad Key'] }] }),
+    /Invalid review route for design-conformance-reviewer: skip key "Bad Key" is not kebab-case/,
+  )
 })
 
 // --- #181 part 2: obligations must be addressed in the record -----------------
@@ -419,6 +681,53 @@ test('should gate the glab mr accept alias and --auto-merge merges', async () =>
   assert.equal((await judge('glab mr accept 42 -y', git)).kind, 'violation')
   assert.equal((await judge('glab mr merge 42 --auto-merge -y -m "Merge"', git)).kind, 'violation')
   assert.equal((await judge(`glab mr merge 42 --auto-merge=false -y -m ${VALID}`, git)).kind, 'pass')
+})
+
+test('should pass glab mr merge that only asks for help (#380)', async () => {
+  const git = fakeGlab()
+  for (const command of ['glab mr merge --help', 'glab mr merge -h', 'glab mr accept --help', 'glab mr merge 42 --help', 'glab mr merge --help 2>&1 | head -60', "cd /tmp/repo && glab mr merge --help | grep -i 'auto-merge'"]) {
+    assert.equal((await judge(command, git)).kind, 'pass', command)
+  }
+})
+
+test('should pass gh pr merge that only asks for help (#380)', async () => {
+  for (const command of ['gh pr merge --help', 'gh pr merge -h', 'gh pr merge 12 --help']) {
+    assert.equal((await judge(command)).kind, 'pass', command)
+  }
+})
+
+test('should still gate a merge whose help flag does not make it a help call (#380)', async () => {
+  const git = fakeGlab()
+  for (const command of [
+    'glab mr merge 42 -y -m --help',
+    'glab mr merge 42 --sha -h',
+    'glab mr merge --help --help=false 42 -y',
+    'glab mr merge $FLAG --help',
+    'glab mr merge "$(printf %s -m)" --help',
+    'glab mr merge --help; glab mr merge 42 -y',
+    'gh pr merge 12 --merge --body --help',
+    'gh pr merge 12 --merge -t -h',
+    'glab mr merge 42 43 --help',
+    // The parser drops what follows these, so the words alone look like help.
+    'glab mr merge 42 --help (N) --help=false -y',
+    'gh pr merge 12 --help (x|y)(N) --help=false --merge',
+    'glab mr merge --help <1-2> --help=false',
+    'glab mr merge --help > "$(glab mr merge 42 -y >&2; echo o)"',
+    'glab mr merge --help > "`glab mr merge 42 -y`"',
+    'X=$(glab mr merge 42 -y >&2) glab mr merge --help',
+    'glab mr merge --help <<< "$(glab mr merge 42 -y >&2)"',
+    // zsh reads each of these as one redirect, so --help=false still counts.
+    'glab mr merge 42 --help >&| f --help=false -y',
+    'glab mr merge 42 --help >>| f --help=false -y',
+    'glab mr merge 42 --help &>| f --help=false -y',
+    'glab mr merge 42 --help >>& f --help=false -y',
+    'glab mr merge 42 --help 2>&1 >&| f --help=false -y',
+    "glab mr merge --help | less '+!glab mr merge 42 -y'", // less runs it
+    'glab mr merge --help | head -5; glab mr merge 42 -y',
+    'glab mr merge --help\nglab mr merge 42 -y',
+  ]) {
+    assert.equal((await judge(command, git)).kind, 'violation', command)
+  }
 })
 
 test('should deny glab mr merge with no message, naming -m', async () => {
@@ -613,7 +922,7 @@ test('should list merge files and fast-forward from the switched-to branch, not 
   assert.deepEqual(heads, ['files:main', 'files:main', 'ff:main'])
 })
 
-test('should deny the exact homelab command against a real repository (#195)', async () => {
+test('should deny the exact reported command against a real repository (#195)', async () => {
   const { execFileSync } = await import('node:child_process')
   const { mkdirSync } = await import('node:fs')
   const dir = mkdtempSync(join(tmpdir(), 'review-record-switch-'))
@@ -681,7 +990,7 @@ test('should call a $(…) message-file path a shell expansion', async () => {
   assert.match(result.reason ?? '', /shell expansion/)
 })
 
-// --- #227: fast-forwarding a protected branch to its own upstream -----------
+// --- #227:fast-forwarding a protected branch to its own upstream -----------
 // Several sessions share one main checkout that nobody pulls. Fast-forwarding
 // it to origin/main brings in only commits that already landed upstream
 // through recorded merges, so the gate lets it through after checking that.
@@ -900,4 +1209,340 @@ test('should still require a record for a merge of the upstream that is not fast
   assert.equal(await verdict('git merge origin/main'), 'violation')
   assert.equal(await verdict('git merge --no-ff origin/main -m "Merge origin/main"'), 'violation')
   assert.equal(await verdict('git merge --ff-only --no-ff origin/main'), 'violation')
+})
+
+// --- #263:severity per finding, disposition per unfixed finding ----------
+
+const CLEAN = 'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 0 findings)\nReviewed-by-agent: security-auditor (skipped: no auth paths)'
+const COMPLETE = [
+  'Merge b',
+  '',
+  'Reviewed-by-agent: code-reviewer (ran, 5 findings: 1 required, 3 optional, 1 nit; 3 fixed)',
+  'Reviewed-by-agent: security-auditor (ran, 0 findings)',
+  'Review-finding: code-reviewer optional deferred #412',
+  'Review-finding: code-reviewer nit rejected: matches the formatter the project already runs',
+  'Co-Authored-By: x <x@example.com>',
+].join('\n')
+
+test('should parse severity tallies and record the fixed count after them', () => {
+  const record = parseReviewRecord(COMPLETE)
+  assert.deepEqual(record.errors, [])
+  assert.deepEqual(record.agents[0], {
+    agent: 'code-reviewer',
+    status: 'ran',
+    findings: 5,
+    fixed: 3,
+    severities: { required: 1, optional: 3, nit: 1 },
+  })
+})
+
+test('should parse each Review-finding line by its bare agent name', () => {
+  const record = parseReviewRecord(COMPLETE.replace('Review-finding: code-reviewer optional', 'Review-finding: agent-skills:code-reviewer optional'))
+  assert.deepEqual(record.findings, [
+    { agent: 'code-reviewer', severity: 'optional', disposition: 'deferred', issue: '#412' },
+    { agent: 'code-reviewer', severity: 'nit', disposition: 'rejected', reason: 'matches the formatter the project already runs' },
+  ])
+})
+
+const badTallies: [string, string, RegExp][] = [
+  ['tallies that do not sum to the finding count', 'Reviewed-by-agent: code-reviewer (ran, 4 findings: 1 required, 1 nit)', /code-reviewer.*sum to 2.*4 findings/],
+  ['a tally with an unknown severity', 'Reviewed-by-agent: code-reviewer (ran, 2 findings: 1 major, 1 nit)', /unknown severity `major`/],
+  ['a severity tallied twice', 'Reviewed-by-agent: code-reviewer (ran, 3 findings: 1 nit, 2 nit)', /severity `nit` is tallied twice for `code-reviewer`/],
+  ['a malformed tally', 'Reviewed-by-agent: code-reviewer (ran, 2 findings: 1 nit,1 fyi)', /malformed severity tally `1 nit,1 fyi`/],
+  ['a fixed count after a comma instead of a semicolon',
+    'Reviewed-by-agent: code-reviewer (ran, 3 findings: 3 nit, 1 fixed)',
+    /with severity tallies the fixed count follows `; `.*`\(ran, 3 findings: 3 nit; 1 fixed\)`/],
+]
+for (const [name, line, error] of badTallies) {
+  test(`should reject ${name}, with or without the opt-in`, () => {
+    assert.match(parseReviewRecord(`Merge\n\n${line}`).errors.join('\n'), error)
+  })
+}
+
+test('should keep every record shape that was valid before tallies, including unknown trailers', async () => {
+  const old = 'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 3 findings, 1 fixed)\nReview-finding: whatever this says'
+  assert.deepEqual(parseReviewRecord(old).errors, [])
+  assert.equal((await judgeMessage(old)).kind, 'pass')
+})
+
+function judgeMessage(message: string, record: Record<string, unknown> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'review-finding-'))
+  writeFileSync(join(dir, 'msg.txt'), message)
+  const rule = requireReviewRecord({ record: { enforceForPaths: /^src\//, ...record } }, { git: fakeGit() })
+  return rule(action(`git merge --no-ff b -F ${join(dir, 'msg.txt')}`))
+}
+const judgeStrict = (message: string) => judgeMessage(message, { requireFindingDispositions: true })
+
+test('should pass a complete record and a clean record with requireFindingDispositions on', async () => {
+  assert.equal((await judgeStrict(COMPLETE)).kind, 'pass')
+  assert.equal((await judgeStrict(CLEAN)).kind, 'pass')
+})
+
+test('should match plugin-prefixed names on both lines as the bare persona', async () => {
+  const prefixed = COMPLETE.replace('Reviewed-by-agent: code-reviewer', 'Reviewed-by-agent: agent-skills:code-reviewer')
+    .replace('Review-finding: code-reviewer optional', 'Review-finding: agent-skills:code-reviewer optional')
+  assert.equal((await judgeStrict(prefixed)).kind, 'pass')
+})
+
+// [name, message, refusal, also refused by default]
+const refused: [string, string, RegExp, boolean][] = [
+  ['a missing disposition, naming the reviewer and the count',
+    COMPLETE.replace(/\nReview-finding: code-reviewer nit[^\n]*/, ''),
+    /`code-reviewer` has 2 unfixed findings \(5 found, 3 fixed\) but 1 deferred or rejected Review-finding line/, false],
+  ['a deferred finding with no issue reference',
+    COMPLETE.replace('deferred #412', 'deferred later'),
+    /Review-finding: code-reviewer optional deferred later`.*deferred finding must name an issue/, false],
+  ['a rejected finding with no reason',
+    COMPLETE.replace(/rejected: [^\n]*/, 'rejected:'),
+    /Review-finding: code-reviewer nit rejected:`.*rejected finding must give a reason/, false],
+  ['a disposition with an unknown severity',
+    COMPLETE.replace('code-reviewer nit rejected', 'code-reviewer minor rejected'),
+    /unknown severity `minor`/, false],
+  ['a malformed disposition, counted as malformed',
+    COMPLETE.replace('code-reviewer nit rejected:', 'code-reviewer nit ignored:'),
+    /`deferred <issue>` or `rejected: <reason>`[\s\S]*1 deferred or rejected Review-finding line, 1 malformed/, false],
+  ['tallies that do not sum',
+    COMPLETE.replace('3 optional', '2 optional'),
+    /sum to 4/, true],
+  ['a disposition for an agent with no reviewer line',
+    `${COMPLETE}\nReview-finding: test-engineer required deferred #9`,
+    /`test-engineer`.*no Reviewed-by-agent line/, false],
+  ['a disposition for a skipped agent',
+    `${CLEAN}\nReview-finding: security-auditor required deferred #9`,
+    /`security-auditor`.*recorded as skipped/, false],
+  ['a disposition for a reviewer with no unfixed findings',
+    `${CLEAN}\nReview-finding: code-reviewer nit rejected: style`,
+    /`code-reviewer` has 0 unfixed findings \(0 found, 0 fixed\) but 1 deferred or rejected Review-finding line/, false],
+  ['findings with no severity tallies',
+    'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 1 finding, 1 fixed)',
+    /`code-reviewer` ran with 1 finding but gives no severity tallies/, false],
+  ['more fixed than found',
+    'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 1 finding: 1 nit; 2 fixed)',
+    /`code-reviewer` records 2 fixed of 1 finding/, false],
+  ['more unfixed findings of a severity than its tally',
+    COMPLETE.replace('code-reviewer optional deferred', 'code-reviewer required deferred').replace('code-reviewer nit rejected', 'code-reviewer required rejected'),
+    /`code-reviewer` has 2 unfixed `required` findings but its tallies count 1/, false],
+]
+for (const [name, message, reason, refusedByDefault] of refused) {
+  test(`should refuse, with requireFindingDispositions on, ${name}`, async () => {
+    const result = await judgeStrict(message)
+    assert.equal(result.kind, 'violation', name)
+    assert.match(result.reason ?? '', reason)
+  })
+  test(`should ${refusedByDefault ? 'also refuse' : 'still pass'} by default: ${name}`, async () => {
+    assert.equal((await judgeMessage(message)).kind, refusedByDefault ? 'violation' : 'pass', name)
+  })
+}
+
+// requireFindingDispositions: 'unfixed' asks for a line per unfixed finding, without severity tallies on the reviewer line.
+const judgeUnfixed = (message: string) => judgeMessage(message, { requireFindingDispositions: 'unfixed' })
+const UNTALLIED = 'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 3 findings, 1 fixed)'
+
+test("should pass, with requireFindingDispositions 'unfixed', untallied findings whose unfixed ones each have a line", async () => {
+  const message = `${UNTALLIED}\nReview-finding: code-reviewer optional deferred #12\nReview-finding: code-reviewer nit rejected: house style`
+  assert.equal((await judgeUnfixed(message)).kind, 'pass')
+})
+
+test("should still check, with requireFindingDispositions 'unfixed', tallies a line gives and a deferred critical", async () => {
+  const overTally = await judgeUnfixed('Merge b\n\nReviewed-by-agent: code-reviewer (ran, 2 findings: 1 nit, 1 optional)\nReview-finding: code-reviewer nit rejected: style\nReview-finding: code-reviewer nit deferred #3')
+  assert.match(overTally.reason ?? '', /`code-reviewer` has 2 unfixed `nit` findings but its tallies count 1/)
+  const critical = await judgeUnfixed('Merge b\n\nReviewed-by-agent: code-reviewer (ran, 1 finding)\nReview-finding: code-reviewer critical deferred #3')
+  assert.match(critical.reason ?? '', /a critical finding blocks the merge/)
+})
+
+test("should say, when an untallied 'unfixed' count is short, how to leave FYI notes out", async () => {
+  const result = await judgeUnfixed('Merge b\n\nReviewed-by-agent: code-reviewer (ran, 2 findings, 1 fixed)')
+  assert.equal(result.kind, 'violation')
+  assert.match(result.reason ?? '', /`code-reviewer` has 1 unfixed finding .*; with no tallies every finding counts, so leave FYI notes out of the count or tally them \(`\(ran, 2 findings: <count> fyi, …; 1 fixed\)`\)/)
+})
+
+test("should show the Review-finding lines but no tally template when 'unfixed' refuses", async () => {
+  const result = await judgeUnfixed(`${UNTALLIED}\nReview-finding: code-reviewer optional deferred #12`)
+  assert.equal(result.kind, 'violation')
+  assert.match(result.reason ?? '', /`code-reviewer` has 2 unfixed findings \(3 found, 1 fixed\) but 1 deferred or rejected Review-finding line/)
+  assert.match(result.reason ?? '', /Review-finding: <agent> <severity>\[\/<class>\] rejected: <reason>/)
+  assert.doesNotMatch(result.reason ?? '', /severity tallies|<count> <severity>/)
+})
+
+test('should show the disposition template when the opt-in refuses', async () => {
+  const result = await judgeStrict('Merge b\n\nReviewed-by-agent: code-reviewer (ran, 1 finding: 1 nit)')
+  assert.match(result.reason ?? '', /Review-finding: <agent> <severity>\[\/<class>\] deferred <#123, group\/repo#123, group\/repo!123, PROJ-123 or a URL>/)
+  assert.match(result.reason ?? '', /Review-finding: <agent> <severity>\[\/<class>\] rejected: <reason>/)
+})
+
+test('should be read as trailers by git interpret-trailers', () => {
+  const out = execFileSync('git', ['interpret-trailers', '--parse'], { input: COMPLETE, encoding: 'utf8' })
+  assert.deepEqual(out.trim().split('\n').map((line) => line.split(':')[0]), [
+    'Reviewed-by-agent', 'Reviewed-by-agent', 'Review-finding', 'Review-finding', 'Co-Authored-By',
+  ])
+  assert.match(out, /^Review-finding: code-reviewer nit rejected: matches/m)
+})
+
+// --- #263 review follow-up ------------------------------------------------------
+
+const UNFIXED_NIT = 'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 1 finding: 1 nit)'
+
+test('should report missing dispositions alongside the routed-agent checks', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'review-finding-'))
+  writeFileSync(join(dir, 'msg.txt'), UNFIXED_NIT)
+  const rule = requireReviewRecord(
+    { record: { requireFindingDispositions: true, requireRoutedAgents: true } },
+    { git: fakeGit(), routeMerge: () => ({ agents: [{ agent: 'code-reviewer', why: ['always'] }] }) },
+  )
+  const result = await rule(action(`git merge --no-ff b -F ${join(dir, 'msg.txt')}`))
+  assert.equal(result.kind, 'violation')
+  assert.match(result.reason ?? '', /`code-reviewer` has 1 unfixed finding/)
+})
+
+test('should report missing dispositions alongside the obligationsFrom config error', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'review-finding-'))
+  writeFileSync(join(dir, 'msg.txt'), UNFIXED_NIT)
+  const rule = requireReviewRecord(
+    { record: { requireFindingDispositions: true, requireObligations: true } },
+    { git: fakeGit(), routeMerge: () => INCURRED },
+  )
+  const result = await rule(action(`git merge --no-ff b -F ${join(dir, 'msg.txt')}`))
+  assert.match(result.reason ?? '', /obligationsFrom/)
+  assert.match(result.reason ?? '', /`code-reviewer` has 1 unfixed finding/)
+})
+
+const finding = (rest: string) => parseReviewRecord(`Merge\n\nReviewed-by-agent: code-reviewer (ran, 1 finding: 1 nit)\nReview-finding: code-reviewer nit ${rest}`)
+
+for (const issue of ['#12', 'org/repo#12', 'group/sub/repo#12', 'group/repo!12', 'PROJ-123', 'A1-7', 'https://tracker.example/i/12']) {
+  test(`should accept a deferral to ${issue}`, () => {
+    const record = finding(`deferred ${issue}`)
+    assert.deepEqual(record.findingErrors, [])
+    assert.deepEqual(record.findings, [{ agent: 'code-reviewer', severity: 'nit', disposition: 'deferred', issue }])
+  })
+}
+
+for (const issue of ['proj-123', 'PROJ-', '!12', 'repo#', '#12 later', 'PROJ-123 (retry policy)']) {
+  test(`should refuse a deferral to \`${issue}\``, () => {
+    assert.match(finding(`deferred ${issue}`).findingErrors.map((e) => e.error).join('\n'), /must name an issue \(#123, group\/repo#123, group\/repo!123, PROJ-123 or a URL\)/)
+  })
+}
+
+test('should treat rejected: with no space before the reason as malformed', () => {
+  const record = finding('rejected:nospace')
+  assert.deepEqual(record.findings, [])
+  assert.match(record.findingErrors[0]?.error ?? '', /malformed finding line.*`rejected: <reason>`/)
+})
+
+const FYI = 'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 4 findings: 1 required, 1 nit, 2 fyi; 1 fixed)\nReview-finding: code-reviewer nit rejected: house style'
+
+test('should need no disposition for FYI notes', async () => {
+  assert.equal((await judgeStrict(FYI)).kind, 'pass')
+})
+
+const settled: [string, string, RegExp][] = [
+  ['a disposition for an FYI note', `${FYI}\nReview-finding: code-reviewer fyi rejected: context only`, /`Review-finding: code-reviewer fyi rejected: context only`: FYI notes need no disposition/],
+  ['an unfixed finding counted without its FYI notes', FYI.replace(/\nReview-finding[^\n]*/, ''), /`code-reviewer` has 1 unfixed finding \(4 found, 2 fyi, 1 fixed\) but 0 deferred or rejected Review-finding lines/],
+  ['more fixed than findings that are not FYI', 'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 2 findings: 1 nit, 1 fyi; 2 fixed)', /`code-reviewer` records 2 fixed of 2 findings, 1 of them FYI; FYI notes are not fixed/],
+  ['a deferred critical finding',
+    'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 1 finding: 1 critical)\nReview-finding: code-reviewer critical deferred #7',
+    /`Review-finding: code-reviewer critical deferred #7`: a critical finding blocks the merge; fix it, or reject it with a reason if the reviewer was wrong/],
+]
+for (const [name, message, reason] of settled) {
+  test(`should refuse, with requireFindingDispositions on, ${name}`, async () => {
+    const result = await judgeStrict(message)
+    assert.equal(result.kind, 'violation')
+    assert.match(result.reason ?? '', reason)
+  })
+  test(`should still pass by default: ${name}`, async () => {
+    assert.equal((await judgeMessage(message)).kind, 'pass')
+  })
+}
+
+test('should accept a rejected critical finding', async () => {
+  const message = 'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 1 finding: 1 critical)\nReview-finding: code-reviewer critical rejected: the caller already holds the lock'
+  assert.equal((await judgeStrict(message)).kind, 'pass')
+})
+
+// --- #263: a class per finding, and classed lines for fixed findings ------------
+
+const CLASSED = [
+  'Merge b',
+  '',
+  'Reviewed-by-agent: code-reviewer (ran, 5 findings: 1 required, 3 optional, 1 nit; 3 fixed)',
+  'Review-finding: code-reviewer required/missing-test fixed',
+  'Review-finding: code-reviewer optional/error-handling fixed',
+  'Review-finding: code-reviewer optional/error-handling deferred #412',
+  'Review-finding: code-reviewer nit/naming rejected: matches the formatter the project already runs',
+].join('\n')
+
+test('should parse a class after the severity and a fixed line that names one', () => {
+  const record = parseReviewRecord(CLASSED)
+  assert.deepEqual(record.findingErrors, [])
+  assert.deepEqual(record.findings, [
+    { agent: 'code-reviewer', severity: 'required', class: 'missing-test', disposition: 'fixed' },
+    { agent: 'code-reviewer', severity: 'optional', class: 'error-handling', disposition: 'fixed' },
+    { agent: 'code-reviewer', severity: 'optional', class: 'error-handling', disposition: 'deferred', issue: '#412' },
+    { agent: 'code-reviewer', severity: 'nit', class: 'naming', disposition: 'rejected', reason: 'matches the formatter the project already runs' },
+  ])
+})
+
+test('should read a line without a class exactly as before, with no class key', () => {
+  assert.deepEqual(parseReviewRecord(COMPLETE).findings[0], { agent: 'code-reviewer', severity: 'optional', disposition: 'deferred', issue: '#412' })
+})
+
+const badClassedLines: [string, string, RegExp][] = [
+  ['an uppercase class', 'optional/Error-handling deferred #4', /finding class `Error-handling`/],
+  ['an empty class', 'optional/ deferred #4', /finding class ``/],
+  ['a class with a trailing slash', 'optional/error-handling/ deferred #4', /finding class `error-handling\/`/],
+  ['a class with two slashes', 'optional//error-handling deferred #4', /finding class `\/error-handling`/],
+  ['two classes', 'optional/a/b deferred #4', /finding class `a\/b`/],
+  ['a fixed line without a class', 'required fixed', /a fixed line must name a class/],
+  ['text after fixed', 'required/missing-test fixed in 3f2a1c', /nothing follows `fixed`/],
+]
+for (const [name, rest, error] of badClassedLines) {
+  test(`should treat ${name} as a malformed finding line`, () => {
+    const record = parseReviewRecord(`Merge\n\nReviewed-by-agent: code-reviewer (ran, 1 finding: 1 required)\nReview-finding: code-reviewer ${rest}`)
+    assert.deepEqual(record.findings, [])
+    assert.deepEqual(record.errors, [])
+    assert.match(record.findingErrors.map((e) => e.error).join('\n'), error)
+  })
+}
+
+test('should pass classed and fixed lines with requireFindingDispositions on', async () => {
+  assert.equal((await judgeStrict(CLASSED)).kind, 'pass')
+  // fixed lines are optional: the same record without them still passes
+  assert.equal((await judgeStrict(CLASSED.replace(/\nReview-finding: [^\n]* fixed/g, ''))).kind, 'pass')
+})
+
+const classedRefusals: [string, string, RegExp][] = [
+  ['more fixed lines than the fixed count',
+    `${CLASSED}\nReview-finding: code-reviewer optional/naming fixed\nReview-finding: code-reviewer nit/naming fixed`,
+    /`code-reviewer` has 4 fixed Review-finding lines but records 3 fixed/],
+  ['fixed and unfixed lines of a severity beyond its tally',
+    CLASSED.replace('nit/naming rejected', 'required/naming rejected'),
+    /`code-reviewer` has 2 `required` Review-finding lines \(1 fixed, 1 unfixed\) but its tallies count 1/],
+  ['a fixed line for an FYI note',
+    'Merge b\n\nReviewed-by-agent: code-reviewer (ran, 2 findings: 1 nit, 1 fyi; 1 fixed)\nReview-finding: code-reviewer fyi/context fixed',
+    /`Review-finding: code-reviewer fyi\/context fixed`: FYI notes need no disposition/],
+  ['a fixed line that does not stand in for an unfixed one',
+    CLASSED.replace(/\nReview-finding: code-reviewer nit\/naming rejected[^\n]*/, '\nReview-finding: code-reviewer nit/naming fixed'),
+    /`code-reviewer` has 2 unfixed findings \(5 found, 3 fixed\) but 1 deferred or rejected Review-finding line/],
+  ['a malformed class',
+    CLASSED.replace('optional/error-handling deferred', 'optional/Error deferred'),
+    /finding class `Error`/],
+]
+for (const [name, message, reason] of classedRefusals) {
+  test(`should refuse, with requireFindingDispositions on, ${name}`, async () => {
+    const result = await judgeStrict(message)
+    assert.equal(result.kind, 'violation')
+    assert.match(result.reason ?? '', reason)
+  })
+  test(`should still pass by default: ${name}`, async () => {
+    assert.equal((await judgeMessage(message)).kind, 'pass')
+  })
+}
+
+test('should show the class and the fixed line in the disposition template', async () => {
+  const result = await judgeStrict('Merge b\n\nReviewed-by-agent: code-reviewer (ran, 1 finding: 1 nit)')
+  assert.match(result.reason ?? '', /Review-finding: <agent> <severity>\/<class> fixed\n/)
+})
+
+test('should read classed lines as trailers in git interpret-trailers', () => {
+  const out = execFileSync('git', ['interpret-trailers', '--parse'], { input: CLASSED, encoding: 'utf8' })
+  assert.equal(out.trim().split('\n').filter((line) => line.startsWith('Review-finding: ')).length, 4)
 })

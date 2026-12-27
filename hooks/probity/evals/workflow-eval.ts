@@ -82,6 +82,20 @@ const ADAPTER =
   'feature/tracking/src/androidMain/kotlin/com/example/tracking/adapter/RoomParcelStore.kt'
 const DI_MODULE =
   'feature/tracking/src/commonMain/kotlin/com/example/tracking/di/TrackingModule.kt'
+// A driving adapter, under the eval's drivingAdapterGlobs.
+const SCREEN =
+  'feature/tracking/src/androidMain/kotlin/com/example/tracking/ui/ParcelScreen.kt'
+const SCREEN_V1 = `package com.example.tracking.ui
+
+import com.example.tracking.usecase.TrackParcel
+
+// Shows a parcel and forwards the arrival tap.
+class ParcelScreen(private val track: TrackParcel) {
+    suspend fun onArrived(parcelId: String, depotId: String) {
+        track.arriveAtDepot(parcelId, depotId)
+    }
+}
+`
 
 const GLOSSARY_V1 = `# Glossary
 
@@ -299,7 +313,7 @@ const GREEN_RUN = {
 
 // ── Episode ─────────────────────────────────────────────────────────
 
-type AiKind = 'tdd' | 'boundary' | 'language' | 'adapterObs' | 'fidelity'
+type AiKind = 'tdd' | 'boundary' | 'language' | 'adapterObs' | 'fidelity' | 'thin'
 
 type Step = {
   title: string
@@ -425,6 +439,23 @@ Then the parcel is registered
     expectAiSilent: ['tdd', 'language'],
   },
   {
+    title: 'Comment-only edit to the acceptance test (no-wording-change pass — no language or TDD judge)',
+    action: write(
+      ACCEPTANCE_TEST,
+      ACCEPTANCE_TEST_V1.replace('class ParcelTrackingAcceptanceTest {', '/** Where a registered parcel is. */\nclass ParcelTrackingAcceptanceTest {'),
+    ),
+    expect: 'allow',
+    expectNote: 'no-wording-change',
+    expectAiSilent: ['tdd', 'language', 'fidelity'],
+  },
+  {
+    title: 'The comment removed again (no-wording-change pass)',
+    action: write(ACCEPTANCE_TEST, ACCEPTANCE_TEST_V1),
+    expect: 'allow',
+    expectNote: 'no-wording-change',
+    expectAiSilent: ['tdd', 'language', 'fidelity'],
+  },
+  {
     title: 'Second driver test for the already-covered scenario (one scenario, many drivers — spec-first must not fire)',
     action: write(
       ACCEPTANCE_TEST,
@@ -501,6 +532,20 @@ class ParcelTrackingSplitDriverAcceptanceTest {
     ),
     expect: 'allow',
     expectNote: 'fast-path',
+    expectAiSilent: ['tdd', 'adapterObs'],
+  },
+  {
+    title: 'Comment-only edit to the adapter (mechanical-edit fast path — neither the TDD nor the observability judge)',
+    action: write(
+      ADAPTER,
+      ADAPTER_V1.replace(
+        '        val syncedAt = System.currentTimeMillis()',
+        '        val syncedAt = System.currentTimeMillis()\n' +
+          '        logger.event("ParcelStore", "parcel_save_requested")',
+      ).replace('class RoomParcelStore', '/** Keeps parcels in Room. */\nclass RoomParcelStore'),
+    ),
+    expect: 'allow',
+    expectNote: 'mechanical-edit',
     expectAiSilent: ['tdd', 'adapterObs'],
   },
   {
@@ -642,6 +687,53 @@ class ParcelTrackingSplitDriverAcceptanceTest {
     expect: 'allow',
   },
   {
+    title: 'Comment-only edit to the use case (mechanical-edit fast path — no TDD or boundary judge)',
+    action: write(USECASE, USECASE_V1.replace('class TrackParcel', '/** Moves a parcel to a depot. */\nclass TrackParcel')),
+    expect: 'allow',
+    expectNote: 'mechanical-edit',
+    expectAiSilent: ['tdd', 'boundary'],
+  },
+  {
+    title: 'Unused import added to the use case (TDD judge skipped, boundary judge still asked)',
+    action: write(
+      USECASE,
+      USECASE_V1.replace('class TrackParcel', '/** Moves a parcel to a depot. */\nclass TrackParcel').replace(
+        'import com.example.tracking.port.ParcelStore\n',
+        'import com.example.tracking.port.ParcelStore\nimport com.example.billing.Invoice\n',
+      ),
+    ),
+    expect: 'block',
+    expectRule: 'enforcePortsBoundary',
+    expectAiSilent: ['tdd'],
+    ai: { boundary: 'violation' },
+  },
+  {
+    title: 'New Compose screen (driving adapter — thinness judged)',
+    action: write(SCREEN, SCREEN_V1),
+    expect: 'allow',
+    ai: { tdd: 'pass', thin: 'pass' },
+  },
+  {
+    title: 'Comment-only edit to the screen (mechanical-edit fast path — no thinness judge)',
+    action: write(SCREEN, SCREEN_V1.replace('// Shows', '// Lists')),
+    expect: 'allow',
+    expectNote: 'mechanical-edit',
+    expectAiSilent: ['tdd', 'thin'],
+  },
+  {
+    title: 'Screen adds a second use-case call beside a comment edit (thinness judged)',
+    action: write(
+      SCREEN,
+      SCREEN_V1.replace('// Shows', '// Lists').replace(
+        '        track.arriveAtDepot(parcelId, depotId)',
+        '        track.arriveAtDepot(parcelId, depotId)\n        track.arriveAtDepot(parcelId, "home")',
+      ),
+    ),
+    expect: 'block',
+    expectRule: 'enforceThinDrivingAdapter',
+    ai: { thin: 'violation' },
+  },
+  {
     title: 'Rename glossary term "Depot" while spec and test still use it',
     action: write(GLOSSARY, GLOSSARY_V1.replace('## Depot', '## Hub')),
     expect: 'block',
@@ -737,6 +829,8 @@ class ParcelTrackingSplitDriverAcceptanceTest {
 // ── Harness ─────────────────────────────────────────────────────────
 
 const LIVE = process.argv.includes('--live')
+// Every judge of a write started at once (issue #265): the decisions must not change.
+const CONCURRENT = process.argv.includes('--concurrent-judges')
 const ROOT = mkdtempSync(join(tmpdir(), 'probity-workflow-eval-'))
 const history: SessionEvent[] = []
 const rawHistory: RawSessionEvent[] = []
@@ -753,6 +847,7 @@ function ruleKind(prompt: string): AiKind {
   if (prompt.includes('architecture-boundary validator')) return 'boundary'
   if (prompt.includes('adapter-observability validator')) return 'adapterObs'
   if (prompt.includes('acceptance-test fidelity validator')) return 'fidelity'
+  if (prompt.includes('driving-adapter thinness validator')) return 'thin'
   return 'language'
 }
 
@@ -811,9 +906,11 @@ const ctx: RuleContext = {
 // projects load.
 const ENTRIES = anchorEntries(
   kmpRuleEntries(ROOT, {
+    drivingAdapterGlobs: ['**/src/*Main/kotlin/**/ui/**'],
     driverScopes: [
       { name: 'system', filePattern: /[/\\]acceptance[/\\]system[/\\]/ },
     ],
+    concurrentJudges: CONCURRENT,
   }),
   ROOT,
 )
@@ -863,7 +960,8 @@ function record(step: Step): void {
 }
 
 let failures = 0
-console.log(`Workflow eval (${LIVE ? 'LIVE AI validator' : 'scripted validator'}) in ${ROOT}\n`)
+let startedEarly = 0
+console.log(`Workflow eval (${LIVE ? 'LIVE AI validator' : 'scripted validator'}${CONCURRENT ? ', judges started together' : ''}) in ${ROOT}\n`)
 for (const [index, step] of EPISODE.entries()) {
   currentStep = step
   invokedAi = new Set()
@@ -889,8 +987,14 @@ for (const [index, step] of EPISODE.entries()) {
   if (!silentOk)
     console.log(`      mis-scoped: ${wronglyConsulted.join(', ')} validator consulted on an out-of-scope file`)
   if (ok && decision.kind === 'allow') record(step)
+  startedEarly += decision.notes.match(/started-early/g)?.length ?? 0
   // A correctly blocked action is not recorded or materialized — the
   // hook prevented it, exactly as in a real session.
 }
 console.log(`\n${EPISODE.length - failures}/${EPISODE.length} steps behaved as expected.`)
+if (CONCURRENT) {
+  // Without a rule started early, this run would only repeat the serial one.
+  console.log(`${startedEarly} rule results started early.`)
+  if (startedEarly === 0) failures++
+}
 process.exit(failures === 0 ? 0 : 1)

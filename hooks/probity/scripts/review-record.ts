@@ -18,22 +18,30 @@
  * adoption: earlier merges are not judged. `--all-first-parent` also
  * checks non-merge first-parent commits, for squash-merge workflows.
  *
- * --routed-range (issue #181): with `record.requireRoutedAgents`, the
- * commits in this range must also list every agent the CURRENT routes
- * select for their diff. Give it only the newly pushed commits
+ * --routed-range (issue #181): with `record.requireRoutedAgents` (on by
+ * default when the config has routes, a fallback or always agents; issue
+ * #264), the commits in this range must also list every agent the
+ * CURRENT routes select for their diff. Give it only the newly pushed commits
  * (`${{ github.event.before }}..HEAD`): re-routing old merges with
  * today's routes would fail every merge made before a route was added.
  * An all-zero start (a new branch or force push) skips these checks.
+ * They include each route's `skip` policy (issue #264): a routed agent
+ * recorded as skipped against it fails the commit.
+ *
+ * `record.requireFindingDispositions` (issue #263) is judged on every
+ * commit in --range, since it reads only the record, not today's routes:
+ * start the range where the option was turned on.
  *
  * Exit codes: 0 all records valid, 1 a record is missing, malformed or
  * incomplete, 2 usage or config error.
  */
-import { execFileSync } from 'node:child_process'
 import { resolve } from 'node:path'
 
 import { obligationsOf } from '../rules/review-obligations.js'
-import { missingObligations, missingRoutedAgents, parseReviewRecord } from '../rules/review-record.js'
+import { findingDispositionProblems, missingObligations, parseReviewRecord, routedAgentProblems } from '../rules/review-record.js'
+import { routedAgentsRequired } from '../rules/review-config.js'
 import { collectDiff, rootWarning, routeReview } from '../rules/review-router.js'
+import { firstParentCommits as listFirstParent, gitIn } from './first-parent.js'
 import { loadReview } from './load-review.js'
 
 type Args = { range?: string; routedRange?: string; config?: string; root: string; allFirstParent: boolean }
@@ -52,11 +60,12 @@ function parseArgs(argv: string[]): Args {
     if (argv[i] === '--range') out.range = argv[++i]
     else if (argv[i] === '--routed-range') out.routedRange = argv[++i]
     else if (argv[i] === '--config') out.config = argv[++i]
-    else if (argv[i] === '--root') out.root = resolve(argv[++i] ?? '.')
+    else if (argv[i] === '--root') out.root = resolve(argv[++i] ?? usage('--root needs a directory'))
     else if (argv[i] === '--all-first-parent') out.allFirstParent = true
     else usage(`Unknown argument: ${argv[i]}`)
   }
   if (!out.range) usage('--range is required')
+  if (out.range.startsWith('-')) usage(`--range must be <base>..<head>, not ${out.range}`)
   return out
 }
 
@@ -69,21 +78,15 @@ try {
 }
 const { review } = loaded
 const obligations = obligationsOf(loaded.config?.rules ?? [])
-const routedChecks = Boolean(review.record?.requireRoutedAgents || review.record?.requireObligations)
+const requireRouted = routedAgentsRequired(review)
+const routedChecks = Boolean(requireRouted || review.record?.requireObligations)
 const enforce = review.record?.enforceForPaths
 
-const git = (...gitArgs: string[]): string =>
-  execFileSync('git', gitArgs, {
-    cwd: args.root,
-    encoding: 'utf8',
-    maxBuffer: 64 * 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  }).trim()
+const git = gitIn(args.root)
 
 function firstParentCommits(range: string): string[] {
-  const revList = ['rev-list', '--first-parent', '--reverse', ...(args.allFirstParent ? [] : ['--merges']), range]
   try {
-    return git(...revList).split('\n').filter(Boolean)
+    return listFirstParent(git, range, args.allFirstParent)
   } catch {
     usage(`git could not list the range ${range} (in CI, check out full history: fetch-depth: 0)`)
   }
@@ -98,7 +101,10 @@ let routed: Set<string> = new Set()
 const notes: string[] = []
 if (args.routedRange) {
   if (!routedChecks) {
-    notes.push('--routed-range given but neither requireRoutedAgents nor requireObligations is on: routed checks skipped.')
+    notes.push(
+      '--routed-range given but neither requireRoutedAgents (false, or unset with no routes, fallback or always) ' +
+        'nor requireObligations is on: routed checks skipped.',
+    )
   } else if (/^0+\.\./.test(args.routedRange)) {
     notes.push(`--routed-range ${args.routedRange} starts at the all-zero commit (new branch or force push): routed checks skipped.`)
   } else {
@@ -116,11 +122,19 @@ for (const commit of firstParentCommits(args.range!)) {
   checked++
   const record = parseReviewRecord(git('log', '-1', '--format=%B', commit))
   const problems = [...record.errors]
+  const dispositions = review.record?.requireFindingDispositions
+  if (problems.length === 0 && dispositions) problems.push(...findingDispositionProblems(record, { tallies: dispositions !== 'unfixed' }))
   if (problems.length === 0 && routed.has(commit)) {
-    const input = collectDiff(top, { base: `${commit}^1`, head: commit })
-    const routing = routeReview(review, input, top, obligations)
-    if (review.record?.requireRoutedAgents) problems.push(...missingRoutedAgents(record, routing))
-    if (review.record?.requireObligations) problems.push(...missingObligations(record, routing))
+    try {
+      const input = collectDiff(top, { base: `${commit}^1`, head: commit })
+      const routing = routeReview(review, input, top, obligations)
+      if (requireRouted) problems.push(...routedAgentProblems(record, routing))
+      if (review.record?.requireObligations) problems.push(...missingObligations(record, routing))
+    } catch (error) {
+      // Fail closed, on one line: a commit with no parent, say, can't be diffed.
+      const cause = (error instanceof Error ? error.message : String(error)).split('\n')[0]
+      problems.push(`could not route this commit to check its reviewers (${cause})`)
+    }
   }
   if (problems.length > 0) {
     const subject = git('log', '-1', '--format=%h %s', commit)

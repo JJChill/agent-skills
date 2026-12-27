@@ -32,15 +32,25 @@ Probity's built-in; `enforceJsTdd()` in the JS preset, `enforceKotlinTdd()` in t
 
 - **AI-validated:** every production write must address an observed failing test, minimally.
 - Refactor debts block the next red.
-- The Kotlin specifics (fast path, extraction under green, `TODO()` reds) are in the [Kotlin presets page](presets/kotlin.md#the-kotlin-tdd-gate).
+- The Kotlin specifics (fast paths, extraction under green, `TODO()` reds) are in the [Kotlin presets page](presets/kotlin.md#the-kotlin-tdd-gate).
+- **Trace notes on a judged Kotlin test write.** When the single-test fast path reads a Kotlin test write but sends it to the judge, a passing verdict carries `kotlin-fast-path-declined:<reason>`, naming the first check it failed (the [list](presets/kotlin.md#the-kotlin-tdd-gate)), or `kotlin-fast-path-unavailable` when the fast path couldn't read it.
 
 ## `forbidContentPattern(KNOWN_INFRASTRUCTURE_IMPORTS)`
 
 Deterministic: known framework, vendor and OS-I/O imports never enter core code. Caught free, before any AI call.
 
+- **Every load form:** `from '<x>'` (imports and re-exports), a side-effect `import '<x>'`, a dynamic `import('<x>')` and `require('<x>')`. A method with one of those names (`loader.import('fs')`, `x.require('fs')`) doesn't count.
+- **Subpaths count:** `fs/promises`, `node:fs/promises`, `node:child_process`, `express/lib/router`. A look-alike package (`fs-extra`) or a relative path (`./fs`) doesn't match.
+- **What's listed:** Node's `fs`, `os`, `child_process`, `http` and `https` (with or without `node:`) and `node:net` and `node:process`; server frameworks; database clients; HTTP and WebSocket clients (`ws`); cloud SDKs; and the browser storage wrappers `idb`, `dexie` and `localforage`. `path` is left out: joining paths is computation, not I/O.
+- **Comments and strings count.** The screen reads the raw file, so a commented-out import or an import statement quoted in a string blocks too.
+- **Not screened:** a module named in a template literal (``import(`fs`)``, ``require(`node:fs`)``) or built at runtime. The boundary judge is the backstop.
+- **Not delta-based:** any write to a core file holding one of these imports blocks, so move the import behind a port. Replace the list with the JS preset's `infrastructureImports` option.
+
 ## `enforcePortsBoundary()`
 
 AI-validated: the Dependency Rule, thin adapters (no business conditionals), and vendor types kept out of port signatures.
+
+- **Writes that change no code.** In the Kotlin and KMP presets, a `.kt` or `.kts` write that changes only comments or whitespace passes with a `mechanical-edit` note and no AI call ([`withMechanicalEditFastPath`](presets/kotlin.md#the-kotlin-tdd-gate) with `judgeImportChanges: true`). Any import change, a reordering included, is judged, since imports are what this rule decides on.
 
 ## `enforceAdapterObservability()`
 
@@ -51,6 +61,7 @@ AI-validated, scoped to adapter paths: a new adapter path doing external I/O mus
 - **Presence only.** It guarantees telemetry is there, never that its fields are safe; sensitive-field discipline stays with review.
 - **Order.** It runs after the TDD gate (the first violation wins), so on brand-new behaviour TDD answers first. Its deny text tells the agent to assert the event in the failing test, so both gates ask for the same thing.
 - **`withTelemetryFastPath`** makes telemetry-only additions free on both sides: a write whose whole delta is complete single-line telemetry calls passes without a judge.
+- **Writes that change no code.** In the Kotlin and KMP presets, a `.kt` or `.kts` write that changes only comments or whitespace, or only imports no code refers to, passes with a `mechanical-edit` note and no AI call, as in the TDD gate ([`withMechanicalEditFastPath`](presets/kotlin.md#the-kotlin-tdd-gate)).
 
 ## `enforceThinDrivingAdapter()` + `forbidNewDomainDiscriminantChecks()`
 
@@ -63,6 +74,7 @@ JS, Kotlin, KMP and Swift presets. The opposite direction from the core-purity r
 - **`coreExportsInJudge: true`** gives the judge the export names under `coreGlobs`, so copies of existing rules are named. `coreApiPaths` reads binary-compatibility-validator dumps (Kotlin) or `.swiftinterface` files (Swift) for a repo with no core source.
 - **The deterministic screen** is opt-in through `domainDiscriminants` (e.g. `['role', 'plan']`): net-new literal comparisons on those fields block free, before the AI call. There's no default list, because `status === 'loading'` is ordinary view state. In Kotlin the screen also matches enum entries, `when (x.role)` subjects and `is` checks; in Swift, enum cases, `switch` subjects and `if case`.
 - The Kotlin judge gets an addendum for CLI commands and Compose screens.
+- **Writes that change no code.** In the Kotlin and KMP presets, a `.kt` or `.kts` write that changes only comments or whitespace, or only imports no code refers to, passes with a `mechanical-edit` note and no AI call ([`withMechanicalEditFastPath`](presets/kotlin.md#the-kotlin-tdd-gate)). JS, TS and Swift files are judged as before. Android resource and manifest XML holds no code: leave it out of `drivingAdapterGlobs` with `'!**/*.xml'`.
 
 ## `forbidInternalModuleMocks()`
 
@@ -70,7 +82,7 @@ Deterministic: blocks newly introduced `jest.mock()` / `vi.mock()` of the team's
 
 ## `enforceLayeredImports()`
 
-Deterministic, delta-based, opt-in: an ordered set of layers (atomic design levels, presentation over data), lowest first. Blocks a write that adds a reference to a layer above, or to a sibling at the same rank. Configuration is in [Layered imports](options.md#layered-imports-enforcelayeredimports).
+Deterministic, delta-based, opt-in: an ordered set of layers (atomic design levels, presentation over data), lowest first. Blocks a write that adds a reference to a layer above, or to a sibling at the same rank. Reads Kotlin references, Swift `import` lines, and JS/TS import specifiers (`import`, `export … from`, `import()`, `require()`). The JS/TS preset wires it with its `layers` option. Configuration is in [Layered imports](options.md#layered-imports-enforcelayeredimports).
 
 ## `enforceAcceptanceLanguage()`
 
@@ -80,6 +92,8 @@ AI-validated: the Language Test on spec-layer files.
 - Glossary terms verbatim when `glossaryPath` is set; see [Ubiquitous language](options.md#ubiquitous-language).
 - **One standard across artifacts.** Wording that violates in a test step ("the backend rejects creation") violates in the Markdown scenario too: the spec is judged as the source tests transcribe.
 - **Settled wording.** With `specsDir` (wired by every preset), the judge is shown which of the write's new steps other specifications already use word for word, and doesn't block on them, so a step gets the same verdict in every feature file.
+- **Writes that change no wording.** In the Kotlin and KMP presets, `withNoWordingChangeFastPath` passes, with a `no-wording-change` trace note and no AI call, a Gherkin `.feature` write that changes only tag, comment or blank lines (removing `@wip`, say) and a Kotlin acceptance test write that changes only comments or whitespace. It reads the whole file before and after. Titles, steps, descriptions, table rows and the `# language:` header must be the same lines in the same order; line kinds follow the reference Gherkin parser, and a line that could be read two ways counts as wording, as does a line led by a space other than a space or tab. A feature file with a doc string anywhere, before or after the write, is always judged. An added tag or comment naming a mechanism, a code deletion, a new or unreadable file and Markdown specs still go to the judge. Scenario fidelity has no such pass: a `@wip` removal is what puts a scenario against its claiming tests.
+- **The mechanism screen.** Both fast paths (this one and the single-`@Test` Kotlin fast path) first check the text the write adds for implementation words: `api`, `rest`, `db`, `server`, `database`, `ui`, `button`, `webhook` and the like. A word is a run of ASCII letters, and any other character ends one, digits and non-ASCII letters included, so `@api_v2`, `v2api` and `用户通过api查询订单` all hold `api`. A run is also cut at case changes (`rest|Endpoint`, `HTTP|Server`), adjacent parts are read joined (`gRPCClient`, `myGraphQL`), and a run of capitals may be two listed words (`RESTAPI`). A word matches a listed word exactly or as its plural (`@APIs`, `headers`). The stems `click`, `mock`, `queue` and `server`, and words written joined such as `http`, `json`, `sql` and `url`, also match as the start of a word (`clickable`, `mocked`, `serverless`, `httpclient`); `sql` and `click` also match as the end (`mysql`, `onclick`). `rest` counts only where it names the protocol: in capitals (`REST`, `RESTful`), inside an identifier (`restApi`), touching a digit or `_` (`rest2`, `rest_api`), joined by `-`, `.`, `/` or `:` to a letter or digit (`@rest/endpoint`, `rest:smoke`), or after `@` anywhere in the text (`@rest`, `// @rest`); "the rest of the order" passes. Words that only contain a listed word, such as `restore`, `capital`, `apiary` or `observer`, do not match. A hit never blocks: it only sends the write to the judge.
 - **Glossary size.** The glossary is included up to 32,000 characters (`maxGlossaryChars`); beyond that the judge is told the rest isn't shown.
 
 ## `requireSpecBackedAcceptanceTest()`
@@ -102,15 +116,68 @@ All presets (`gates.ts`). Deterministic: `git commit` is blocked unless the test
   - A red-run deny ends with `Judged run:` and the command it judged, so a surprising deny shows which invocation was taken as the last run.
   - `options.reason` is appended on either path.
 - **`enforceForPaths`** scopes the demand to commits touching matching files.
+  - **Only a flat command is read.** A flat command is simple commands joined by `&&`, `;` or newlines, optionally piped into a read-only command such as `tail`. `#` comments, quoted text, heredocs with a plain delimiter, and the `"$(cat <<'EOF' … EOF)"` commit-message form are fine. Anything more complex than a flat list enforces the gate: a subshell or `{ … }` group, any other `$(…)` or backticks, `${…}`, a background `&`, `||`, a pipe into anything else, a loop, `if`/`case`, a function, `eval`, `trap`, `xargs`, `pushd`/`popd`, `CDPATH` (in the command or the environment), brace expansion, a here-string, or a heredoc whose delimiter isn't a plain word.
+  - For a flat command, the commit's files are the staged set, plus unstaged tracked changes for `git commit -a`, plus whatever the command stages or names: `git add`/`git stage`/`git rm`/`git mv` operands (`git add x && git commit`) and pathspecs after `git commit` (`git commit -m … x`, after `--`, `-o`, `-i`). The hook runs before any of the command does, so the index alone would miss those.
+  - The command starts in the session's working directory (`PROBITY_SESSION_CWD`, which `probity-claude` passes) and follows each relative or absolute `cd` and `git -C`. The commit's own directory picks the tree (a nested worktree included) whose staged set is read and against whose top every path is matched.
+  - A pathspec resolves through git to the files git may stage under it, so `git add docs && git commit` still skips the gate when `docs/` holds no matching file. `-A`, `.`, a directory or a glob covers changed and untracked files; `-u` and a commit pathspec cover only changed tracked files; `-f` adds ignored ones; `git rm`/`git mv` cover every tracked file. `git add -p`/`-i`/`-e` and `git commit -p`/`--interactive` with no pathspec cover the whole tree. A directory operand also counts as itself with a trailing `/`. Long options are read from any prefix, as git does (`--upd`).
+  - A flat command still enforces the gate when it:
+    - names a path, `cd` target, git command or subcommand with `$`, a backtick or a leading `~`, or uses `--pathspec-from-file`, `--git-dir`, `--work-tree`, `git -c alias.…`, `git -c core.hooksPath=…` or `cd -`;
+    - runs a git subcommand that isn't a known built-in (an alias, whether defined in the command or already in config, or an extension), or writes git config (`git config --get`/`--list` are fine);
+    - writes into `.git/` or the repository's hooks directory (a redirect, `cp`, `mv`, `chmod`, `tee` there), since a hook written there runs inside the commit;
+    - hands a staging git command to another program (`sh -c '…'`, `python -c`);
+    - writes the index another way: `git apply --cached`/`--index`, `update-index`, `read-tree`, `restore`, `checkout … -- path`, `reset`, `stash` (other than `list`/`show`), `merge`, `pull`, `am`, `cherry-pick -n`, `revert -n`;
+    - stages a wide pathspec (`-A`, `-u`, `.`, a directory, a glob, pathspec magic) after an earlier command that may have changed the tree. Read-only commands (`echo`, `ls`, `git status`, `git diff`) and the gate's own test command don't count, but a write redirect does;
+    - stages in a different repository from the commit's, or git can't list the files.
+  - When the files can't be read and no run is recorded, the deny says so: `Couldn't tell which files this commit records (<why>)`, then names the flat form (`git add <paths> && git commit -m …` in its own call) that lets the path scope apply ([#345](https://github.com/JJChill/agent-skills/issues/345)). A readable commit that touches scoped code keeps the plain "run the test suite" reason.
+  - `git switch -c|-C|--create|--force-create <name>` and `git checkout -b|-B <name>`, with nothing else, make a branch at HEAD and don't count as changing the tree, so `git switch -c x && git add docs && git commit` is still read. A start point or any other flag does count.
 - **Worktrees.** With several worktrees of one repository in a session, the gate judges only the commit's own worktree: a write under another worktree, and a run starting with `cd <absolute path>` into one, are left out. A run with no leading `cd`, or a relative one, counts for every worktree, since the transcript doesn't record where it ran.
 - **Limits.**
   - Runs outside the session transcript (another terminal, CI) are invisible.
-  - "Writes since the last run" counts only write-tool events. A file changed by a shell command after a green run (`cat > file <<EOF`) doesn't reset it, so the commit goes through. The shell-write screen denies such commands only for files a rule scopes, and only when it can parse them.
+  - "Writes since the last run" counts only write-tool events. A file changed by a shell command after a green run (`cat > file <<EOF`) doesn't reset it, so the commit goes through. The shell-write screen denies such commands only for files a rule scopes, and only when it can parse them. Edits made by another session, or by a sub-agent (whose events go to its own transcript), don't reset it either.
+  - Not covered: staging done by a script (python, a Makefile target), by hooks the repository already has (husky, `lint-staged` in a pre-commit hook), an alternate index (`GIT_INDEX_FILE`), and commits made without `git commit` (`git merge`, `git cherry-pick`, `git rebase`, `git revert`), which never reach the gate.
   - The gate matches recorded output, so an echoed success banner or a re-read of a stale `.xcresult` satisfies it. Anchoring it to result-bundle freshness (the `.xcresult` timestamp against source mtimes) is the known upstream improvement.
 
 ## `forbidNewAmbientEffects()`
 
-All presets (`gates.ts`). Deterministic, delta-based: net-new direct clock, randomness and environment reads in core code are blocked. `JS_AMBIENT_EFFECT_PATTERNS` covers `Date.now()`, argument-less `new Date()`, `Math.random()`, `randomUUID()` and `process.env`; the Kotlin re-export covers the JVM equivalents. Clock, randomness and configuration are ports, and `seamHint` names your canonical one. Existing call sites don't block; only what a write introduces.
+JS, Kotlin and KMP presets (`gates.ts`). Deterministic, delta-based: net-new direct clock, randomness and environment reads, and in JS/TS browser I/O globals, are blocked in core code. `JS_AMBIENT_EFFECT_PATTERNS` covers:
+
+- **Clock and randomness:** `Date.now()`, argument-less `new Date()`, `Math.random()`, `performance.now()`, `randomUUID()` and `crypto.getRandomValues()`, plus uncalled references such as `const now = Date.now` (also `Math.random`, `performance.now`, and `globalThis.fetch` or `window.fetch`). `typeof Date.now` in a type doesn't count.
+- **Environment:** `process.env`.
+- **Browser I/O globals:** `fetch(…)` (also `fetch?.(…)` and `fetch!(…)`), `indexedDB`, `localStorage`, `sessionStorage`, `new WebSocket(…)`, `new XMLHttpRequest(…)`, and any `navigator.`, `document.` or `window.` member access. A `globalThis.`, `window.` or `self.` prefix counts as the global.
+
+What doesn't count:
+
+- A property or method with the same name: `client.fetch(…)`, `this.document`, `fetchUser(…)`, or a method defined as `fetch(id) { … }` or declared as `fetch(id): Item`.
+- A full stop ending prose: `'Could not find the document.'`.
+- A storage name used as a string, an object key or type member, or an imported name: `'localStorage'`, `{ localStorage: true }`, `import { localStorage } from '../ports/storage'`. A ternary's colon isn't a key colon, so `ok ? localStorage : memory` counts.
+- A `typeof` operand: `typeof localStorage`, `typeof window.location`.
+- `navigator.`, `document.` or `window.` in a file whose code binds that name itself: a `const`, `let` or `var` (including `for (const window of …)` and destructuring), a parameter, or `catch (document)`.
+
+How the binding exemption works:
+
+- **No screening through a bound name.** A file that really binds `window`, `document` or `navigator` gets no screening of DOM or navigation access through that name. One binding exempts the whole file, since this is a heuristic, not scope analysis. Storage and `fetch` are still screened in that file, and so is the other two names' access.
+- **What isn't a binding:**
+  - a name in a comment, a string, a template (nested templates and `${…}` included) or a regex literal. Whether a `/` starts a regex or divides is decided from the code before it, the usual heuristic;
+  - a parameter in a type-only declaration (`interface`, `type X = …`, `declare …`);
+  - a local that only aliases the global (`const document = globalThis.document`, `const { navigator } = globalThis`).
+- **A write can't exempt itself.** The exemption holds only when the file bound the name before the write too, or when it didn't use the global before (a new file, or one adopting a domain `window`). Adding `const document = …` to a file that already used the global `document.` doesn't hide its new uses. Removing the binding doesn't make the existing uses count as new; added ones block.
+
+Any other local that shadows a global (`const fetch = …`) is flagged, and the deny text says to rename it.
+
+**Not screened:**
+
+- bracket access (`document["cookie"]`, `window[key]`);
+- a global reached through another local (`const d = globalThis.document; d.cookie`);
+- a parameter in a function type inside a real parameter list (`(cb: (window: W) => void)`), which counts as a binding.
+
+**Aliases the binding check can't see.** Only `const document = globalThis.document` (or `window.` / `self.`) and `const { document } = globalThis` (or `window` / `self`) are recognised as aliases. These still count as real bindings and exempt the file:
+
+- `const document = globalThis['document']`;
+- `const document = (globalThis).document`;
+- a default parameter, `function f(document = globalThis.document)`;
+- an alias through another name, `const g = globalThis; const document = g.document`.
+
+The deny text, shared with the Kotlin and KMP presets, names "clock, randomness, environment, and I/O globals". The Kotlin re-export covers the JVM equivalents. Clock, randomness, configuration and I/O are ports, and `seamHint` names your canonical one. Existing call sites don't block; only what a write introduces.
 
 ## `surfaceRemovedStringUsage()`
 
@@ -124,6 +191,8 @@ All presets (`gates.ts`). Deterministic, delta-based: net-new direct clock, rand
 - `git commit` is blocked while any probe marker is still on disk.
 
 The result is an enforced mark → red → revert → commit round-trip instead of an override. The marker works on any file the TDD block covers, including a test-support stub or fake in a `src/main` source set (judged as production code). An unmarked write denied for lacking a red gets a deny-text note naming the marker.
+
+The revert takes two edits: restore the original code with the marker left in place, which passes as the probe did, run the tests and watch them pass, then delete the marker comment. Removing only the marker first is the wrong order: the TDD gate sees only a deleted comment and may let the break through, and once the marker is gone the commit gate can't see the break either. The probe deny texts offer `git checkout -- <file>` only for a file with no other uncommitted work, since it reverts the whole file.
 
 ## `enforceControlledPreconditions()`
 
@@ -149,7 +218,7 @@ Other denials pass through untouched.
 That makes an enforced write → probe → red → revert → prove → commit round-trip.
 
 - An unmarked test-layer write denied for lacking a red gets a deny-text note naming the marker. An agent pinning existing behaviour (say, a branch a mutation review found untested) finds the sanctioned route instead of breaking production to manufacture a red.
-- A test-layer write denied as retrofitting a red test to the code gets a restart-the-cycle note instead: revert the production change and the test, rewrite the test with the corrected expectation, watch it fail, and reapply. Neither marker is offered.
+- A test-layer write denied as retrofitting a red test to the code gets a restart-the-cycle note instead: revert the production change and the test with the edit tool (`git checkout` only for a file with no other uncommitted work), rewrite the test with the corrected expectation, watch it fail, and reapply. Neither marker is offered.
 
 ## `withJudgeFailureDiagnostics()`
 

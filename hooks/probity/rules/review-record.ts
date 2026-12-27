@@ -5,9 +5,9 @@ import { basename, isAbsolute, resolve } from 'node:path'
 import type { Rule, RuleEntry, RuleResult } from '@nizos/probity'
 
 import { gitSubcommand } from './commit-target.js'
-import { DEFAULT_PROTECTED_BRANCHES, type ReviewConfig } from './review-config.js'
+import { DEFAULT_PROTECTED_BRANCHES, type ReviewConfig, routedAgentsRequired, validateReviewConfig } from './review-config.js'
 import { obligationsOf, type ReviewedExemption } from './review-obligations.js'
-import { bareAgent, collectDiff, gitTop, parsePatch, routeReview, type DiffInput, type Routing } from './review-router.js'
+import { bareAgent, collectDiff, gitTop, parsePatch, routeReview, type DiffInput, type RoutedAgent, type Routing } from './review-router.js'
 import { COMMAND_PREFIXES, parseShell, type SimpleCommand } from './shell-writes.js'
 
 /**
@@ -17,28 +17,58 @@ import { COMMAND_PREFIXES, parseShell, type SimpleCommand } from './shell-writes
  * reviewed. Grammar, one line per agent, in the message's last paragraph:
  *
  *   Reviewed-by-agent: <agent> (ran, <N> findings[, <M> fixed])
+ *   Reviewed-by-agent: <agent> (ran, <N> findings: <tallies>[; <M> fixed])
  *   Reviewed-by-agent: <agent> (skipped: <reason>)
+ *   Review-finding: <agent> <severity>[/<class>] deferred <#12 | group/repo#12 | group/repo!12 | PROJ-12 | URL>
+ *   Review-finding: <agent> <severity>[/<class>] rejected: <reason>
+ *   Review-finding: <agent> <severity>/<class> fixed
  *   Review-obligation: <id> (addressed by <agent>)
  *   Visual-check: ran (<what was captured>)
  *   Visual-check: skipped: <reason>
+ *
+ * <tallies> is `<count> <severity>` joined by `, `, summing to N, with
+ * severities from code-review-and-quality Step 4. `Review-finding:` lines
+ * (#263) give what happened to each finding not fixed, other than FYI
+ * notes; a critical finding can be rejected but not deferred. A class
+ * (`optional/error-handling`) names the kind of finding, so a report can
+ * find classes that recur; a `fixed` line exists only to carry one. They
+ * are judged only with `record.requireFindingDispositions` (see
+ * findingDispositionProblems).
  *
  * The same parser backs the PreToolUse gate below and the CI checker
  * (scripts/review-record.ts), so both read a record identically.
  */
 
+export const SEVERITIES = ['critical', 'required', 'optional', 'nit', 'fyi'] as const
+export type Severity = (typeof SEVERITIES)[number]
+
 export type AgentEntry =
-  | { agent: string; status: 'ran'; findings: number; fixed?: number }
+  | { agent: string; status: 'ran'; findings: number; fixed?: number; severities?: Partial<Record<Severity, number>> }
   | { agent: string; status: 'skipped'; reason: string }
+
+/** `class` is present only when the line names one. */
+export type FindingDisposition = { agent: string; severity: Severity; class?: string } & (
+  | { disposition: 'deferred'; issue: string }
+  | { disposition: 'rejected'; reason: string }
+  | { disposition: 'fixed' }
+)
 
 export type ReviewRecord = {
   agents: AgentEntry[]
   obligations: { id: string; addressedBy: string }[]
   visualChecks: string[]
+  /** Well-formed `Review-finding:` lines. */
+  findings: FindingDisposition[]
+  /** Malformed `Review-finding:` lines, by bare agent when it could be
+   *  read. Kept out of `errors`: before #263 these lines were ignored,
+   *  so they count only with `requireFindingDispositions`. */
+  findingErrors: { agent?: string; error: string }[]
   /** Every problem found; empty means the record is valid. */
   errors: string[]
 }
 
 const AGENT_KEY = 'reviewed-by-agent'
+const FINDING_KEY = 'review-finding'
 const OBLIGATION_KEY = 'review-obligation'
 const VISUAL_KEY = 'visual-check'
 const NAME = '[a-z0-9][a-z0-9-]*'
@@ -46,9 +76,17 @@ const NAME = '[a-z0-9][a-z0-9-]*'
 // prefix (`agent-skills:code-reviewer`). Recorded by the bare name, so
 // the record and the router compare one canonical form.
 const AGENT = `(?:${NAME}:)?(${NAME})`
+const NAMED_AGENT = `(?:${NAME}:)?(?<agent>${NAME})`
+// `separator` is `, ` before the fixed count without tallies and `; ` with them.
 const AGENT_VALUE = new RegExp(
-  `^${AGENT} \\((?:ran, (\\d+) findings?(?:, (\\d+) fixed)?|skipped: (\\S.*))\\)$`,
+  `^${NAMED_AGENT} \\((?:ran, (?<findings>\\d+) findings?(?:: (?<tallies>[^;()]+?))?(?:(?<separator>, |; )(?<fixed>\\d+) fixed)?` +
+    `|skipped: (?<reason>\\S.*))\\)$`,
 )
+const FINDING_VALUE = new RegExp(`^${NAMED_AGENT} (?<severity>[^\\s/]+)(?:/(?<class>\\S*))?(?: (?<rest>.*))?$`)
+const FINDING_CLASS = new RegExp(`^${NAME}$`)
+// #12, group/sub/repo#12, group/repo!12 (a merge request), PROJ-123, or a URL.
+const ISSUE_REFERENCE = /^(?:#\d+|[\w.-]+(?:\/[\w.-]+)+[#!]\d+|[A-Z][A-Z0-9]+-\d+|https?:\/\/\S+)$/
+const ISSUE_FORMS = '#123, group/repo#123, group/repo!123, PROJ-123 or a URL'
 const OBLIGATION_VALUE = new RegExp(`^(${NAME}) \\(addressed by ${AGENT}\\)$`)
 const VISUAL_VALUE = /^(?:ran \(.+\)|skipped: \S.*)$/
 
@@ -58,9 +96,92 @@ export const RECORD_TEMPLATE = [
   'Reviewed-by-agent: <agent> (skipped: <reason>)',
 ].join('\n')
 
+const TALLY_TEMPLATE = 'Reviewed-by-agent: <agent> (ran, <N> findings: <count> <severity>, …; <M> fixed)'
+
+/** The `Review-finding:` lines alone, which `requireFindingDispositions: 'unfixed'` asks for. */
+const FINDING_TEMPLATE = [
+  `Review-finding: <agent> <severity>[/<class>] deferred <${ISSUE_FORMS}>`,
+  'Review-finding: <agent> <severity>[/<class>] rejected: <reason>',
+  'Review-finding: <agent> <severity>/<class> fixed',
+  `(severity: ${SEVERITIES.join(', ')}; one Review-finding line per finding not fixed, except fyi; a critical one cannot be deferred; ` +
+    'an optional kebab-case class may follow any severity, `optional/error-handling`; a fixed line is optional and needs a class)',
+].join('\n')
+
+export const DISPOSITION_TEMPLATE = `${TALLY_TEMPLATE}\n${FINDING_TEMPLATE}`
+
+/** The only error of a message with no review trailers at all. */
+export const NO_RECORD = 'no Reviewed-by-agent trailer in the last paragraph of the message'
+
+/** True when the message carries no review record, as opposed to a malformed one. */
+export function hasNoRecord(record: ReviewRecord): boolean {
+  return record.agents.length === 0 && record.errors.length === 1 && record.errors[0] === NO_RECORD
+}
+
+const isSeverity = (word: string): word is Severity => (SEVERITIES as readonly string[]).includes(word)
+
+/** `1 required, 3 optional` as counts by severity, or the problem with it. */
+function parseTallies(text: string, findings: number, agent: string): Partial<Record<Severity, number>> | string {
+  const tallies: Partial<Record<Severity, number>> = {}
+  let sum = 0
+  for (const part of text.split(', ')) {
+    if (/^\d+ fixed$/.test(part)) return fixedAfterComma(agent)
+    const tally = part.match(/^(\d+) (\S+)$/)
+    if (!tally) return `malformed severity tally \`${part}\` for \`${agent}\`; write \`<count> <severity>\``
+    const [, count, severity] = tally
+    if (!isSeverity(severity!)) return `unknown severity \`${severity}\` for \`${agent}\`; use ${SEVERITIES.join(', ')}`
+    if (tallies[severity] !== undefined) return `severity \`${severity}\` is tallied twice for \`${agent}\``
+    tallies[severity] = Number(count)
+    sum += Number(count)
+  }
+  if (sum !== findings) return `the severity tallies for \`${agent}\` sum to ${sum}, not its ${findings} findings`
+  return tallies
+}
+
+function fixedAfterComma(agent: string, example?: string): string {
+  return (
+    `with severity tallies the fixed count follows \`; \`, not \`, \`, for \`${agent}\`` +
+    (example ? `: write \`${example}\`` : ': write `(ran, <N> findings: <tallies>; <M> fixed)`')
+  )
+}
+
+/** A `Review-finding:` value, or the problem with it. Severity rules that
+ *  apply only with `requireFindingDispositions` (FYI, critical) are left
+ *  to findingDispositionProblems. */
+function parseDisposition(value: string): FindingDisposition | { agent?: string; error: string } {
+  const line = `Review-finding: ${value}`
+  const match = value.match(FINDING_VALUE)
+  if (!match) return { error: `malformed finding line: \`${line}\`` }
+  const agent = match.groups!.agent!
+  const severity = match.groups!.severity!
+  const findingClass = match.groups!.class
+  const rest = match.groups!.rest ?? ''
+  if (!isSeverity(severity)) return { agent, error: `unknown severity \`${severity}\` in \`${line}\`; use ${SEVERITIES.join(', ')}` }
+  if (findingClass !== undefined && !FINDING_CLASS.test(findingClass)) {
+    return { agent, error: `\`${line}\`: malformed finding class \`${findingClass}\`; write one kebab-case word after the severity, \`${severity}/error-handling\`` }
+  }
+  const head = { agent, severity, ...(findingClass !== undefined && { class: findingClass }) }
+  if (/^fixed(?:\s|$)/.test(rest)) {
+    if (rest !== 'fixed') return { agent, error: `\`${line}\`: nothing follows \`fixed\`` }
+    return findingClass === undefined
+      ? { agent, error: `\`${line}\`: a fixed line must name a class (\`${severity}/<class> fixed\`); without one the fixed count already says it` }
+      : { ...head, disposition: 'fixed' }
+  }
+  const deferred = rest.match(/^deferred(?: (.*))?$/)
+  if (deferred) {
+    const issue = (deferred[1] ?? '').trim()
+    return ISSUE_REFERENCE.test(issue)
+      ? { ...head, disposition: 'deferred', issue }
+      : { agent, error: `\`${line}\`: a deferred finding must name an issue (${ISSUE_FORMS})` }
+  }
+  if (/^rejected:\s*$/.test(rest)) return { agent, error: `\`${line}\`: a rejected finding must give a reason` }
+  const rejected = rest.match(/^rejected: (?<reason>\S.*)$/)
+  if (rejected) return { ...head, disposition: 'rejected', reason: rejected.groups!.reason!.trim() }
+  return { agent, error: `malformed finding line: \`${line}\`; after the severity write \`deferred <issue>\` or \`rejected: <reason>\`, or \`fixed\` after a class` }
+}
+
 /** Parses the review trailers in a commit message's last paragraph. */
 export function parseReviewRecord(message: string): ReviewRecord {
-  const record: ReviewRecord = { agents: [], obligations: [], visualChecks: [], errors: [] }
+  const record: ReviewRecord = { agents: [], obligations: [], visualChecks: [], findings: [], findingErrors: [], errors: [] }
   const paragraphs = message.trim().split(/\n[ \t]*\n/)
   const last = paragraphs.length > 1 ? paragraphs[paragraphs.length - 1]! : ''
   for (const raw of last.split('\n')) {
@@ -73,15 +194,32 @@ export function parseReviewRecord(message: string): ReviewRecord {
       const parsed = value.match(AGENT_VALUE)
       if (!parsed) {
         record.errors.push(`malformed reviewer line: \`${line}\``)
-      } else if (record.agents.some((entry) => entry.agent === parsed[1])) {
-        record.errors.push(`\`${parsed[1]}\` is listed more than once`)
-      } else if (parsed[4] !== undefined) {
-        record.agents.push({ agent: parsed[1]!, status: 'skipped', reason: parsed[4] })
+        continue
+      }
+      const { agent, findings, tallies, separator, fixed, reason } = parsed.groups as Record<string, string | undefined>
+      if (record.agents.some((entry) => entry.agent === agent)) {
+        record.errors.push(`\`${agent}\` is listed more than once`)
+      } else if (reason !== undefined) {
+        record.agents.push({ agent: agent!, status: 'skipped', reason })
+      } else if (separator === '; ' && tallies === undefined) {
+        record.errors.push(`malformed reviewer line: \`${line}\``)
       } else {
-        const entry: AgentEntry = { agent: parsed[1]!, status: 'ran', findings: Number(parsed[2]) }
-        if (parsed[3] !== undefined) entry.fixed = Number(parsed[3])
+        const entry: AgentEntry = { agent: agent!, status: 'ran', findings: Number(findings) }
+        if (fixed !== undefined) entry.fixed = Number(fixed)
+        const counted =
+          tallies === undefined
+            ? undefined
+            : separator === ', '
+              ? fixedAfterComma(agent!, `(ran, ${findings} findings: ${tallies}; ${fixed} fixed)`)
+              : parseTallies(tallies, entry.findings, entry.agent)
+        if (typeof counted === 'string') record.errors.push(counted)
+        else if (counted) entry.severities = counted
         record.agents.push(entry)
       }
+    } else if (key === FINDING_KEY) {
+      const parsed = parseDisposition(value)
+      if ('error' in parsed) record.findingErrors.push(parsed)
+      else record.findings.push(parsed)
     } else if (key === OBLIGATION_KEY) {
       const parsed = value.match(OBLIGATION_VALUE)
       if (parsed) record.obligations.push({ id: parsed[1]!, addressedBy: parsed[2]! })
@@ -98,7 +236,7 @@ export function parseReviewRecord(message: string): ReviewRecord {
       earlier
         ? 'the Reviewed-by-agent trailers are not in the last paragraph; put them in one final block with ' +
             'any other trailers (Co-Authored-By, Signed-off-by), with no blank line between'
-        : 'no Reviewed-by-agent trailer in the last paragraph of the message',
+        : NO_RECORD,
     )
   }
   return record
@@ -217,7 +355,8 @@ export type ReviewRecordGit = {
 export type FirstParentCommit = { commit: string; parents: string[]; message: string; files: string[] }
 
 function run(command: string, args: string[], cwd: string): string {
-  return execFileSync(command, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+  // A PR or MR diff can pass the 1 MiB default and fail with ENOBUFS; collectDiff allows the same.
+  return execFileSync(command, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 256 * 1024 * 1024 }).trim()
 }
 const lines = (text: string) => text.split('\n').map((line) => line.trim()).filter(Boolean)
 
@@ -430,6 +569,17 @@ function createsBranch(args: string[]): boolean {
   return args.some((arg) => CREATE.includes(arg) || /^(-[cCbB].|--(create|force-create|orphan)=)/.test(arg))
 }
 
+/**
+ * A whole command that only prints `gh pr merge` or `glab mr merge` help
+ * (#380): an optional `cd <dir> &&`, at most one plain id or branch, the help
+ * flag last, then optionally `2>&1` and one pipe into a reader. It matches
+ * the raw text, not parsed words, because the flag can be another flag's
+ * value (`-m --help`) or be undone by a later `--help=false`, which shell
+ * syntax the parser doesn't know can hide. Anything else stays gated.
+ */
+const HELP_ONLY =
+  /^[ \t]*(?:cd[ \t]+[\w./~-]+[ \t]*&&[ \t]*)?(?:gh[ \t]+pr[ \t]+merge|glab[ \t]+mr[ \t]+(?:merge|accept))(?:[ \t]+\w[\w./-]*)?[ \t]+(?:--help|-h)(?:[ \t]+2>&1)?(?:[ \t]*\|[ \t]*(?:head|tail|cat|grep)(?:[ \t]+(?:[\w./-]+|'[^'\n]*'))*)?[ \t]*$/
+
 function skipPrefixes(simple: SimpleCommand): string[] {
   let k = 0
   const words = simple.words
@@ -482,14 +632,21 @@ function glabMerge(args: string[]): { mr?: string; repo?: string; message?: stri
   return out
 }
 
-function violation(target: string, problems: string[]): RuleResult {
+function violation(target: string, problems: string[], dispositions: boolean | 'unfixed' = false): RuleResult {
+  const required =
+    dispositions === 'unfixed'
+      ? `\nThis project also requires a disposition for each finding not fixed:\n${FINDING_TEMPLATE}`
+      : dispositions
+        ? `\nThis project also requires severities and dispositions:\n${DISPOSITION_TEMPLATE}`
+        : ''
   return {
     kind: 'violation',
     reason:
       `Merging into ${target} needs a review record (code-review-and-quality, "Review Record"). ` +
       'Put one trailer per reviewer you considered, ran or skipped, in the LAST paragraph of the merge ' +
       'message (git merge -m/-F, gh pr merge --body, glab mr merge -m), in the same block as any Co-Authored-By line:' +
-      `\n${RECORD_TEMPLATE}\nProblems: ${problems.join('; ')}.`,
+      `\n${RECORD_TEMPLATE}${required}` +
+      `\nProblems: ${problems.join('; ')}.`,
   }
 }
 
@@ -498,7 +655,72 @@ export function missingRoutedAgents(record: ReviewRecord, routing: Routing): str
   const listed = new Set(record.agents.map((entry) => entry.agent))
   return routing.agents
     .filter(({ agent }) => !listed.has(bareAgent(agent)))
-    .map(({ agent, why }) => `the router selected \`${agent}\` (${why.join('; ')}) but the record does not list it; run it, or list it as (skipped: <reason>)`)
+    .map((routed) => `the router selected \`${routed.agent}\` (${routed.why.join('; ')}) but the record does not list it; ${howToCover(routed)}`)
+}
+
+/** Missing routed agents (#181) followed by refused skips (#264): what `record.requireRoutedAgents` judges. */
+export function routedAgentProblems(record: ReviewRecord, routing: Routing): string[] {
+  return [...missingRoutedAgents(record, routing), ...refusedSkips(record, routing)]
+}
+
+/** `the route(s) with a skip policy that selected it (<reasons>)`, and the verb ending to agree with it. */
+function policyRoutes({ why, skipWhy }: RoutedAgent): { routes: string; s: string } {
+  const reasons = skipWhy ?? why
+  return reasons.length === 1
+    ? { routes: `the route with a skip policy that selected it (${reasons[0]})`, s: 's' }
+    : { routes: `the routes with a skip policy that selected it (${reasons.join('; ')})`, s: '' }
+}
+
+function howToCover(routed: RoutedAgent): string {
+  const { skip } = routed
+  if (skip === undefined) return 'run it, or list it as (skipped: <reason>)'
+  const { routes, s } = policyRoutes(routed)
+  if (skip === 'never') return `run it: ${routes} allow${s} no skip`
+  if (skip.length === 0) return `run it: ${routes} accept different skip keys with none in common`
+  return `run it, or list it as (skipped: <key>) or (skipped: <key>: <explanation>) with <key> one of: ${skip.join(', ')}, as ${routes} require${s}`
+}
+
+/** `<key>`, or `<key>: ` followed by text that starts with a non-space; trailing whitespace is ignored. */
+function matchesKey(reason: string, keys: string[]): boolean {
+  const text = reason.trimEnd()
+  return keys.some((key) => text === key || (text.startsWith(`${key}: `) && /^\S/.test(text.slice(key.length + 2))))
+}
+
+function firedOn(triggers: string[] = []): string {
+  const shown = triggers.slice(0, 3).join(', ')
+  return triggers.length > 3 ? `${shown} and ${triggers.length - 3} more` : shown
+}
+
+/**
+ * Routed agents (#264) recorded as skipped against their routes' skip
+ * policy, as problems: 'never' (or key lists that share no key) refuses
+ * any skip; a key list accepts only `<key>` or `<key>: <explanation>`.
+ */
+export function refusedSkips(record: ReviewRecord, routing: Routing): string[] {
+  return routing.agents.flatMap((routed) => {
+    const { agent, skip, triggers } = routed
+    if (skip === undefined) return []
+    const name = bareAgent(agent)
+    const entry = record.agents.find((listed) => listed.agent === name)
+    if (entry?.status !== 'skipped') return []
+    const had = `the record has (skipped: ${entry.reason})`
+    const { routes, s } = policyRoutes(routed)
+    if (skip === 'never') {
+      return [`\`${name}\` must run: ${routes} allow${s} no skip (skip: never) and fired on ${firedOn(triggers)}; ${had}`]
+    }
+    if (skip.length === 0) {
+      return [
+        `\`${name}\` must run: ${routes} accept different skip keys with none in common, ` +
+          `so no skip reason satisfies them all; they fired on ${firedOn(triggers)}; ${had}`,
+      ]
+    }
+    if (matchesKey(entry.reason, skip)) return []
+    return [
+      `\`${name}\` is recorded as (skipped: ${entry.reason}), but ${routes} fired on ${firedOn(triggers)} ` +
+        `and accept${s} a skip only as (skipped: <key>) or (skipped: <key>: <explanation>), with one space after the colon and <key> one of: ${skip.join(', ')}; ` +
+        'run it, or start the reason with one of those keys',
+    ]
+  })
 }
 
 /** Incurred obligations (#181) the record doesn't address, as problems. */
@@ -521,6 +743,95 @@ export function missingObligations(record: ReviewRecord, routing: Routing): stri
     if (entry.status === 'skipped') return [`obligation ${obligation.id} needs ${reviewer} to run, but ${reviewer} is recorded as skipped`]
     return []
   })
+}
+
+/** A `Review-finding:` line as written, for messages. */
+export function findingLine(finding: FindingDisposition): string {
+  const severity = finding.class === undefined ? finding.severity : `${finding.severity}/${finding.class}`
+  const outcome =
+    finding.disposition === 'deferred' ? `deferred ${finding.issue}` : finding.disposition === 'rejected' ? `rejected: ${finding.reason}` : 'fixed'
+  return `Review-finding: ${finding.agent} ${severity} ${outcome}`
+}
+
+/**
+ * With `record.requireFindingDispositions` (#263): every reviewer line
+ * with findings carries severity tallies, and every finding not fixed,
+ * other than FYI notes, has one well-formed deferred or rejected
+ * `Review-finding:` line, so a later report can say what
+ * happened to each finding, not only how many were fixed. `fixed` lines
+ * are optional; they may not outnumber the fixed count, and with the
+ * unfixed lines may not outnumber a severity's tally. With `tallies`
+ * false (`requireFindingDispositions: 'unfixed'`), a reviewer line need
+ * not carry tallies; any it gives are still checked.
+ */
+export function findingDispositionProblems(record: ReviewRecord, { tallies = true }: { tallies?: boolean } = {}): string[] {
+  const problems = record.findingErrors.map(({ error }) => error)
+  const agents = new Map(record.agents.map((entry) => [entry.agent, entry]))
+  for (const agent of new Set([...record.findings, ...record.findingErrors].flatMap((line) => line.agent ?? []))) {
+    const entry = agents.get(agent)
+    if (!entry) problems.push(`a Review-finding line names \`${agent}\`, but the record has no Reviewed-by-agent line for it`)
+    else if (entry.status === 'skipped') problems.push(`a Review-finding line names \`${agent}\`, but \`${agent}\` is recorded as skipped`)
+  }
+  // Judged here, not in the parser, so that with the option off these
+  // lines stay as ignored as any other Review-finding line.
+  for (const finding of record.findings) {
+    const line = findingLine(finding)
+    if (finding.severity === 'fyi') {
+      problems.push(`\`${line}\`: FYI notes need no disposition; leave the line out`)
+    } else if (finding.severity === 'critical' && finding.disposition === 'deferred') {
+      problems.push(`\`${line}\`: a critical finding blocks the merge; fix it, or reject it with a reason if the reviewer was wrong`)
+    }
+  }
+  for (const entry of record.agents) {
+    if (entry.status !== 'ran') continue
+    const { agent, findings } = entry
+    const fixed = entry.fixed ?? 0
+    const fyi = entry.severities?.fyi ?? 0
+    const noun = (count: number) => (count === 1 ? 'finding' : 'findings')
+    if (fixed > findings - fyi) {
+      problems.push(
+        `\`${agent}\` records ${fixed} fixed of ${findings} ${noun(findings)}` +
+          (fyi > 0 ? `, ${fyi} of them FYI; FYI notes are not fixed` : ''),
+      )
+      continue
+    }
+    if (tallies && findings > 0 && !entry.severities) {
+      problems.push(
+        `\`${agent}\` ran with ${findings} ${noun(findings)} but gives no severity tallies; write ` +
+          `\`(ran, ${findings} ${noun(findings)}: <count> <severity>, …[; <M> fixed])\``,
+      )
+    }
+    const counted = record.findings.filter((finding) => finding.agent === agent && finding.severity !== 'fyi')
+    const lines = counted.filter((finding) => finding.disposition !== 'fixed')
+    const fixedLines = counted.filter((finding) => finding.disposition === 'fixed')
+    if (fixedLines.length > fixed) {
+      problems.push(`\`${agent}\` has ${fixedLines.length} fixed Review-finding ${fixedLines.length === 1 ? 'line' : 'lines'} but records ${fixed} fixed`)
+    }
+    const malformed = record.findingErrors.filter((finding) => finding.agent === agent).length
+    const unfixed = findings - fyi - fixed
+    if (lines.length !== unfixed) {
+      problems.push(
+        `\`${agent}\` has ${unfixed} unfixed ${noun(unfixed)} (${findings} found, ${fyi > 0 ? `${fyi} fyi, ` : ''}${fixed} fixed) but ` +
+          `${lines.length} deferred or rejected Review-finding ${lines.length === 1 ? 'line' : 'lines'}${malformed > 0 ? `, ${malformed} malformed` : ''}; ` +
+          'give each finding not fixed, other than FYI notes, one line, deferred to an issue or rejected with a reason' +
+          (entry.severities
+            ? ''
+            : `; with no tallies every finding counts, so leave FYI notes out of the count or tally them (\`(ran, ${findings} ${noun(findings)}: <count> fyi, …; ${fixed} fixed)\`)`),
+      )
+    }
+    for (const severity of SEVERITIES) {
+      const count = lines.filter((finding) => finding.severity === severity).length
+      const fixedCount = fixedLines.filter((finding) => finding.severity === severity).length
+      const tallied = entry.severities?.[severity] ?? 0
+      if (!entry.severities || count + fixedCount <= tallied) continue
+      problems.push(
+        fixedCount === 0
+          ? `\`${agent}\` has ${count} unfixed \`${severity}\` ${noun(count)} but its tallies count ${tallied}`
+          : `\`${agent}\` has ${count + fixedCount} \`${severity}\` Review-finding lines (${fixedCount} fixed, ${count} unfixed) but its tallies count ${tallied}`,
+      )
+    }
+  }
+  return problems
 }
 
 /** Routes what `git merge <branches>` brings in: merge-base(head, branch)..branch. */
@@ -598,6 +909,7 @@ export function requireReviewRecord(
     obligationsFrom?: readonly RuleEntry[]
   } = {},
 ): Rule {
+  validateReviewConfig(review)
   const git = deps.git ?? defaultReviewRecordGit
   const obligations = deps.obligationsFrom ? obligationsOf(deps.obligationsFrom) : []
   const routeMerge = deps.routeMerge ?? defaultRouteMerge(review, obligations)
@@ -610,20 +922,33 @@ export function requireReviewRecord(
   }
   const options = review.record ?? {}
   const protectedBranches = options.protectedBranches ?? DEFAULT_PROTECTED_BRANCHES
+  const requireRouted = routedAgentsRequired(review)
   /** Record errors, plus routed agents it misses when requireRoutedAgents is on. */
   const problems = (record: ReviewRecord, route: () => Routing): string[] => {
-    if (record.errors.length > 0 || !(options.requireRoutedAgents || options.requireObligations)) return record.errors
+    if (record.errors.length > 0) return record.errors
+    const dispositions = options.requireFindingDispositions
+      ? findingDispositionProblems(record, { tallies: options.requireFindingDispositions !== 'unfixed' })
+      : []
+    if (!(requireRouted || options.requireObligations)) return dispositions
     if (options.requireObligations && !deps.obligationsFrom) {
-      return ['record.requireObligations is on, but the rule has no obligations to check: use requireReviewRecord(review, { obligationsFrom: <your rule entries> })']
+      return [
+        ...dispositions,
+        'record.requireObligations is on, but the rule has no obligations to check: use requireReviewRecord(review, { obligationsFrom: <your rule entries> })',
+      ]
     }
     try {
       const routing = route()
       return [
-        ...(options.requireRoutedAgents ? missingRoutedAgents(record, routing) : []),
+        ...dispositions,
+        ...(requireRouted ? routedAgentProblems(record, routing) : []),
         ...(options.requireObligations ? missingObligations(record, routing) : []),
       ]
     } catch (error) {
-      return [`could not route the merge to check its reviewers (${error instanceof Error ? error.message : String(error)})`]
+      const cause = error instanceof Error ? error.message : String(error)
+      const optOut = requireRouted ? '; or set `review.record.requireRoutedAgents: false` to stop checking routed reviewers' : ''
+      return [
+        `could not route the merge to check its reviewers (${cause}). If this is a shallow clone, fetch full history (\`git fetch --unshallow\`)${optOut}`,
+      ]
     }
   }
   const touchesEnforced = (list: () => string[]): boolean => {
@@ -637,6 +962,7 @@ export function requireReviewRecord(
 
   return async function requireReviewRecord(action): Promise<RuleResult> {
     if (action.kind !== 'command' || !/\b(merge|accept)\b/.test(action.command)) return { kind: 'pass' }
+    if (HELP_ONLY.test(action.command)) return { kind: 'pass' }
     for (const merge of findMerges(action.command)) {
       const result =
         merge.kind === 'git' ? judgeGitMerge(merge) : merge.kind === 'gh' ? judgeGhMerge(merge) : judgeGlabMerge(merge)
@@ -685,7 +1011,7 @@ export function requireReviewRecord(
       ])
     }
     const found = problems(parseReviewRecord(message), () => routeMerge(dir, incoming, head))
-    return found.length > 0 ? violation(target, found) : undefined
+    return found.length > 0 ? violation(target, found, options.requireFindingDispositions) : undefined
   }
 
   function judgeGhMerge({ dir, args, stdin }: Merge): RuleResult | undefined {
@@ -704,7 +1030,7 @@ export function requireReviewRecord(
       return violation(target, [file ? unreadableFile(file, dir) : 'no --body or --body-file given'])
     }
     const found = problems(parseReviewRecord(body), () => routePr(pr, dir))
-    return found.length > 0 ? violation(target, found) : undefined
+    return found.length > 0 ? violation(target, found, options.requireFindingDispositions) : undefined
   }
 
   function judgeGlabMerge({ dir, args }: Merge): RuleResult | undefined {
@@ -731,7 +1057,7 @@ export function requireReviewRecord(
     }
     if (message === undefined) return violation(target, ['no -m/--message given (glab uses it as the merge commit message)'])
     const found = problems(parseReviewRecord(message), () => routeMr(mr, repo, dir))
-    return found.length > 0 ? violation(target, found) : undefined
+    return found.length > 0 ? violation(target, found, options.requireFindingDispositions) : undefined
   }
 
   /**

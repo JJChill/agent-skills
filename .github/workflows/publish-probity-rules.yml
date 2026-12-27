@@ -118,7 +118,10 @@ jobs:
 
       - name: Publish
         if: steps.decide.outputs.publish == 'true'
-        run: npm publish --access public
+        # --ignore-scripts skips prepublishOnly: the test job has just passed
+        # on this commit and the build is above, while a second run of the
+        # suite here once hung and held up a release (#356).
+        run: npm publish --access public --ignore-scripts
 
       - name: Summary
         run: |

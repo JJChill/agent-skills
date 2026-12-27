@@ -7,7 +7,7 @@ Probity is the second, required half of this distribution's install, not an add-
 | Page | What's there |
 |---|---|
 | [Rule catalogue](probity/docs/rules.md) | Every rule, the skill it enforces, and how |
-| [Options reference](probity/docs/options.md) | Every option beyond the layout globs: exclusions, harness and vendor adapters, review record and routing, the shell-write screen, layered imports, spec↔test traceability, the glossary, choosing the AI judge |
+| [Options reference](probity/docs/options.md) | Every option beyond the layout globs: exclusions, harness and vendor adapters, review record, report and routing, the shell-write screen, layered imports, spec↔test traceability, the glossary, choosing the AI judge, judge prompt size, judges started together, and the judge time report |
 | [JS/TS preset](probity/docs/presets/js.md) | What the default enforces and doesn't, and turning on spec-first |
 | [Kotlin and KMP presets](probity/docs/presets/kotlin.md) | The Kotlin screens, the Kotlin TDD gate, KMP options |
 | [Swift preset](probity/docs/presets/swift.md) | The Xcode-specific screens, brownfield seam-gap rules, SwiftUI views |
@@ -28,7 +28,7 @@ The two layers are complementary by design: when Probity blocks an action, its r
 - **Deterministic rules** are the cheap outer wall: pattern matches, no latency. Examples are the vendor-import screen and the green-test-run commit gate.
 - **AI-validated rules** are the judgement layer behind it. Each sends a judge a distilled version of the corresponding SKILL.md's rules, plus the current file and the pending write, and gets back pass or violation.
 
-**Rule order enforces that economics.** Probity stops at the first violation, so every preset lists its deterministic screens before any AI rule: a vendor import in core code is rejected free by the import screen, never after a TDD model call. Keep that order when editing a config; the workflow eval asserts it.
+**Rule order enforces that economics.** Probity stops at the first violation, so every preset lists its deterministic screens before any AI rule: a vendor import in core code is rejected free by the import screen, never after a TDD model call. Keep that order when editing a config; the workflow eval asserts it. The judged rules themselves run one after another; the Kotlin and KMP presets can start them together instead, with the same verdict, through the opt-in [`concurrentJudges`](probity/docs/options.md#judges-started-together-concurrentjudges) option.
 
 **The judge's conventions** follow Probity's own `enforceTdd`:
 - judge the *change*, not the whole file;
@@ -58,7 +58,7 @@ Each skill's discipline maps to rules; the [rule catalogue](probity/docs/rules.m
   - an acceptance test cites an existing scenario, written spec first;
   - every scenario has a covering test before commit, and the test says what the scenario says.
 - **ubiquitous-language:** specs and code use the glossary's terms, and a term still in use can't be renamed away.
-- **code-review-and-quality:** a merge into a protected branch carries a review record, optionally listing the reviewers a router selected.
+- **code-review-and-quality:** a merge into a protected branch carries a review record, listing the reviewers a router selected whenever the project configures review routes (`record.requireRoutedAgents`, on by default since #264) and, optionally, per reviewer, the severity and class of its findings and what happened to each one not fixed. `probity-review-report` sums those records over a branch's history: findings by severity, fix rate, unaccounted findings and recurring finding classes ([options reference](probity/docs/options.md#review-report-probity-review-report)).
 
 ## Presets
 
@@ -87,7 +87,7 @@ Probity lives in the **consuming project** (the codebase you're building), not i
    cp node_modules/@jjchill/probity-rules/probity.config.ts .   # or probity.config.kotlin.ts / .kmp.ts / .swift.ts
    ```
 
-3. **Edit the preset's options.** The template calls a preset factory with an options object, and that object is what you edit, not the package internals. Point the core-purity option at your real core code, the spec option at your real spec layer, and the commit-gate option at your real test command. The [preset pages](#presets) list each preset's defaults.
+3. **Edit the preset's options.** The template calls a preset factory with an options object, and that object is what you edit, not the package internals. Point the core-purity option at your real core code, the spec option at your real spec layer, and the commit-gate option at your real test command. With the Kotlin, KMP or Swift preset, also set `designReviewGlobs` to your UI source folders (Compose screens, SwiftUI views): until it or `drivingAdapterGlobs` is set, design review is routed only for resource changes, and the scope report below warns. If the project has no UI source, set `designReviewGlobs: []`. The [preset pages](#presets) list each preset's defaults.
 
 4. **Check the scoping** before the first agent session finds out the hard way:
 
@@ -99,16 +99,21 @@ Probity lives in the **consuming project** (the codebase you're building), not i
    - **dead scopes:** globs matching zero files, the silent failure;
    - **core-purity rules claiming adapter, DI or UI-looking production paths.** Test files are skipped, since a test-wide screen such as a no-mocking-library rule legitimately covers adapter tests.
    - **the acceptance-language rule claiming Robot or driver files.**
+   - **a Kotlin, KMP or Swift design route on visual resources only,** naming `designReviewGlobs` as the option to set.
 
    Re-run it whenever the layout or the globs change, and run it with `--strict` in [CI](#ci).
-   - **Greenfield.** On a new repository every layer starts empty, so pass `--allow-empty <glob>` (repeatable, an exact glob from a block's `files`) for layers that don't exist yet. Drop each flag once its first file lands; the report notes stale ones.
+   - **Greenfield.** On a new repository every layer starts empty, so pass `--allow-empty <glob>` (repeatable, an exact glob from a block's `files`) for layers that don't exist yet. Drop each flag once its first file lands: a flag whose blocks all have files is a warning, so it fails `--strict` until removed.
    - **Anchoring.** Relative globs are anchored at the config file's directory, as Probity anchors them, and the report prints that directory. If the config sits outside `--root`, the report warns `CONFIG OUTSIDE ROOT`: relative includes then match nothing, and relative `!` exclusions exclude nothing. Enforcement behaves the same way, so keep the config at the repository root, or write globs as `**/…` ([#186](https://github.com/JJChill/agent-skills/issues/186)).
 
-5. **Wire the hook.** In Claude Code, run the package's `probity-claude` bin from the project root in a PreToolUse hook. [Wiring the Claude Code hook](probity/docs/claude-code-hook.md) has the settings and explains why the wrapper and the `cd` matter. For Kiro, see [`kiro/README.md`](probity/kiro/README.md).
+5. **Wire the hook.** In Claude Code, run the package's `probity-claude` bin from the project root in a PreToolUse hook, with `"onFailure": "block"` on the hook entry. [Wiring the Claude Code hook](probity/docs/claude-code-hook.md) has the settings and explains why the wrapper and the `cd` matter. For Kiro, see [`kiro/README.md`](probity/kiro/README.md). Add `--debug .probity/debug.jsonl` to the hook command (under Kiro, `PROBITY_DEBUG=.probity/debug.jsonl` in front of the shim's hook commands in the agent file, with no edit to the copied shim) and that path to `.gitignore`: the log holds the code being written and the judge's reasons, and [`probity-judge-report`](probity/docs/options.md#judge-time-report-probity-judge-report) reads it to show where judge time goes. `probity-claude` also keeps a [decision log](probity/docs/options.md#decision-log) outside the repository, on by default, with one short line per hook call and no code.
 
-6. **Choose the judge.** The templates judge on Claude Opus through the installed Claude Code. To use kiro-cli, a fallback chain or another model, see [Choosing the AI judge](probity/docs/options.md#choosing-the-ai-judge-ai).
+6. **Choose the judge.** The templates judge on Claude Opus through the installed Claude Code (`claudeJudge({ model: 'claude-opus-5-5' })`), with no fallback judge; the KMP template has a commented `judgeChain` that asks kiro-cli first. Keep the model pinned. Judge calls are spent on the logged-in account. To use kiro-cli, a fallback chain or another model, see [Choosing the AI judge](probity/docs/options.md#choosing-the-ai-judge-ai).
 
-**Updating:** once this is set up, run `/probity-update` to bring it forward instead of repeating these steps. It upgrades the package, proposes config migrations from the [CHANGELOG](probity/CHANGELOG.md), refreshes the Kiro shim and re-checks scoping.
+7. **Expect the review record at merge time.** The templates turn on `requireReviewRecord`: an agent's merge into `main` or `master` that changes anything other than Markdown, plain text or `docs/` needs a review record (`Reviewed-by-agent:` lines) naming every reviewer the template's routes select, which is `code-reviewer` on every change plus the design and observability reviewers where the preset's routes fire. The [options reference](probity/docs/options.md#review-record-requirereviewrecord) says how to change the protected branches, keep the record without the routed check, or turn the gate off.
+
+8. **Give agents the rules before the denials.** Copy `AGENTS.template.md` to `AGENTS.md`, or paste its marked block into an existing one, and import it from `CLAUDE.md` with `@AGENTS.md`. The README's [Part 2, step 2](../README.md#part-2-install-and-configure-probity-in-the-target-project) has the details, and its [Recommended settings](../README.md#recommended-settings) list everything else a project should turn on.
+
+**Updating:** once this is set up, run `/probity-update` to bring it forward instead of repeating these steps. It upgrades the package, proposes config migrations from the [CHANGELOG](probity/CHANGELOG.md), refreshes the Kiro shim and the agent-skills block in `AGENTS.md`, and re-checks scoping.
 
 ## CI
 
@@ -128,11 +133,15 @@ Edit the marked lines (the default branch, the specs directory, and whether a pa
 
 - **AI rules cost a model call per matching write.** Scope tightly.
   - `enforceTdd({ fastPath: true })` skips the AI when a write adds exactly one test, at the price of skipping refactor enforcement.
-  - A fast path must cover **every** rule scoped to a file, or it buys nothing. A single-`@Test` write under `acceptance/**` fast-paths the TDD rule *and*, through `withAcceptanceLanguageFastPath`, the Language Test, provided the new test only reuses vocabulary already declared in the suite's DSL files and contains no mechanism words. Anything novel goes to the judge.
+  - A fast path must cover **every** rule scoped to a file, or it buys nothing. A single-`@Test` write under `acceptance/**` fast-paths the TDD rule *and*, through `withAcceptanceLanguageFastPath`, the Language Test, provided the new test only reuses vocabulary already declared in the suite's DSL files and contains no mechanism words (whole words, plurals and joined forms such as `apiV2`; see [the mechanism screen](probity/docs/rules.md#enforceacceptancelanguage)). Anything novel goes to the judge.
+  - In the Kotlin presets the TDD rule also skips the judge for a write that can't add behaviour: comments or whitespace only, or imports no code refers to ([`withMechanicalEditFastPath`](probity/docs/presets/kotlin.md#the-kotlin-tdd-gate)). The thin-driving-adapter and adapter-observability judges skip the same writes, and the ports-boundary judge skips comment and whitespace changes only, since imports are what it judges.
+  - The Language Test skips it for a write that changes no wording: Gherkin tag, comment or blank lines only, such as removing `@wip`, in a feature file with no doc string, or Kotlin comments only ([`withNoWordingChangeFastPath`](probity/docs/rules.md#enforceacceptancelanguage)). Scenario fidelity still judges a `@wip` removal.
   - Large files reach the judge as a diff; see [Judge prompt size](probity/docs/options.md#judge-prompt-size-compactjudgefiles).
+  - In the Kotlin and KMP presets, `concurrentJudges` (off by default) starts a write's judges together instead of one after another, with the same verdict. Measure it with `probity-judge-report` before and after turning it on; see [Judges started together](probity/docs/options.md#judges-started-together-concurrentjudges).
+  - Judge calls are spent on the account the judge runs on. [`probity-judge-report`](probity/docs/options.md#judge-time-report-probity-judge-report) reads the decision log (with no path) or the `--debug` log and prints judge calls and hours per rule and per week and what each skip saved; denials per rule per week come from either log, and the deny rate of judged writes, repeat denials and the next write to a denied file come from the decision log.
 - **Agent support.** Probity supports Claude Code, GitHub Copilot CLI and Codex natively, and Kiro through the shim in [`probity/kiro/`](probity/kiro/). Wherever the agent can be hooked, Probity is a required part of the install. The skills also run in tools Probity can't hook (Cursor, Gemini CLI, Windsurf, …); there they run without gates, so record that in the project's agent instructions rather than assuming enforcement is live.
 - **npm is required** in the consuming project, even a non-Node one: a one-dependency `package.json` next to `gradlew` or the `.xcworkspace` is fine.
-- **Fail closed.** If a rule throws or the judge is unavailable, Probity blocks. The custom rules return an explicit violation naming the misconfiguration when no judge is wired. To capture what the judge said, add `--debug <path>` to the hook command.
+- **Fail closed.** If a rule throws or the judge is unavailable, Probity blocks. The custom rules return an explicit violation naming the misconfiguration when no judge is wired. `probity-claude` also blocks the call when Probity crashes or runs past its deadline, and `"onFailure": "block"` on the hook entry blocks it when the hook can't start ([Wiring the Claude Code hook](probity/docs/claude-code-hook.md#a-crash-or-a-long-run-blocks-the-call)). To capture what the judge said, add `--debug <path>` to the hook command, and keep that path out of git.
 - **AI verdicts vary.** The judge sees the pending file and the session transcript, not the definitions of types the file references, so it can deny on a wrong guess about a referenced type, and an identical retry may pass. Treat a surprising deny as worth one re-read of its reason before adapting. Giving judges access to referenced files is an upstream improvement worth pursuing.
 - **Each write is judged alone, against the file as it is on disk.** Dependent edits sent in parallel are each judged before the others land. A call site passing a new argument can be blocked while the edit adding that parameter goes through, so send dependent edits one after another: signature first, then call sites. Moving logic into a shared helper works the same way. Extract it in place in the file that already holds it, so the judge sees the logic in the current content, then call the helper from the new code path.
 - **Override is in-session.** The agent can ask the user to wave a blocked change through, and the judge honours that on the next attempt. Softer than it sounds: disagreements surface to you instead of being silently forced either way.

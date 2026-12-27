@@ -1,5 +1,3 @@
-import { createRequire } from 'node:module'
-
 import type { Action, Rule, RuleContext, RuleResult } from '@nizos/probity'
 
 import {
@@ -10,7 +8,10 @@ import {
   type NamedPattern,
 } from './gates.js'
 import { splitTopLevelCommands } from './commit-target.js'
+import { loadKotlinAstGrep, type AstGrepModule, type AstGrepNode } from './kotlin-parser.js'
+import { kotlinEditFacts, type KotlinEditFacts } from './kotlin-edit-facts.js'
 import type { ApiDumpFormat, ExportLanguage } from './ports-and-adapters.js'
+import { KOTLIN_FAST_PATH_DECLINE_REASONS, KOTLIN_FAST_PATH_DECLINED_NOTE } from './trace-forms.js'
 
 /**
  * Kotlin/JVM/Android preset for the ports-and-adapters rules. The
@@ -44,7 +45,7 @@ export const MOCKING_LIBRARY_IMPORTS =
 /**
  * Matches a Gradle invocation of a verification task — `test`,
  * flavored/module-qualified `test...Test` tasks (`./gradlew
- * :example:testDevDebugUnitTest`), `allTests`, `jvmTest`, `build`, or
+ * :app:testDevDebugUnitTest`), `allTests`, `jvmTest`, `build`, or
  * `check` (Gradle's `build` and `check` both run the test tasks they
  * depend on, without the literal word "test") — for the commit-on-green
  * `requireGreenTestRun` gate. Matches `gradlew`/`gradle` anywhere in a
@@ -135,7 +136,7 @@ export function forbidStaticMocks(): Rule {
  *
  * @param options.seamHint — appended to the block message to point
  *   the agent at the project's canonical seam(s), e.g.
- *   "inject com.example.sudocommons.core.common.TimeProvider".
+ *   "inject com.example.commons.core.common.TimeProvider".
  * @param options.patterns — replaces the default pattern list; each
  *   RegExp needs the `g` flag.
  *
@@ -167,19 +168,6 @@ export const KOTLIN_FIXED_WAIT_PATTERNS: NamedPattern[] = [
   { label: 'SystemClock.sleep()', pattern: /\bSystemClock\.sleep\s*\(/g },
   { label: 'delay()', pattern: /\bdelay\s*\(/g },
 ]
-
-type AstGrepNode = {
-  ancestors(): AstGrepNode[]
-  children(): AstGrepNode[]
-  findAll(rule: unknown): AstGrepNode[]
-  kind(): string
-  range(): { start: { index: number }; end: { index: number } }
-  text(): string
-}
-type AstGrepModule = {
-  registerDynamicLanguage: (langs: Record<string, unknown>) => void
-  parse: (lang: string, code: string) => { root(): AstGrepNode }
-}
 
 /**
  * ast-grep rules matching a JUnit-style test function. Kotest
@@ -215,23 +203,6 @@ const KOTLIN_TEST_FILE_PATTERN =
 export const KOTLIN_TEST_SOURCE_PATTERN =
   /(?:^|[/\\])src[/\\](?:test|[A-Za-z0-9]+Test)[/\\]/
 
-let astGrep: AstGrepModule | null | undefined
-
-function loadKotlinAstGrep(): AstGrepModule | null {
-  if (astGrep !== undefined) return astGrep
-  try {
-    const require = createRequire(import.meta.url)
-    const napi = require('@ast-grep/napi') as AstGrepModule
-    const lang = require('@ast-grep/lang-kotlin') as { default?: unknown }
-    napi.registerDynamicLanguage({ kotlin: lang.default ?? lang })
-    astGrep = napi
-  } catch {
-    // Optional dependencies unavailable on this install or platform.
-    astGrep = null
-  }
-  return astGrep
-}
-
 function findKotlinTestNodes(
   napi: AstGrepModule,
   code: string,
@@ -261,17 +232,19 @@ function addedTestNode(
   beforeTests: string[],
   afterTests: AstGrepNode[],
   insertion: Insertion,
-): AstGrepNode | null {
+): AstGrepNode | KotlinFastPathDeclineReason {
   const unmatched = [...afterTests]
   for (const beforeTest of beforeTests) {
     const index = unmatched.findIndex((node) => node.text() === beforeTest)
-    if (index === -1) return null
+    if (index === -1) return 'existing-test-changed'
     unmatched.splice(index, 1)
   }
-  if (unmatched.length !== 1) return null
+  if (unmatched.length !== 1) {
+    return unmatched.length === 0 ? 'no-new-test' : 'several-new-tests'
+  }
   const added = unmatched[0]!
-  if (beforeTests.includes(added.text())) return null
-  return nodeIsInside(added, insertion) ? added : null
+  if (beforeTests.includes(added.text())) return 'duplicates-existing-test'
+  return nodeIsInside(added, insertion) ? added : 'new-test-outside-insertion'
 }
 
 type Insertion = { text: string; startByte: number; endByte: number }
@@ -317,7 +290,7 @@ function insertionPlacements(before: string, after: string): Insertion[] {
   return placements
 }
 
-function isRunnableTestNode(node: AstGrepNode): boolean {
+function runnableTestFailure(node: AstGrepNode): KotlinFastPathDeclineReason | null {
   const ancestors = node.ancestors()
   const owner = ancestors[1]
   if (
@@ -326,11 +299,15 @@ function isRunnableTestNode(node: AstGrepNode): boolean {
     ancestors[2]?.kind() !== 'source_file' ||
     !owner.children().some((child) => child.kind() === 'class')
   ) {
-    return false
+    return 'test-not-in-top-level-class'
   }
   const bodyStart = owner.text().indexOf('{')
   const header = bodyStart === -1 ? owner.text() : owner.text().slice(0, bodyStart)
-  return countMatches(header, DISABLING_TEST_CONTROL) === 0
+  return countMatches(header, DISABLING_TEST_CONTROL) === 0 ? null : 'test-class-disabled'
+}
+
+function isRunnableTestNode(node: AstGrepNode): boolean {
+  return runnableTestFailure(node) === null
 }
 
 function onlyCommentsAndWhitespace(code: string): boolean {
@@ -349,54 +326,83 @@ function identifiersIn(tests: string[]): Set<string> {
   )
 }
 
-function safeExistingFileInsertion(
+function existingFileInsertionFailure(
   napi: AstGrepModule,
   after: string,
   insertion: Insertion,
+  placements: Insertion[],
   addedTest: AstGrepNode,
   beforeTests: string[],
   patterns: unknown[],
-): boolean {
-  if (!nodeIsInside(addedTest, insertion)) return false
+): KotlinFastPathDeclineReason | null {
+  if (!nodeIsInside(addedTest, insertion)) return 'new-test-outside-insertion'
   const addedText = addedTest.text()
   const addedAt = insertion.text.indexOf(addedText)
   if (addedAt !== -1) {
     const remainder =
       insertion.text.slice(0, addedAt) +
       insertion.text.slice(addedAt + addedText.length)
-    if (onlyCommentsAndWhitespace(remainder)) return true
+    if (onlyCommentsAndWhitespace(remainder)) return null
   }
 
-  const trimmed = insertion.text.trim()
   const priorIdentifiers = identifiersIn(beforeTests)
   const root = napi.parse('kotlin', after).root()
-  return root.findAll({ rule: { kind: 'class_declaration' } }).some((node) => {
-    if (node.text().trim() !== trimmed) return false
-    const name = nodeName(node)
-    if (name && priorIdentifiers.has(name)) return false
-    const tests = patterns.flatMap((pattern) => node.findAll(pattern))
-    const functions = node.findAll({ rule: { kind: 'function_declaration' } })
-    return (
-      tests.length === 1 &&
-      tests[0]!.range().start.index === addedTest.range().start.index &&
-      tests[0]!.range().end.index === addedTest.range().end.index &&
-      isRunnableTestNode(addedTest) &&
-      functions.length === 1
-    )
-  })
+  const classes = root.findAll({ rule: { kind: 'class_declaration' } })
+  // Whether `text` is a whole new test class: null when a class with
+  // that text passes, what the first such class lacked, or undefined
+  // when no class has that text.
+  const asNewTestClass = (text: string): KotlinFastPathDeclineReason | null | undefined => {
+    let failure: KotlinFastPathDeclineReason | undefined
+    for (const node of classes) {
+      if (node.text().trim() !== text) continue
+      const name = nodeName(node)
+      if (name && priorIdentifiers.has(name)) {
+        // The class name would hide that identifier from the existing test.
+        failure ??= 'shadows-existing-test-identifier'
+        continue
+      }
+      const tests = patterns.flatMap((pattern) => node.findAll(pattern))
+      const functions = node.findAll({ rule: { kind: 'function_declaration' } })
+      if (
+        tests.length === 1 &&
+        tests[0]!.range().start.index === addedTest.range().start.index &&
+        tests[0]!.range().end.index === addedTest.range().end.index &&
+        isRunnableTestNode(addedTest) &&
+        functions.length === 1
+      ) {
+        return null
+      }
+      failure ??= 'new-test-class-extra-members'
+    }
+    return failure
+  }
+  const chosen = asNewTestClass(insertion.text.trim())
+  if (chosen !== undefined) return chosen
+  // The same text placed another way can be a whole class: a class added
+  // above another ends with the `class ` that follows it, so the first
+  // placement starts inside its own header. Only a class that would
+  // have passed was turned away by the placement.
+  for (const other of placements) {
+    const placed = asNewTestClass(other.text.trim())
+    if (placed !== undefined) return placed ?? 'new-class-placement-ambiguous'
+  }
+  return 'insertion-has-other-code'
 }
 
-function safeNewTestFile(
+function newTestFileFailure(
   napi: AstGrepModule,
   code: string,
   addedTest: AstGrepNode,
-): boolean {
-  if (!isRunnableTestNode(addedTest)) return false
+): KotlinFastPathDeclineReason | null {
+  const unrunnable = runnableTestFailure(addedTest)
+  if (unrunnable) return unrunnable
   const root = napi.parse('kotlin', code).root()
-  return (
-    root.findAll({ rule: { kind: 'class_declaration' } }).length === 1 &&
-    root.findAll({ rule: { kind: 'function_declaration' } }).length === 1
-  )
+  if (root.findAll({ rule: { kind: 'class_declaration' } }).length !== 1) {
+    return 'new-file-not-one-class'
+  }
+  return root.findAll({ rule: { kind: 'function_declaration' } }).length === 1
+    ? null
+    : 'new-file-extra-functions'
 }
 
 const DISABLING_TEST_CONTROL =
@@ -577,6 +583,27 @@ function matchesTestPath(pattern: RegExp, path: string): boolean {
   )
 }
 
+// The decline reasons live in trace-forms.ts, which the judge report and
+// the hook's decision line read without loading the Kotlin rules.
+export { KOTLIN_FAST_PATH_DECLINE_REASONS, KOTLIN_FAST_PATH_DECLINED_NOTE }
+
+export type KotlinFastPathDeclineReason = (typeof KOTLIN_FAST_PATH_DECLINE_REASONS)[number]
+
+async function delegateDeclined(
+  rule: Rule,
+  action: Action,
+  ctx: RuleContext | undefined,
+  reason: KotlinFastPathDeclineReason,
+): Promise<RuleResult> {
+  const result = await rule(action, ctx)
+  // The agent reads a deny's reason, so it stays as the judge wrote it.
+  if (result.kind === 'violation') return result
+  return {
+    ...result,
+    notes: [...(result.notes ?? []), { kind: `${KOTLIN_FAST_PATH_DECLINED_NOTE}${reason}` }],
+  }
+}
+
 async function delegateWithFastPathUnavailable(
   rule: Rule,
   action: Action,
@@ -614,7 +641,9 @@ async function delegateWithFastPathUnavailable(
  * alter an existing test container's header, shadow an identifier used
  * by an existing test, or delete, disable, or weaken tests delegate to
  * the wrapped rule. Everything else (multi-test writes and non-Kotlin
- * files) delegates unchanged.
+ * files) delegates unchanged. A write the wrapper could read but did
+ * not pass gets a `kotlin-fast-path-declined:<reason>` note on the
+ * wrapped rule's pass ({@link KOTLIN_FAST_PATH_DECLINE_REASONS}).
  *
  * The parser packages `@ast-grep/napi` and `@ast-grep/lang-kotlin`
  * ship as optional dependencies, so supported npm installs receive
@@ -680,47 +709,55 @@ export function withKotlinFastPath(
             },
           ]
         : insertionPlacements(beforeText, action.content)
-    if (placements.length === 0) return rule(action, ctx)
+    if (placements.length === 0) {
+      return delegateDeclined(rule, action, ctx, 'not-insert-only')
+    }
 
-    let fastPath = false
+    let decline: KotlinFastPathDeclineReason | null
     try {
       const beforeTests = kotlinTestNodes(napi, beforeText, patterns)
       const afterTestNodes = findKotlinTestNodes(napi, action.content, patterns)
       let insertion = placements[0]!
-      let addedTest: AstGrepNode | null = null
+      // Every placement yields the same file, so only the last check in
+      // addedTestNode can tell them apart; when no placement holds the
+      // new test, each gives the same reason.
+      let added: AstGrepNode | KotlinFastPathDeclineReason = 'no-new-test'
       for (const placement of placements) {
-        addedTest = addedTestNode(beforeTests, afterTestNodes, placement)
-        if (addedTest) {
+        added = addedTestNode(beforeTests, afterTestNodes, placement)
+        if (typeof added !== 'string') {
           insertion = placement
           break
         }
       }
-      if (addedTest) {
-        const unsafeInsertion =
-          introducesDisablingControl(beforeText, action.content) ||
-          changesExistingTestContainer(
-            napi,
-            beforeText,
-            action.content,
-            patterns,
-          ) ||
-          shadowsExistingTestIdentifier(
-            napi,
-            beforeText,
-            action.content,
-            beforeTests,
-            patterns,
-          )
-        fastPath =
-          !unsafeInsertion &&
-          isRunnableTestNode(addedTest) &&
+      if (typeof added === 'string') {
+        decline = added
+      } else if (introducesDisablingControl(beforeText, action.content)) {
+        decline = 'disabling-control-added'
+      } else if (
+        changesExistingTestContainer(napi, beforeText, action.content, patterns)
+      ) {
+        decline = 'test-container-header-changed'
+      } else if (
+        shadowsExistingTestIdentifier(
+          napi,
+          beforeText,
+          action.content,
+          beforeTests,
+          patterns,
+        )
+      ) {
+        decline = 'shadows-existing-test-identifier'
+      } else {
+        decline =
+          runnableTestFailure(added) ??
           (beforeText.length === 0
-            ? safeNewTestFile(napi, action.content, addedTest)
-            : safeExistingFileInsertion(
+            ? newTestFileFailure(napi, action.content, added)
+            : existingFileInsertionFailure(
                 napi,
                 action.content,
                 insertion,
-                addedTest,
+                placements,
+                added,
                 beforeTests,
                 patterns,
               ))
@@ -733,10 +770,10 @@ export function withKotlinFastPath(
         'parsing failed',
       )
     }
-    if (fastPath) {
+    if (decline === null) {
       return { kind: 'pass', notes: [{ kind: 'fast-path' }] }
     }
-    return rule(action, ctx)
+    return delegateDeclined(rule, action, ctx, decline)
   }
   // Surface the wrapped rule in engine traces and block reports:
   // a block coming through the wrapper is the inner rule's verdict.
@@ -1086,6 +1123,69 @@ export function withTelemetryFastPath(
   }
   Object.defineProperty(wrapped, 'name', {
     value: `telemetryFastPath(${rule.name || 'rule'})`,
+  })
+  return wrapped
+}
+
+/** Whether the wrapped judge has nothing to decide about this write. */
+function needsNoJudge(facts: KotlinEditFacts, judgeImportChanges: boolean): boolean {
+  // A marker turns a deliberate break or a born-green test on or off;
+  // its round-trip wrappers and the judge must see that.
+  if (facts.probityMarkersChanged) return false
+  if (facts.unchanged) return true
+  if (facts.importsUnchanged) return facts.codeUnchanged
+  return !judgeImportChanges && facts.importChangeIsInert && facts.codeOutsideImportsUnchanged
+}
+
+/**
+ * Deterministic pass for a Kotlin write that cannot add behaviour,
+ * decided on the whole file before and after with the Kotlin parser
+ * ({@link kotlinEditFacts}): a write that leaves the file as it is,
+ * changes only comments or whitespace, or changes only imports that no
+ * code in the file can refer to. Deletions are judged: removing a line
+ * can regroup the code that is left. It passes with a `mechanical-edit`
+ * note and no judge call. Anything else, a new file, an unreadable or
+ * oversized one, source the parser can't read cleanly, or an error in
+ * the check itself, goes to the wrapped rule.
+ *
+ * Wrap it inside the characterization and mutation-probe wrappers:
+ * they read their markers first, and this pass leaves any write that
+ * touches a `probity:` marker to them and the judge.
+ *
+ * The presets also put it in front of the thin-driving-adapter,
+ * adapter-observability and ports-boundary judges. The boundary judge
+ * decides on imports, so it passes `judgeImportChanges: true`: any
+ * import added, removed or reordered then goes to the judge; spacing
+ * inside a directive, or a comment after one, is not a change.
+ */
+export function withMechanicalEditFastPath(
+  rule: Rule,
+  options: { judgeImportChanges?: boolean } = {},
+): Rule {
+  const judgeImportChanges = options.judgeImportChanges ?? false
+  const wrapped = async function mechanicalEditFastPath(
+    action: Action,
+    ctx?: RuleContext,
+  ): Promise<RuleResult> {
+    if (action.kind !== 'write' || !/\.kts?$/.test(action.path)) {
+      return rule(action, ctx)
+    }
+    let skip = false
+    try {
+      const before = await ctx?.readFile?.(action.path)
+      if (before?.kind === 'present') {
+        const facts = kotlinEditFacts(before.content, action.content)
+        skip = facts !== null && needsNoJudge(facts, judgeImportChanges)
+      }
+    } catch {
+      // Fail closed: a check that breaks must never pass a write.
+      skip = false
+    }
+    if (skip) return { kind: 'pass', notes: [{ kind: 'mechanical-edit' }] }
+    return rule(action, ctx)
+  }
+  Object.defineProperty(wrapped, 'name', {
+    value: `mechanicalEditFastPath(${rule.name || 'rule'})`,
   })
   return wrapped
 }

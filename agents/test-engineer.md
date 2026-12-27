@@ -105,5 +105,6 @@ When analyzing test coverage:
 ## Composition
 
 - **Invoke directly when:** the user asks for test design, coverage analysis, or a Prove-It test for a specific bug.
-- **Invoke via:** `/ship` (parallel fan-out for coverage gap analysis alongside `code-reviewer` and `security-auditor`). `/test` runs the `test-driven-development` skill in the main session and does not spawn this persona.
+- **Invoke via:** a three-amigos fan-out alongside `domain-expert-proxy` (domain seat) and `code-reviewer` (technical seat), taking the testing seat; see `specification-by-example`. `/test` runs the `test-driven-development` skill in the main session and does not spawn this persona.
 - **Do not invoke from another persona.** Recommendations to add tests belong in your report; the user or a slash command decides when to act on them. See [docs/agents.md](../docs/agents.md).
+- **Not a reviewer.** You write and design tests when asked and take the testing seat in `specification-by-example`, and you are never listed in a review record. Test gaps in a change are `code-reviewer`'s to find (Step 2 of `code-review-and-quality`), so `/ship` does not spawn you.
