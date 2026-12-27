@@ -38,6 +38,10 @@ export type ReviewRecordOptions = {
    *  with a reason, for every finding not fixed (#263). `'unfixed'` asks
    *  only for the `Review-finding:` lines, not the tallies. Default false. */
   requireFindingDispositions?: boolean | 'unfixed'
+  /** Refuse a GitLab merge into a protected branch that skips the
+   *  project's merge train, whatever files it changes (#380). For projects
+   *  with merge trains, on GitLab 19.1 or later. Default false. */
+  requireMergeTrain?: boolean
 }
 
 /**
@@ -141,6 +145,10 @@ export function validateReviewConfig(config: ReviewConfig): void {
   const dispositions: unknown = config.record?.requireFindingDispositions
   if (dispositions !== undefined && dispositions !== true && dispositions !== false && dispositions !== 'unfixed') {
     throw new Error(`Invalid review config: record.requireFindingDispositions must be true, false or 'unfixed', not ${JSON.stringify(dispositions)}`)
+  }
+  const train: unknown = config.record?.requireMergeTrain
+  if (train !== undefined && typeof train !== 'boolean') {
+    throw new Error(`Invalid review config: record.requireMergeTrain must be true or false, not ${JSON.stringify(train)}`)
   }
   for (const list of ['always', 'fallback'] as const) {
     for (const agent of config[list] ?? []) {
