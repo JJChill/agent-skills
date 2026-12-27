@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.83
+
+**The merge gate lets a call for help through** ([#380](https://github.com/JJChill/agent-skills/issues/380)). `requireReviewRecord` judged `glab mr merge --help` as a merge.
+
+- **Before:** `glab mr merge --help` was denied with "no -m/--message given", and `gh pr merge --help` with "no --body or --body-file given".
+- **Now:** `glab mr merge`, `glab mr accept` and `gh pr merge` pass when the whole command is a help call: `--help` or `-h` last, after at most one plain id or branch. `cd <dir> &&` before it, and `2>&1` and a pipe into `head`, `tail`, `cat` or `grep` after it, are allowed, with an unquoted directory and plain or single-quoted arguments. Any other shape, a help call chained with other commands included, is judged as before, because `-m --help` and `--help --help=false` both merge. The merge-train option the issue also asks for is not in this release.
+- **Migration:** none.
+
 ## 0.4.82
 
 **The GitHub CI template's `review-record` job no longer skips a push** ([#353](https://github.com/JJChill/agent-skills/issues/353)). The job was in a concurrency group. GitHub keeps one pending run per group and cancels the older one, even with `cancel-in-progress: false`, so with three pushes in quick succession the second push's merges were never checked.

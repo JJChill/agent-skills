@@ -683,6 +683,53 @@ test('should gate the glab mr accept alias and --auto-merge merges', async () =>
   assert.equal((await judge(`glab mr merge 42 --auto-merge=false -y -m ${VALID}`, git)).kind, 'pass')
 })
 
+test('should pass glab mr merge that only asks for help (#380)', async () => {
+  const git = fakeGlab()
+  for (const command of ['glab mr merge --help', 'glab mr merge -h', 'glab mr accept --help', 'glab mr merge 42 --help', 'glab mr merge --help 2>&1 | head -60', "cd /tmp/repo && glab mr merge --help | grep -i 'auto-merge'"]) {
+    assert.equal((await judge(command, git)).kind, 'pass', command)
+  }
+})
+
+test('should pass gh pr merge that only asks for help (#380)', async () => {
+  for (const command of ['gh pr merge --help', 'gh pr merge -h', 'gh pr merge 12 --help']) {
+    assert.equal((await judge(command)).kind, 'pass', command)
+  }
+})
+
+test('should still gate a merge whose help flag does not make it a help call (#380)', async () => {
+  const git = fakeGlab()
+  for (const command of [
+    'glab mr merge 42 -y -m --help',
+    'glab mr merge 42 --sha -h',
+    'glab mr merge --help --help=false 42 -y',
+    'glab mr merge $FLAG --help',
+    'glab mr merge "$(printf %s -m)" --help',
+    'glab mr merge --help; glab mr merge 42 -y',
+    'gh pr merge 12 --merge --body --help',
+    'gh pr merge 12 --merge -t -h',
+    'glab mr merge 42 43 --help',
+    // The parser drops what follows these, so the words alone look like help.
+    'glab mr merge 42 --help (N) --help=false -y',
+    'gh pr merge 12 --help (x|y)(N) --help=false --merge',
+    'glab mr merge --help <1-2> --help=false',
+    'glab mr merge --help > "$(glab mr merge 42 -y >&2; echo o)"',
+    'glab mr merge --help > "`glab mr merge 42 -y`"',
+    'X=$(glab mr merge 42 -y >&2) glab mr merge --help',
+    'glab mr merge --help <<< "$(glab mr merge 42 -y >&2)"',
+    // zsh reads each of these as one redirect, so --help=false still counts.
+    'glab mr merge 42 --help >&| f --help=false -y',
+    'glab mr merge 42 --help >>| f --help=false -y',
+    'glab mr merge 42 --help &>| f --help=false -y',
+    'glab mr merge 42 --help >>& f --help=false -y',
+    'glab mr merge 42 --help 2>&1 >&| f --help=false -y',
+    "glab mr merge --help | less '+!glab mr merge 42 -y'", // less runs it
+    'glab mr merge --help | head -5; glab mr merge 42 -y',
+    'glab mr merge --help\nglab mr merge 42 -y',
+  ]) {
+    assert.equal((await judge(command, git)).kind, 'violation', command)
+  }
+})
+
 test('should deny glab mr merge with no message, naming -m', async () => {
   const result = await judge('glab mr merge 42 -y', fakeGlab())
   assert.equal(result.kind, 'violation')

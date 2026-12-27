@@ -499,6 +499,17 @@ function findMerges(command: string): Merge[] {
   return merges
 }
 
+/**
+ * A whole command that only prints `gh pr merge` or `glab mr merge` help
+ * (#380): an optional `cd <dir> &&`, at most one plain id or branch, the help
+ * flag last, then optionally `2>&1` and one pipe into a reader. It matches
+ * the raw text, not parsed words, because the flag can be another flag's
+ * value (`-m --help`) or be undone by a later `--help=false`, which shell
+ * syntax the parser doesn't know can hide. Anything else stays gated.
+ */
+const HELP_ONLY =
+  /^[ \t]*(?:cd[ \t]+[\w./~-]+[ \t]*&&[ \t]*)?(?:gh[ \t]+pr[ \t]+merge|glab[ \t]+mr[ \t]+(?:merge|accept))(?:[ \t]+\w[\w./-]*)?[ \t]+(?:--help|-h)(?:[ \t]+2>&1)?(?:[ \t]*\|[ \t]*(?:head|tail|cat|grep)(?:[ \t]+(?:[\w./-]+|'[^'\n]*'))*)?[ \t]*$/
+
 function skipPrefixes(simple: SimpleCommand): string[] {
   let k = 0
   const words = simple.words
@@ -878,6 +889,7 @@ export function requireReviewRecord(
 
   return async function requireReviewRecord(action): Promise<RuleResult> {
     if (action.kind !== 'command' || !/\b(merge|accept)\b/.test(action.command)) return { kind: 'pass' }
+    if (HELP_ONLY.test(action.command)) return { kind: 'pass' }
     for (const merge of findMerges(action.command)) {
       const result =
         merge.kind === 'git' ? judgeGitMerge(merge) : merge.kind === 'gh' ? judgeGhMerge(merge) : judgeGlabMerge(merge)
