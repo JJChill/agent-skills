@@ -23,8 +23,12 @@
 //
 // It records only what the host reports after a call ran, as a transcript
 // would. Like a local transcript, the file is written by your own user, so
-// an agent with a free-form shell could write to it too: the gates read it
-// with the same trust they give the transcript.
+// an agent with a free-form shell could write to it too. From probity-rules
+// 0.4.84 probity-claude therefore reads it only in a cloud session
+// (CLAUDE_CODE_REMOTE is `true`), never under Kiro, and only when it is a
+// regular 0600 file with one link that this user owns, so the chmod in
+// `record` has to stay. In a cloud session the gates trust it as they do a
+// transcript (#342).
 //
 // It prints nothing (UserPromptSubmit stdout would enter the context), never
 // blocks, and always exits 0. PROBITY_SESSION_RECORD=off turns it off.

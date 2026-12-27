@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.84
+
+**The session record stands in for a transcript only in a cloud session** ([#342](https://github.com/JJChill/agent-skills/issues/342)). Since 0.4.78 `probity-claude` reads the plugin's session record when the payload's transcript is missing. The judged agent can write that file, so a made-up green run in it could pass the commit gate.
+
+- **Before:** the record was read whenever the transcript was missing, on any machine and under Kiro, whatever its owner or mode.
+- **Now:** it is read only when `CLAUDE_CODE_REMOTE` is `true`, which Claude Code sets in cloud sessions, and never under Kiro. It must be a regular file with mode `0600` and one link, owned by the user the hook runs as. Otherwise a missing transcript is an empty history, so the commit gate asks for a test run.
+- **Still open:** in a cloud session an agent with a free-form shell can append to its own record, as it can to a local transcript.
+- **Migration:** none for Claude Code. If you run `probity-claude` in a container of your own that has no transcript, set the variable on the wrapper itself, after the `cd`: `cd "$CLAUDE_PROJECT_DIR" && CLAUDE_CODE_REMOTE=true ./node_modules/.bin/probity-claude`.
+
 ## 0.4.83
 
 **The merge gate lets a call for help through** ([#380](https://github.com/JJChill/agent-skills/issues/380)). `requireReviewRecord` judged `glab mr merge --help` as a merge.
