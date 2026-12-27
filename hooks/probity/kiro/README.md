@@ -33,6 +33,25 @@ Code: a call is judged in the worktree it targets, including a shell write
 into another worktree by path, and an edit that would break the config is
 blocked before it lands.
 
+**Background jobs.** kiro-cli 3.x turns a shell call that runs past 60
+seconds into a background job. From 0.4.87 the shim reads the job's result
+from the session event Kiro writes when it ends, so a long test run counts
+for the commit gate and for releasing a marker. Until then it counts as
+neither green nor red. A process started with `control_bash_process` never
+counts, so run tests with the shell tool. A job counts from when the command started, so rerun
+the tests if you changed code while they ran.
+
+Kiro keeps each job's output under `~/.kiro/sessions/`, outside the
+workspace, and gives the agent the result in a notification. The template
+doesn't allow reading those files. To allow it, add this to the agent's
+`permissions.rules`. It covers the output of every session, in any project.
+Kiro's docs show `~/` in a pattern but don't say how it expands, so try it
+first:
+
+```json
+{ "capability": "fs_read", "match": ["~/.kiro/sessions/**/tool-outputs/**"], "effect": "allow" }
+```
+
 **The decision log.** `probity-claude` writes one decision-log line per
 judged call. For the outcomes it never sees (the shim's own timeout, a call
 the shim can't translate, an edit to a file that never appeared, Probity

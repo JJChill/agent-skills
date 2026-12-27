@@ -1750,6 +1750,29 @@ async function linesWith(file, id, count = 1) {
 /** A rule that denies and says whether Probity was given --debug. */
 const ARGV_RULE = "return { kind: 'violation', reason: 'debug=' + process.argv.includes('--debug') }"
 
+test('a hook that runs from inside a linked worktree names that worktree on its decision line, as under Kiro (#344)', async (t) => {
+  const { sibling } = siblingLayout(t, { siblingConfig: null })
+  symlinkSync(join(HERE, '..', 'node_modules'), join(sibling, 'node_modules'), 'dir')
+  writeFileSync(join(sibling, 'probity.config.mjs'), ruleConfig(ARGV_RULE))
+  const { log, env } = logSetup(t)
+  const id = hookId()
+  assert.equal(runHook(sibling, { env: env({ PROBITY_HOOK_ID: id }) }).status, 0)
+  const [line] = await linesWith(log, id)
+  assert.equal(line.tree, 'project-wt')
+})
+
+test('a submodule under worktrees/ is not taken for a linked worktree on the decision line (#344)', async (t) => {
+  const dir = ruleProject(t, ARGV_RULE)
+  const { base, log, env } = logSetup(t)
+  const gitdir = join(base, 'modules', 'worktrees', 'lib')
+  mkdirSync(dirname(gitdir), { recursive: true })
+  execFileSync('git', ['init', '-q', `--separate-git-dir=${gitdir}`, dir], { stdio: 'ignore' })
+  const id = hookId()
+  assert.equal(runHook(dir, { env: env({ PROBITY_HOOK_ID: id }) }).status, 0)
+  const [line] = await linesWith(log, id)
+  assert.equal(line.tree, 'main')
+})
+
 test('one decision line per call, from a private --debug file that is gone afterwards (#267)', async (t) => {
   const dir = ruleProject(t, ARGV_RULE)
   const { log, scratch, env } = logSetup(t)

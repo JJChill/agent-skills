@@ -192,6 +192,83 @@ for (const [preset, factory, testPath, productionPath] of presets) {
   })
 }
 
+// The marker sits inside the test's body, so no test function follows it.
+const MISPLACED_MARKER = RESOLVED_TEST.replace('slashes`() {\n', 'slashes`() {\n        // probity: characterization\n')
+
+test('a file with a marker inside a test body can still be edited, and the marker moved above its test (#386)', async () => {
+  const rule = tddRule(kmpRuleEntries('/repo'), 'KMP')
+  const path = '/repo/sdk/core/src/commonTest/kotlin/PathIdTest.kt'
+  const write = (content: string) => rule({ kind: 'write', path, content }, context(MISPLACED_MARKER).ctx)
+  assert.equal((await write(MARKED_TEST)).kind, 'pass')
+  assert.equal((await write(`import kotlin.test.Test\n\n${MISPLACED_MARKER}`)).kind, 'pass')
+  // Taking it out altogether still needs the proof it can't be tied to.
+  assert.equal((await write(RESOLVED_TEST)).kind, 'violation')
+})
+
+test('a write that adds a marker inside a test body is refused, saying where it goes (#386)', async () => {
+  const rule = tddRule(kmpRuleEntries('/repo'), 'KMP')
+  const path = '/repo/sdk/core/src/commonTest/kotlin/PathIdTest.kt'
+  const result = await rule({ kind: 'write', path, content: MISPLACED_MARKER }, context(EXISTING_TEST).ctx)
+  assert.equal(result.kind, 'violation')
+  assert.match(result.reason ?? '', /directly above the test/)
+})
+
+test('a marker declares the test that only comments and annotations separate it from (#386)', async () => {
+  const rule = tddRule(kmpRuleEntries('/repo'), 'KMP')
+  const path = '/repo/sdk/core/src/commonTest/kotlin/PathIdTest.kt'
+  const MARK = '// probity: characterization\n'
+  const cases: [name: string, content: string, kind: string][] = [
+    ['above a multi-line annotation', `${MARK}@ParameterizedTest\n@CsvSource(\n  "a, (1",\n  "b, 2",\n  "c, 3",\n  "d, 4",\n)\nfun \`a\`(x: String) {}\n`, 'pass'],
+    ['above a long KDoc', `${MARK}/**\n * 1\n * 2\n * 3\n * 4\n * 5\n */\n@Test\ninternal suspend fun a() {}\n`, 'pass'],
+    ['inside a KDoc', `/**\n * probity: characterization\n * more\n */\n@Test fun a() {}\n`, 'pass'],
+    ['above a conditional block', `${MARK}#if os(iOS)\n@Test\nfunc a() {}\n#endif\n`, 'pass'],
+    ['on the function line',`@Test\nfun a() { // probity: characterization\n}\n`, 'pass'],
+    ['above an annotation after a modifier', `${MARK}@Test internal @Suppress("x") fun a() {}\n`, 'pass'],
+    ['above a raw string that ends in four quotes', `${MARK}@Json("""he said "(x"""")\nfun a() {}\n`, 'pass'],
+    ['in a body, with another test right after', `@Test\nfun a() {\n  ${MARK}}\n@Test\nfun b() {}\n`, 'violation'],
+    ['in a body, above an object with a method', `@Test\nfun a() {\n  ${MARK}  val p = object : P {\n    override fun get() = 1\n  }\n}\n`, 'violation'],
+  ]
+  for (const [name, content, kind] of cases) {
+    const result = await rule({ kind: 'write', path, content }, context('').ctx)
+    assert.equal(result.kind, kind, `${name}: ${result.reason}`)
+  }
+})
+
+test('an annotation with an unclosed string is read in time that grows with its length (#386)', async () => {
+  const rule = tddRule(kmpRuleEntries('/repo'), 'KMP')
+  const path = '/repo/sdk/core/src/commonTest/kotlin/PathIdTest.kt'
+  const content = `// probity: characterization\n@A(${'"\\'.repeat(50_000)}`
+  const started = performance.now()
+  await rule({ kind: 'write', path, content }, context('').ctx)
+  assert.ok(performance.now() - started < 2000, 'took over 2 seconds')
+})
+
+test('a misplaced marker can go once its own test is marked, and only its own (#386)', async () => {
+  const rule = tddRule(kmpRuleEntries('/repo'), 'KMP')
+  const path = '/repo/sdk/core/src/commonTest/kotlin/PathIdTest.kt'
+  const MARK = '// probity: characterization\n'
+  const write = async (before: string, content: string, history: SessionEvent[] = []) =>
+    (await rule({ kind: 'write', path, content }, context(before, history).ctx)).kind
+  const file = (aboveA: string, inA: string, aboveB: string) =>
+    `${aboveA}@Test\nfun a() {\n${inA}}\n\n${aboveB}@Test\nfun b() {\n}\n`
+  const red: SessionEvent = { kind: 'command', command: './gradlew jvmTest', output: 'T[jvm] > a[jvm] FAILED' }
+
+  assert.equal(await write(file('', MARK, ''), file(MARK, MARK, '')), 'pass', 'marks the test, leaving the other')
+  assert.equal(await write(file(MARK, MARK, ''), file(MARK, '', '')), 'pass', 'then drops the other')
+  assert.equal(await write(file(MARK, MARK, ''), file('', '', ''), [red]), 'pass', 'both go with the proof')
+  assert.equal(await write(file(MARK, MARK, ''), file('', '', '')), 'violation', 'and not without it')
+  assert.equal(await write(file('', MARK, MARK), file('', '', MARK)), 'violation', "another test's marker doesn't cover it")
+})
+
+test('dropping a misplaced marker is not a move when the marked test is new in the same write (#386)', async () => {
+  const rule = tddRule(kmpRuleEntries('/repo'), 'KMP')
+  const path = '/repo/sdk/core/src/commonTest/kotlin/PathIdTest.kt'
+  const content = `${RESOLVED_TEST}\n// probity: characterization\n@Test\nfun added() {}\n`
+  const result = await rule({ kind: 'write', path, content }, context(MISPLACED_MARKER).ctx)
+  assert.equal(result.kind, 'violation')
+  assert.match(result.reason ?? '', /could not be tied to a test function/)
+})
+
 test('a judge infrastructure failure on a test write gets no characterization note', async () => {
   const rule = tddRule(kmpRuleEntries('/repo'), 'KMP')
   const { ctx } = context(EXISTING_TEST, [], {
