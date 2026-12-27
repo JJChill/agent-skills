@@ -49,6 +49,10 @@ const notCommits: [string, string][] = [
   ['backticks in single quotes', "gh issue create --title t --body 'The gate denied `git commit` here.'"],
 ]
 
+test('should count a commit in backticks after escaped backticks in an unquoted heredoc (#385)', () => {
+  assert.equal(isGitCommit('cat > n.md <<EOF\nUse \\`foo\\` and `git commit -m x`\nEOF'), true)
+})
+
 for (const [name, command] of commits) {
   test(`should count as a commit: ${name}`, () => {
     assert.equal(isGitCommit(command), true, command)

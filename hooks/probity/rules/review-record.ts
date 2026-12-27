@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { devNull } from 'node:os'
 import { basename, isAbsolute, resolve } from 'node:path'
 
@@ -315,14 +315,42 @@ const MERGE_VALUE_OPTIONS = new Set([
   '-m', '--message', '-F', '--file', '-s', '--strategy', '-X', '--strategy-option', '--cleanup', '--into-name',
 ])
 
-function mergeBranches(args: string[]): string[] {
+// The other options of `git merge` the gate knows, with any value attached.
+const MERGE_FLAG = new RegExp(
+  // An attached value that starts with an expansion could be empty, and git
+  // would then take the next word for it.
+  '^(?:-[envq]|-S.*|-[mFsX][^$`\\\\\\0].*|--(?:help|abort|continue|quit|ff-only|quiet|verbose|compact-summary|gpg-sign=.*|log=.*' +
+    '|(?:message|file|strategy|strategy-option|cleanup|into-name)=.*' +
+    '|(?:no-)?(?:commit|edit|ff|gpg-sign|log|signoff|stat|summary|squash|verify|progress|autostash' +
+    '|allow-unrelated-histories|rerere-autoupdate|overwrite-ignore|verify-signatures)))$',
+  's',
+)
+
+/**
+ * The branches a `merge` names and the flags it sets, apart from option
+ * values. `unread` is the first argument git could take a branch or a value
+ * from in a way the gate doesn't follow (#385): `-` (the previous branch),
+ * grouped short options (`-qm`), or an unknown or abbreviated option.
+ */
+function readMergeArgs(args: string[]): { branches: string[]; flags: Set<string>; unread?: string } {
   const branches: string[] = []
+  const flags = new Set<string>()
+  let unread: string | undefined
   for (let k = 1; k < args.length; k++) {
     const arg = args[k]!
     if (MERGE_VALUE_OPTIONS.has(arg)) k++
     else if (!arg.startsWith('-')) branches.push(arg)
+    else if (MERGE_FLAG.test(arg) || (arg.startsWith('-m') && /^\s*[^\s$`\\]/.test(unwrap(arg.slice(2))))) {
+      flags.delete(arg) // keep them in the order git last read them
+      flags.add(arg)
+    } else unread ??= arg
   }
-  return branches
+  return { branches, flags, unread }
+}
+
+/** Which of `names` git goes by: the last one given. */
+function lastFlag(flags: Set<string>, ...names: string[]): string | undefined {
+  return [...flags].filter((flag) => names.includes(flag)).at(-1)
 }
 
 /** Git and GitHub lookups the gate makes; injectable for tests. */
@@ -374,10 +402,22 @@ function runStored(args: string[], cwd: string): string {
 const lines = (text: string) => text.split('\n').map((line) => line.trim()).filter(Boolean)
 
 export const defaultReviewRecordGit: ReviewRecordGit = {
-  currentBranch: (dir) => run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], dir),
-  mergeFiles: (dir, branches, head = 'HEAD') => [
-    ...new Set(branches.flatMap((branch) => lines(run('git', ['diff', '--name-only', `${head}...${branch}`], dir)))),
-  ],
+  // Not `rev-parse --abbrev-ref`, which a tag named main or HEAD changes (#385).
+  currentBranch(dir) {
+    try {
+      return run('git', ['symbolic-ref', 'HEAD'], dir).replace(/^refs\/heads\//, '')
+    } catch {
+      return run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], dir) // detached: `HEAD`
+    }
+  },
+  // -z: git quotes a non-ASCII name otherwise. --no-renames lists a moved
+  // file's old path too. The last two override `diff.relative` and
+  // `diff.ignoreSubmodules` (#385).
+  mergeFiles(dir, branches, head = 'HEAD') {
+    const options = ['-z', '--name-only', '--no-renames', '--no-relative', '--ignore-submodules=none']
+    const files = branches.flatMap((branch) => run('git', ['diff', ...options, `${head}...${branch}`], dir).split('\0'))
+    return [...new Set(files.filter(Boolean))]
+  },
   wouldFastForward(dir, branches, head = 'HEAD') {
     if (branches.length !== 1) return false
     try {
@@ -480,6 +520,8 @@ type Merge = {
    *  the branch switched to (`null` when unknown, e.g. `git switch -`) and
    *  the ref to diff from. */
   switched?: Switch
+  /** #385: text in a git merge the shell could turn into another branch. */
+  expands?: string
   /** #227: the whole command is this merge, in the one shape that can be exempt. */
   plainFastForward?: boolean
 }
@@ -510,13 +552,27 @@ function branchSwitch(args: string[]): Switch | undefined {
   return target === '-' ? { branch: null, head: '@{-1}' } : { branch: target, head: target }
 }
 
+/** The directory `git -C <target>` runs in. git follows a symlink before a
+ *  `..`, and `resolve` drops the pair as text (#385). */
+function dashCDir(dir: string, target: string): string {
+  if (isAbsolute(target)) return target
+  const text = resolve(dir, target)
+  if (!target.includes('..')) return text
+  try {
+    const physical = realpathSync.native(`${dir}/${target}`)
+    return physical === realpathSync.native(text) ? text : physical
+  } catch {
+    return text
+  }
+}
+
 /** The `git merge` / `gh pr merge` invocations in a shell command, with the directory each runs in. */
-function findMerges(command: string): Merge[] {
+function findMerges(command: string, quoteAware: boolean): Merge[] {
   const merges: Merge[] = []
   const switched = new Map<string, Switch>()
   const plainFastForward = PLAIN_FAST_FORWARD.test(command)
   let dir = process.cwd()
-  for (const simple of parseShell(command)) {
+  for (const simple of parseShell(command, { quoteAware })) {
     const words = skipPrefixes(simple)
     const name = basename(words[0] ?? '')
     if (name === 'cd' && words[1]) {
@@ -528,9 +584,9 @@ function findMerges(command: string): Merge[] {
       const index = words.indexOf(sub)
       const dashC = words.slice(1, index).indexOf('-C')
       const target = dashC >= 0 ? words[dashC + 2]! : undefined
-      const gitDir = target ? (isAbsolute(target) ? target : resolve(dir, target)) : dir
+      const gitDir = target ? dashCDir(dir, target) : dir
       if (sub === 'merge') {
-        merges.push({ kind: 'git', dir: gitDir, args: words.slice(index), stdin: simple.stdin, switched: switched.get(gitDir), plainFastForward })
+        merges.push({ kind: 'git', dir: gitDir, args: words.slice(index), stdin: simple.stdin, switched: switched.get(gitDir), expands: simple.expands, plainFastForward })
       } else {
         const move = branchSwitch(words.slice(index))
         if (move) switched.set(gitDir, move)
@@ -886,7 +942,7 @@ function defaultRouteMr(
  * `--ff-only` merge to the branch's own remote-tracking upstream passes
  * when its incoming commits carry records (#227; see upstreamFastForward).
  * Not gated:
- * `--squash`, `--no-commit`, `--abort`/`--continue`/`--quit`, `git pull`, and a
+ * `--squash`, `--no-commit --no-ff`, `--abort`/`--continue`/`--quit`, `git pull`, and a
  * merge hidden inside `bash -c` or a script; the CI checker
  * (`probity-review-record`) is the backstop for those and for merges
  * made outside an agent session.
@@ -959,7 +1015,11 @@ export function requireReviewRecord(
   return async function requireReviewRecord(action): Promise<RuleResult> {
     if (action.kind !== 'command' || !/\b(merge|accept)\b/.test(action.command)) return { kind: 'pass' }
     if (HELP_ONLY.test(action.command)) return { kind: 'pass' }
-    for (const merge of findMerges(action.command)) {
+    // Shells disagree on where a `$(…)` ends, so both readings have to pass.
+    const plain = findMerges(action.command, false)
+    const quoteAware = findMerges(action.command, true)
+    const same = JSON.stringify(plain) === JSON.stringify(quoteAware)
+    for (const merge of same ? plain : [...quoteAware, ...plain]) {
       const result =
         merge.kind === 'git' ? judgeGitMerge(merge) : merge.kind === 'gh' ? judgeGhMerge(merge) : judgeGlabMerge(merge)
       if (result) return result
@@ -969,7 +1029,13 @@ export function requireReviewRecord(
 
   function judgeGitMerge(merge: Merge): RuleResult | undefined {
     const { dir, args, switched } = merge
-    if (args.some((arg) => /^--(abort|continue|quit|squash|no-commit)$/.test(arg))) return undefined
+    const { branches, flags, unread } = readMergeArgs(args)
+    // Not a merge that lands, if the gate has read the whole command: another
+    // word could undo the option (`--squash --no-squash`).
+    const literal = !branches.some((name) => /[$`\\]/.test(name)) // `"$X"` could hold an option
+    const readable = unread === undefined && merge.expands === undefined && literal
+    const squash = lastFlag(flags, '--squash', '--no-squash') === '--squash'
+    if (readable && (squash || ['--help', '--abort', '--continue', '--quit'].some((flag) => flags.has(flag)))) return undefined
     let branch: string | undefined
     if (switched) {
       branch = switched.branch ?? undefined // switched to an unknown branch: enforce (fail safe)
@@ -983,12 +1049,25 @@ export function requireReviewRecord(
     if (branch !== undefined && !protectedBranches.includes(branch)) return undefined
     const target = branch ?? 'the current branch'
     const head = switched?.head ?? 'HEAD'
-    const branches = mergeBranches(args)
+    if (unread !== undefined) {
+      return violation(target, [
+        `the gate can't tell which branch \`${unread}\` makes git merge; name each branch in full, and write each option on its own and unabbreviated (\`-q -m "…"\`, not \`-qm "…"\`)`,
+      ])
+    }
+    if (merge.expands !== undefined) {
+      return violation(target, [
+        `the shell can expand \`${merge.expands}\` into words the gate can't see, such as another branch; quote it, or write the value out`,
+      ])
+    }
     const incoming = branches.length > 0 ? branches : [head === 'HEAD' ? '@{upstream}' : `${head}@{upstream}`]
     if (!touchesEnforced(() => git.mergeFiles(dir, incoming, head))) return undefined
-    const noFf = args.includes('--no-ff')
-    if (args.includes('--ff-only') || (!noFf && safeFastForward(dir, incoming, head))) {
-      const upstream = args.includes('--ff-only') ? upstreamFastForward(merge, branch, head) : undefined
+    const ff = lastFlag(flags, '--no-ff', '--ff', '--ff-only')
+    const ffOnly = ff === '--ff-only'
+    // Left to the CI checker, unless it could fast-forward: git then moves the
+    // branch all the same.
+    if (literal && ff === '--no-ff' && lastFlag(flags, '--no-commit', '--commit') === '--no-commit') return undefined
+    if (ffOnly || (ff !== '--no-ff' && safeFastForward(dir, incoming, head))) {
+      const upstream = ffOnly ? upstreamFastForward(merge, branch, head) : undefined
       if (upstream === true) return undefined
       return violation(target, [
         upstream ??
@@ -1073,7 +1152,7 @@ export function requireReviewRecord(
     if (args.some((arg) => arg === '--no-ff' || arg === '--ff')) return undefined
     const { commitFiles } = git
     if (!git.upstreamRef || !git.fullRefName || !git.firstParentCommits || !commitFiles || !git.resolveCommit) return undefined
-    const named = mergeBranches(args)
+    const named = readMergeArgs(args).branches
     if (named.length > 1) return undefined
     let upstream: string
     try {
