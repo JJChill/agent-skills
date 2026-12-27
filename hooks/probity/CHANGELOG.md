@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.85
+
+**A protected branch can fast-forward to its own upstream** ([#227](https://github.com/JJChill/agent-skills/issues/227)). In a consuming project, several sessions share one main checkout that nobody pulls, and it fell hundreds of commits behind `origin/main`.
+
+- **Before:** `requireReviewRecord` denied a fast-forward of `main` to `origin/main` ("a fast-forward merge creates no commit to hold the record"), although every incoming commit had landed upstream through a recorded merge. That left `git pull`, which the gate doesn't see, as the only way to catch up.
+- **Now:** that merge passes when `main` is on the upstream's first-parent line and every incoming first-parent commit that touches `enforceForPaths` is a merge with a valid record. With `requireFindingDispositions` on, the record's dispositions count too. Routed agents and obligations are not checked.
+- **The one accepted shape:** `git -C <dir> merge --ff-only <upstream>`, or `cd <dir> && git merge --ff-only <upstream>`, with the upstream named (`origin/main` or `refs/remotes/origin/main`) and an unquoted absolute path that has no `..`. The directory is required, because the hook can run in another one than the shell. `2>&1` and a pipe into `head` or `tail` may follow. Any other form is denied as before, such as no directory, no branch name, `-`, `@{u}`, another option, or a `git fetch` or `git switch` in the same command. Run those separately.
+- **Known limits, which deny:** a squash-merge project, whose records sit on single-parent commits; and a range holding an enforced-path merge from before the project adopted records or turned dispositions on.
+- **Migration:** none. A custom `ReviewRecordGit` adapter gets the exemption by implementing the optional `upstreamRef`, `fullRefName`, `firstParentCommits`, `commitFiles` and `resolveCommit`. Without them these fast-forwards stay denied.
+
 ## 0.4.84
 
 **The session record stands in for a transcript only in a cloud session** ([#342](https://github.com/JJChill/agent-skills/issues/342)). Since 0.4.78 `probity-claude` reads the plugin's session record when the payload's transcript is missing. The judged agent can write that file, so a made-up green run in it could pass the commit gate.
