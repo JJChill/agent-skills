@@ -138,8 +138,6 @@ export type SimpleCommand = {
   inputFiles: string[]
   /** The pipeline stage writing to this command's stdin, if any. */
   pipedFrom?: SimpleCommand
-  /** The operator before this command (`&&`, `;`, a newline, …), if any. */
-  after?: string
 }
 
 /** The end of the `$(…)` opening at `start`: the index after its `)`. */
@@ -399,13 +397,11 @@ function parse(tokens: Token[]): SimpleCommand[] {
   const commands: SimpleCommand[] = []
   const empty = (): SimpleCommand => ({ words: [], redirects: [], stdin: [], expandingStdin: [], substitutions: [], inputFiles: [] })
   let current = empty()
-  const flush = (separator?: string) => {
+  const flush = (pipe: boolean) => {
     const done = current.words.length || current.redirects.length || current.stdin.length ? current : undefined
     if (done) commands.push(done)
-    const after = done ? separator : current.after ?? separator
     current = empty()
-    if (after !== undefined) current.after = after
-    if ((separator === '|' || separator === '|&') && done) current.pipedFrom = done
+    if (pipe && done) current.pipedFrom = done
   }
   for (let t = 0; t < tokens.length; t++) {
     const token = tokens[t]!
@@ -415,14 +411,12 @@ function parse(tokens: Token[]): SimpleCommand[] {
       continue
     }
     if (SEPARATORS.has(token.text)) {
-      flush(token.text)
+      flush(token.text === '|' || token.text === '|&')
       continue
     }
     const next = tokens[t + 1]
     if (next?.kind !== 'word') continue
     t++
-    // A redirect target is expanded like a word, a heredoc delimiter never.
-    if (token.text !== '<<' && token.text !== '<<-') current.substitutions.push(...next.substitutions)
     if (token.text === '<<' || token.text === '<<-') {
       current.stdin.push(next.heredoc?.body ?? '')
       if (next.heredoc?.expands) current.expandingStdin.push(next.heredoc.body)
@@ -434,7 +428,7 @@ function parse(tokens: Token[]): SimpleCommand[] {
       if (!/^(?:\d+|-)$/.test(next.text)) current.redirects.push({ op: '&>', target: next.text })
     } else if (WRITE_REDIRECTS.has(token.text)) current.redirects.push({ op: token.text, target: next.text })
   }
-  flush()
+  flush(false)
   return commands
 }
 

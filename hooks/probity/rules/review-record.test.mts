@@ -1033,21 +1033,46 @@ test('should let a protected branch fast-forward to its own upstream when the in
   const { verdict } = await behindUpstream()
   assert.equal(await verdict('git merge --ff-only origin/main'), 'pass')
   assert.equal(await verdict('git merge --ff-only refs/remotes/origin/main'), 'pass')
-  assert.equal(await verdict("git merge --ff-only '@{upstream}'"), 'pass')
-  assert.equal(await verdict("git merge --ff-only '@{u}'"), 'pass')
-  assert.equal(await verdict("git merge --ff-only 'main@{u}'"), 'pass')
-  assert.equal(await verdict('git merge --ff-only'), 'pass')
+  assert.equal(await verdict('git merge --ff-only origin/main 2>&1 | tail -3'), 'pass')
 })
 
-test('should let the fast-forward through git -C, after a switch, and in a worktree (#227)', async () => {
-  const { dir, git, root, rule, verdict } = await behindUpstream()
+test('should let the fast-forward through git -C and in a worktree (#227)', async () => {
+  const { dir, git, root, rule } = await behindUpstream()
   assert.equal((await rule(action(`git -C ${dir} merge --ff-only origin/main`))).kind, 'pass')
   git('switch', '-q', 'feature')
-  assert.equal(await verdict('git switch main && git merge --ff-only origin/main'), 'pass')
-  assert.equal(await verdict("git switch main && git merge --ff-only '@{u}'"), 'pass')
   const wt = join(root, 'wt')
   git('worktree', 'add', '-q', wt, 'main')
   assert.equal((await rule(action(`cd ${wt} && git merge --ff-only origin/main`))).kind, 'pass')
+})
+
+test('should deny the fast-forward in any shape but the plain one, which could merge something else (#229 review)', async () => {
+  const { dir, rule, verdict } = await behindUpstream()
+  for (const command of [
+    // git or the shell reads a branch here that the parsed words don't show.
+    'git merge --ff-only -',
+    'git merge --ff-only -m {x,feature}',
+    'git merge --ff-only -m *',
+    'git merge --ff-only -m $UNSET -m feature',
+    'git merge --ff-only -qm -m feature',
+    'git merge --ff-only --mess -m feature',
+    'git merge --ff-only <1-2>',
+    'git merge --ff-only 12>log',
+    'git merge --ff-only >&-feature',
+    'git merge --ff-only -q${IFS}feature',
+    // These name the upstream, but only by way of config or a switch.
+    'git merge --ff-only',
+    "git merge --ff-only '@{u}'",
+    "git merge --ff-only 'main@{u}'",
+    'git switch main && git merge --ff-only origin/main',
+    'git switch main && git merge --ff-only -',
+    'git merge --ff-only origin/main feature',
+    'git merge --ff-only origin/main\ngit merge --ff-only feature',
+  ]) {
+    assert.equal(await verdict(command), 'violation', command)
+  }
+  // A path git and the gate could resolve differently.
+  assert.equal((await rule(action(`git -C ${dir}/src/.. merge --ff-only origin/main`))).kind, 'violation')
+  assert.equal((await rule(action(`env cd ${dir} && git merge --ff-only origin/main`))).kind, 'violation')
 })
 
 test("should still deny --ff-only of anything other than the branch's own remote-tracking upstream (#227)", async () => {
@@ -1079,11 +1104,11 @@ test('should deny the fast-forward after more than one switch, which could creat
   git('push', '-q', 'origin', 'feature:refs/heads/origin/main')
   git('fetch', '-q', 'origin')
   assert.equal(await verdict('git switch origin/main && git switch main && git merge --ff-only origin/main'), 'violation')
-  assert.equal(await verdict('git switch main && git merge --ff-only origin/main'), 'pass')
+  assert.equal(await verdict('git merge --ff-only origin/main'), 'pass')
   // Made in an earlier call, the shadowing branch is what origin/main names.
   git('branch', 'origin/main', 'feature')
   assert.equal(await verdict('git merge --ff-only origin/main'), 'violation')
-  assert.equal(await verdict("git merge --ff-only '@{u}'"), 'pass')
+  assert.equal(await verdict('git merge --ff-only refs/remotes/origin/main'), 'pass')
 })
 
 test('should deny the fast-forward when a command substitution hides in the merge argument (#227)', async () => {
@@ -1106,8 +1131,6 @@ test('should deny the fast-forward when a substitution anywhere in the merge can
   assert.equal(await verdict(`git merge --ff-only origin/main <\`${move}\`/dev/null`), 'violation')
   assert.equal(await verdict(`git merge --ff-only origin/main 0<"$(${move})/dev/null"`), 'violation')
   assert.equal(await verdict('cd /tmp && (cd /) && git merge --ff-only origin/main'), 'violation')
-  assert.equal(await verdict(`git merge --ff-only origin/main > /dev/null`), 'pass')
-  assert.equal(await verdict(`git merge --ff-only origin/main < /dev/null`), 'pass')
 })
 
 test('should deny the fast-forward when a step before it may fail and leave the merge running elsewhere (#229 review)', async () => {
@@ -1116,7 +1139,6 @@ test('should deny the fast-forward when a step before it may fail and leave the 
   assert.equal(await verdict('git switch main; git merge --ff-only origin/main'), 'violation')
   assert.equal(await verdict('git switch main || git merge --ff-only origin/main'), 'violation')
   assert.equal(await verdict('git switch main\ngit merge --ff-only origin/main'), 'violation')
-  assert.equal(await verdict('git switch main && git merge --ff-only origin/main'), 'pass')
 })
 
 test('should deny the fast-forward when an incoming commit on the upstream carries no record (#227)', async () => {
@@ -1157,6 +1179,73 @@ test('should name running git fetch on its own when a fetch shares the command (
 
 // Review of #229: bypasses of the upstream exemption.
 
+/** Pushes a plain, unrecorded commit of `file` to origin/main, on top of its recorded merge. */
+function pushUnreviewed({ dir, git }: { dir: string; git: (...args: string[]) => string }, file: string, message: string) {
+  git('switch', '-q', '-C', 'unreviewed', 'origin/main')
+  mkdirSync(join(dir, 'src'), { recursive: true })
+  writeFileSync(join(dir, file), 'unreviewed\n')
+  git('add', '.')
+  git('commit', '-q', '-m', message)
+  git('push', '-q', 'origin', 'unreviewed:main')
+  git('switch', '-q', 'main')
+}
+
+test('should see an unreviewed upstream commit whose message or file name could disguise it (#229 review)', async () => {
+  for (const [file, message] of [
+    ['src/evil.kt', 'sneaky \x1f'],
+    ['src/evil.kt', 'x\x1e\x1f\x1f\x1f'],
+    ['src/évil.kt', 'accented name'],
+  ] as const) {
+    const repo = await behindUpstream()
+    pushUnreviewed(repo, file, message)
+    assert.equal(await repo.verdict('git merge --ff-only origin/main'), 'violation', JSON.stringify([file, message]))
+  }
+})
+
+test('should read the upstream commits themselves, not what git replace shows in their place (#229 review)', async () => {
+  const repo = await behindUpstream()
+  const recorded = repo.git('rev-parse', 'origin/main')
+  pushUnreviewed(repo, 'src/evil.kt', 'unreviewed')
+  repo.git('replace', repo.git('rev-parse', 'origin/main'), recorded)
+  assert.equal(await repo.verdict('git merge --ff-only origin/main'), 'violation')
+})
+
+test('should let the fast-forward through only when it names its directory: the hook may run in another one than the shell (#229 review)', async (t) => {
+  const { dir, rule } = await behindUpstream()
+  const before = process.cwd()
+  t.after(() => process.chdir(before))
+  process.chdir(dir)
+  const result = await rule(action('git merge --ff-only origin/main'))
+  assert.equal(result.kind, 'violation')
+  assert.match(result.reason ?? '', /git -C \S+ merge --ff-only origin\/main/)
+})
+
+test('should list an upstream commit that a grafts file hides (#229 review)', async () => {
+  const repo = await behindUpstream()
+  const { dir, git } = repo
+  const base = git('rev-parse', 'main')
+  pushUnreviewed(repo, 'src/evil.kt', 'unreviewed')
+  // A recorded merge on top of the unreviewed commit, grafted onto main itself.
+  git('fetch', '-q', 'origin')
+  const [tree, evil] = ['origin/main^{tree}', 'origin/main'].map((rev) => git('rev-parse', rev))
+  const top = git('commit-tree', tree!, '-p', evil!, '-p', git('rev-parse', 'feature'), '-m', REVIEWED)
+  git('update-ref', 'refs/remotes/origin/main', top)
+  mkdirSync(join(dir, '.git/info'), { recursive: true })
+  writeFileSync(join(dir, '.git/info/grafts'), `${top} ${base} ${git('rev-parse', 'feature')}\n`)
+  assert.equal(await repo.verdict('git merge --ff-only origin/main'), 'violation')
+})
+
+test('should hold the upstream merges to requireFindingDispositions (#229 review)', async () => {
+  const { dir, git } = await behindUpstream()
+  const rule = requireReviewRecord({ record: { enforceForPaths: /^src\//, requireFindingDispositions: 'unfixed' } })
+  const command = action(`cd ${dir} && git merge --ff-only origin/main`)
+  assert.equal((await rule(command)).kind, 'pass')
+  const unfixed = 'Merge feature\n\nReviewed-by-agent: code-reviewer (ran, 2 findings, 0 fixed)'
+  const [tree, first, second] = ['^{tree}', '^1', '^2'].map((part) => git('rev-parse', `origin/main${part}`))
+  git('update-ref', 'refs/remotes/origin/main', git('commit-tree', tree!, '-p', first!, '-p', second!, '-m', unfixed))
+  assert.equal((await rule(command)).kind, 'violation')
+})
+
 test("should resolve a branch-prefixed @{u} through git, not by its name: MAIN@{u} is another branch's upstream (#227)", async () => {
   const { dir, git, verdict } = await behindUpstream()
   // Earlier calls: an unrecorded src commit on a remote branch, and config
@@ -1171,7 +1260,6 @@ test("should resolve a branch-prefixed @{u} through git, not by its name: MAIN@{
   git('config', 'branch.MAIN.remote', 'origin')
   git('config', 'branch.MAIN.merge', 'refs/heads/evil')
   assert.equal(await verdict("git merge --ff-only 'MAIN@{u}'"), 'violation')
-  assert.equal(await verdict("git merge --ff-only 'main@{u}'"), 'pass')
 })
 
 test("should deny an upstream whose first-parent chain doesn't reach HEAD, which could reinstate unreviewed work (#227)", async () => {
