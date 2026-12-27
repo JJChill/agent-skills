@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.92
+
+**The scenario-fidelity judge sees the Background, and its refusals say how to change a scenario and its test together.**
+
+- **Background** ([#373](https://github.com/JJChill/agent-skills/issues/373)): a test that set up what its feature's `Background:` states could be refused for a precondition the scenario doesn't state, because the judge saw only the scenario's own steps. It now sees the feature's Background and the scenario's own `Rule:` Background. A Background step the test leaves out is not reported.
+- **Changing both sides** ([#347](https://github.com/JJChill/agent-skills/issues/347), [#374](https://github.com/JJChill/agent-skills/issues/374)): when a value or outcome changes in both files, either order of edits is refused. Marking the scenario wip already allowed it, but only the docs said so. In the presets, a refusal now names the route: mark the scenario wip and change its text, change the test, then remove the marker before you commit, which judges the pair again.
+
 ## 0.4.91
 
 **A marked mutation probe skips the architecture judges too** ([#395](https://github.com/JJChill/agent-skills/issues/395)). A write marked `// probity: mutation-probe` skipped only the TDD gate, so a break that put a domain rule in an adapter was refused, although that is often the break that proves the test. In the Kotlin, KMP and Swift presets:

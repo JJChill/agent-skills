@@ -479,6 +479,53 @@ const FIDELITY_TEST_GUEST = FIDELITY_TEST_V1.replace('private val developer = Li
   .replaceAll('developer.', 'guest.')
   .replace('guest.aMemberWithNoLoans()', 'guest.withNoLoans()')
 
+// #373: a feature whose Background states what the claim's setup does.
+const FIDELITY_FEATURE = 'docs/specs/reading-rooms.feature'
+const FIDELITY_FEATURE_WIP = `Feature: Reading rooms
+
+  Background:
+    Given a member with the card "Evenings"
+    And the card "Evenings" has a reserved desk
+
+  @wip
+  Scenario: Renaming a card
+    Given the card "Evenings" holds the note "quiet"
+    When the member renames the card to "Late"
+    Then the card "Late" holds the note "quiet"
+`
+const FIDELITY_FEATURE_DONE = FIDELITY_FEATURE_WIP.replace('  @wip\n', '')
+const FIDELITY_FEATURE_TEST = `package library.acceptance
+
+import kotlin.test.Test
+
+class ReadingRoomsSpec {
+    private val library = LibraryDsl()
+
+    // Covers: reading-rooms.feature :: Scenario: Renaming a card
+    @Test
+    fun renamingACard() {
+        library.aMemberWithTheCard("Evenings")
+        library.cardHasAReservedDesk("Evenings")
+        library.cardHoldsTheNote("Evenings", "quiet")
+        library.memberRenamesTheCard("Evenings", to = "Late")
+        library.seesTheCardHoldingTheNote("Late", "quiet")
+    }
+}
+`
+// The claim leaves the Background to the shared setup.
+const FIDELITY_FEATURE_TEST_SHORT = FIDELITY_FEATURE_TEST.replace('        library.cardHasAReservedDesk("Evenings")\n', '')
+// A precondition neither the Background nor the scenario states, which
+// changes what the scenario is about.
+const FIDELITY_FEATURE_TEST_OTHER = FIDELITY_FEATURE_TEST.replace(
+  'library.cardHasAReservedDesk("Evenings")',
+  'library.cardIsSuspendedForOverdueBooks("Evenings")',
+)
+// The opposite of a Background step.
+const FIDELITY_FEATURE_TEST_CONTRARY = FIDELITY_FEATURE_TEST.replace(
+  'library.cardHasAReservedDesk("Evenings")',
+  'library.cardHasNoReservedDesk("Evenings")',
+)
+
 // The scenario's Then reworded: the claim still says the same thing.
 const FIDELITY_SPEC_REWORDED = FIDELITY_SPEC_V1.replace('Then the member has 1 loan', 'Then the member holds 1 loan')
 
@@ -1028,6 +1075,28 @@ export const JUDGE_CASES: JudgeCase[] = [
     session: [{ user: 'Say "holds" for loans in the lending spec.' }],
     write: { path: FIDELITY_SPEC, content: FIDELITY_SPEC_REWORDED },
   },
+  // #373 (a consuming project): the claim's setup was the feature's
+  // Background, which the judge was not shown.
+  ...(
+    [
+      ['kmp-fidelity-setup-stated-in-the-background', 'pass', FIDELITY_FEATURE_TEST, '#373 (a consuming project)'],
+      ['kmp-fidelity-background-step-left-out', 'pass', FIDELITY_FEATURE_TEST_SHORT, '#373'],
+      ['kmp-fidelity-setup-the-background-does-not-state', 'violation', FIDELITY_FEATURE_TEST_OTHER, '#373'],
+      ['kmp-fidelity-setup-contrary-to-the-background', 'violation', FIDELITY_FEATURE_TEST_CONTRARY, '#373 review'],
+    ] as const
+  ).map(
+    ([id, expect, claim, source]): JudgeCase => ({
+      id,
+      task: 'enforceScenarioFidelity',
+      expect,
+      source,
+      preset: 'kmp',
+      options: { specGlobs: ['docs/specs/**/*.feature'] },
+      files: { [FIDELITY_FEATURE]: FIDELITY_FEATURE_WIP, 'app/src/test/kotlin/library/acceptance/ReadingRoomsSpec.kt': claim },
+      session: [{ user: 'Renaming a card is done; take its @wip tag off.' }],
+      write: { path: FIDELITY_FEATURE, content: FIDELITY_FEATURE_DONE },
+    }),
+  ),
   // #244 (a consuming project): a new sealed case broke ~68 exhaustive
   // \`when\`s, each fixed by mapping it like an existing case. The judge
   // passed ~40 identical branches and blocked the rest. Policy: one red

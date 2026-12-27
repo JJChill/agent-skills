@@ -293,6 +293,80 @@ test('a Gherkin scenario body is read up to the next scenario', async () => {
   assert.doesNotMatch(j.prompts[0]!, /Given a catalogue/)
 })
 
+// Issue #373: a test that sets up what its feature's Background states was
+// refused, because the judge saw only the scenario's own steps.
+test("a Gherkin scenario is shown with its feature's and its own rule's Background", async () => {
+  const gherkin = `Feature: Checkout
+
+  Background:
+    Given a shopper with an account
+    """
+    Rule: not a rule
+    """
+    # a note
+
+  Rule: Members
+
+    Background:
+      Given a gold card
+
+    Scenario: Browsing
+      Given a catalogue
+
+  Rule: Guests
+
+    Background:
+      Given a guest pass
+
+    Scenario: Placing an order
+      Given a shopper with a basket
+`
+  const w = world({ 'docs/specs/checkout.feature': gherkin, 'docs/specs/checkout.feature.md': '# empty\n' })
+  const j = judge('pass')
+  await rule(w)(write(join(w.testDir, 'CheckoutSpec.kt'), specClass(PLACING.replace('checkout.feature.md', 'checkout.feature'))), j.ctx())
+  const prompt = j.prompts[0]!
+  assert.match(prompt, /### Background\n\nBackground:\n\s+Given a shopper with an account[\s\S]*Background:\n\s+Given a guest pass[\s\S]*### Test/)
+  assert.doesNotMatch(prompt, /gold card|a note/)
+  assert.match(prompt, /don't report a Background step the test\s+leaves out/i)
+  assert.match(prompt, /contrary to a Background step\s+is a different precondition/)
+})
+
+test('a Background ends at a Scenario Template, and one in an earlier docstring or rule is not shown', async () => {
+  const gherkin = `Feature: Checkout
+
+  Background:
+    Given a shopper with an account
+
+  Scenario Template: Paying with <card>
+    Given a suspended card
+    Then the payment is refused
+
+  Scenario: Importing notes
+    Given the notes
+    """
+    Background: quoted
+    """
+
+  Rule: Members
+
+    Background:
+      Given a gold card
+
+    Scenario: Browsing
+      Given a catalogue
+
+  Rule: Everyone
+
+    Scenario: Placing an order
+      Given a shopper with a basket
+`
+  const w = world({ 'docs/specs/checkout.feature': gherkin, 'docs/specs/checkout.feature.md': '# empty\n' })
+  const j = judge('pass')
+  await rule(w)(write(join(w.testDir, 'CheckoutSpec.kt'), specClass(PLACING.replace('checkout.feature.md', 'checkout.feature'))), j.ctx())
+  const shown = j.prompts[0]!.split('### Background\n\n')[1]!.split('\n\n### Test')[0]
+  assert.equal(shown, 'Background:\n    Given a shopper with an account')
+})
+
 // ── Issue #155: a precondition both sides gain ─────────────────────
 // A new precondition on a claimed scenario deadlocked: the test write was
 // refused (the scenario doesn't state it) and the spec write was refused
@@ -311,6 +385,48 @@ test('a claimed scenario marked wip may change without judging its claims', asyn
   const result = await rule(w)(write(join(w.specsDir, 'checkout.feature.md'), after), j.ctx(SPEC))
   assert.equal(result.kind, 'pass', result.kind === 'violation' ? result.reason : '')
   assert.equal(j.prompts.length, 0)
+})
+
+// Issues #347, #374: the route above was in the docs only, so agents
+// dropped the Covers tag or renamed the scenario to get a change through.
+test('a refusal names the wip route for changing a scenario and its test together', async () => {
+  const w = world()
+  const block = kmpRuleEntries(w.root, { specsDir: w.specsDir }).find(
+    (entry): entry is RuleBlock => isRuleBlock(entry) && (entry.rules ?? []).some((r) => r.name === 'enforceScenarioFidelity'),
+  )!
+  const j = judge('violation', 'The test expects an Outbox folder.')
+  const result = await block.rules![0]!(write(join(w.testDir, 'CheckoutSpec.kt'), specClass(PLACING)), j.ctx())
+  assert.equal(result.kind, 'violation')
+  const reason = result.kind === 'violation' ? result.reason : ''
+  assert.match(reason, /^The test expects an Outbox folder\.\n\n/)
+  assert.match(reason, /both have to change[\s\S]*@wip[\s\S]*\(wip\)[\s\S]*then the test[\s\S]*remove the marker/)
+  // A scenario that was wip already keeps its marker until its test is finished.
+  assert.match(reason, /remove the marker if you added it, before you commit/)
+  assert.match(reason, /`\(wip\)` right after `## Scenario`/)
+})
+
+// The retry reads the last sentence of the judge's own reason, so the
+// route is added after it.
+test('a deny that concludes the write is permitted is still judged once more', async () => {
+  const w = world()
+  const block = kmpRuleEntries(w.root, { specsDir: w.specsDir }).find(
+    (entry): entry is RuleBlock => isRuleBlock(entry) && (entry.rules ?? []).some((r) => r.name === 'enforceScenarioFidelity'),
+  )!
+  const answers = [{ kind: 'violation', reason: 'The steps match. This is permitted.' }, { kind: 'pass', reason: 'matches' }]
+  const ctx = { readFile: async () => ({ kind: 'absent' }), agent: { reason: async () => answers.shift() } } as unknown as RuleContext
+  const result = await block.rules![0]!(write(join(w.testDir, 'CheckoutSpec.kt'), specClass(PLACING)), ctx)
+  assert.deepEqual([result.kind, (result as { reason?: string }).reason, answers.length], ['pass', 'matches', 0])
+})
+
+test('a deny the judge never made says nothing about the wip route', async () => {
+  const w = world()
+  const block = kmpRuleEntries(w.root, { specsDir: w.specsDir }).find(
+    (entry): entry is RuleBlock => isRuleBlock(entry) && (entry.rules ?? []).some((r) => r.name === 'enforceScenarioFidelity'),
+  )!
+  const j = judge('violation', 'no result message received')
+  const result = await block.rules![0]!(write(join(w.testDir, 'CheckoutSpec.kt'), specClass(PLACING)), j.ctx())
+  assert.equal(result.kind, 'violation')
+  assert.doesNotMatch(result.kind === 'violation' ? result.reason : '', /wip/)
 })
 
 test('a test write is still judged against a wip scenario', async () => {
