@@ -30,6 +30,17 @@ kiro-cli 3.x (V3 engine, #176) persists one event per line at
     {"id","timestamp","payload":{"type":"tool_call","toolCallId","toolName","args"}}
     {"id","timestamp","payload":{"type":"tool_result","toolCallId","content":<str>,"success"}}
 
+A shell call that outlasts Kiro's foreground limit goes on as a background
+job (#344, #371, #375). Its tool_result is then only a note, and the output
+comes in a later event:
+
+    {"payload":{"type":"session_metadata","key":"job","value":{"event":"ended",
+        "jobId":<the call's toolCallId>,"status","details":{"exitCode","signal"},"result"}}}
+
+It is emitted as a second result for that call. Probity keeps the last result
+of a call, at the place in the history where the call was made, so a green
+run doesn't cover edits made while it ran.
+
 A V3 shell result is the output then "\n\nExit Code: N"; it is rewritten
 as 2.x's {exit_status, stdout, stderr} envelope, so the green gate's Kiro
 exit-status check reads both versions alike.
@@ -106,7 +117,7 @@ def _map_tool(name, tool_input):
     Probity as an inert `other` action (no rule matches it).
     """
     tool_input = tool_input if isinstance(tool_input, dict) else {}
-    if name in ("shell", "execute_bash", "execute_cmd", "execute_pwsh", "run_command"):
+    if name in SHELL_TOOLS:
         return "Bash", {"command": tool_input.get("command", "")}
     if name in ("control_bash_process", "control_pwsh_process", "control_process") and tool_input.get("action") == "start":
         return "Bash", {"command": tool_input.get("command", "")}
@@ -141,6 +152,29 @@ def _map_tool(name, tool_input):
     return name or "Unknown", tool_input
 
 
+SHELL_TOOLS = ("shell", "execute_bash", "execute_cmd", "execute_pwsh", "run_command")
+
+
+def _envelope(code, stdout):
+    # Not escaped: the marker rule looks for a test's name as it is written.
+    return json.dumps({"exit_status": f"exit status: {code}", "stdout": stdout, "stderr": ""}, ensure_ascii=False)
+
+
+def _job_result(job):
+    """The output of an ended background job. Zero counts only when Kiro
+    reports it as the exit code of a job that completed with no signal."""
+    details = job.get("details")
+    details = details if isinstance(details, dict) else {}
+    code = details.get("exitCode")
+    if type(code) is not int:
+        code = 1
+    if code == 0 and (job.get("status") != "completed" or details.get("signal") is not None):
+        code = 1
+    result = job.get("result")
+    result = result if isinstance(result, str) else ""
+    return _envelope(code, result[len("Output:\n"):] if result.startswith("Output:\n") else result)
+
+
 def _v3_shell_result(content, success):
     match = V3_SHELL_RESULT.match(content)
     if not match:
@@ -151,7 +185,7 @@ def _v3_shell_result(content, success):
     # when Kiro also marked the call successful.
     if code == "0" and success is not True:
         code = "1"
-    return json.dumps({"exit_status": "exit status: " + code, "stdout": match.group(1), "stderr": ""})
+    return _envelope(code, match.group(1))
 
 
 def transduce_v3(payload, emit, state):
@@ -171,10 +205,15 @@ def transduce_v3(payload, emit, state):
     elif kind == "tool_result":
         content = payload.get("content")
         content = content if isinstance(content, str) else _text_blocks(content)
-        if state.get(payload.get("toolCallId", "")) in ("execute_bash", "execute_pwsh", "run_command", "shell"):
+        if state.get(payload.get("toolCallId", "")) in SHELL_TOOLS:
             content = _v3_shell_result(content, payload.get("success"))
         emit({"type": "user", "message": {"content": [{
             "type": "tool_result", "tool_use_id": payload.get("toolCallId", ""), "content": content}]}})
+    elif kind == "session_metadata" and payload.get("key") == "job":
+        job = payload.get("value")
+        if isinstance(job, dict) and job.get("event") == "ended" and state.get(job.get("jobId")) in SHELL_TOOLS:
+            emit({"type": "user", "message": {"content": [{
+                "type": "tool_result", "tool_use_id": job["jobId"], "content": _job_result(job)}]}})
     # Other 3.x events (session_start, turn_start, usage_summary, ...) carry no history.
 
 

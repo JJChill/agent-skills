@@ -129,6 +129,57 @@ check("a result Kiro didn't mark successful is never read as exit 0", unsure["ex
 check("delete_file becomes an rm in history", emitted[2]["message"]["content"][0]["input"] == {"command": "rm -- '/r/ATest.kt'"})
 check("a started background process becomes Bash in history", emitted[3]["message"]["content"][0]["input"] == {"command": "./gradlew test"})
 
+# --- Jobs Kiro moved to the background, issues #344, #371 and #375 --------
+# The call's own result is only a "Still running" note. The output arrives in
+# a session_metadata event whose jobId is the call's id.
+STUB = "Still running after 60s, so it moved to the background as job {}. You will be told when it ends."
+
+
+def job(job_id, details, result="Output:\n\n60 tests completed, 1 failed\nBUILD FAILED in 1m 9s", **value):
+    return v3({"type": "session_metadata", "key": "job", "value": {
+        "event": "ended", "jobId": job_id, "status": "completed", "details": details, "result": result, **value}})
+
+
+def results_of(*lines):
+    """tool_use_id -> the last result emitted for it, the one Probity reads."""
+    out, state = [], {}
+    for line in lines:
+        transducer.transduce_line(line, out.append, state)
+    blocks = [e["message"]["content"][0] for e in out]
+    return {b["tool_use_id"]: b["content"] for b in blocks if b["type"] == "tool_result"}
+
+
+def moved(call, tool="execute_bash"):
+    return [
+        v3({"type": "tool_call", "toolCallId": call, "toolName": tool, "args": {"command": "./gradlew check | tail -12"}}),
+        v3({"type": "session_metadata", "key": "job", "value": {"event": "started", "jobId": call, "toolName": tool}}),
+        v3({"type": "tool_result", "toolCallId": call, "content": STUB.format(call), "success": True}),
+    ]
+
+
+check("a job still running has no result but Kiro's note", results_of(*moved("j1"))["j1"].startswith("Still running"))
+ended = json.loads(results_of(*moved("j1"), job("j1", {"kind": "shell", "exitCode": 0, "signal": None}))["j1"])
+check("a job that ended replaces its call's result, in the exit-status envelope",
+      ended["exit_status"] == "exit status: 0" and "BUILD FAILED" in ended["stdout"] and not ended["stdout"].startswith("Output:"))
+for name, details, value in [
+    ("a non-zero exit", {"exitCode": 1, "signal": None}, {}),
+    ("a signal", {"exitCode": 0, "signal": "SIGTERM"}, {}),
+    ("no exit code", {}, {}),
+    ("a boolean exit code", {"exitCode": False}, {}),
+    ("a status other than completed", {"exitCode": 0, "signal": None}, {"status": "cancelled"}),
+]:
+    got = json.loads(results_of(*moved("j1"), job("j1", details, "Output:\nBUILD SUCCESSFUL", **value))["j1"])
+    check(f"a job with {name} is never read as exit 0", got["exit_status"] != "exit status: 0")
+check("a job moved from execute_cmd is read too",
+      "BUILD FAILED" in results_of(*moved("j3", "execute_cmd"), job("j3", {"exitCode": 1}))["j3"])
+check("a test name outside ASCII is kept as written",
+      "größe — ok" in results_of(*moved("j4"), job("j4", {"exitCode": 1}, "größe — ok FAILED"))["j4"])
+check("a job for a call this session never made adds nothing", results_of(job("j9", {"exitCode": 0})) == {})
+check("a job for a call that ran no command adds nothing",
+      results_of(*moved("j2", "web_fetch"), job("j2", {"exitCode": 0}))["j2"].startswith("Still running"))
+quoted = v3({"type": "user", "content": '<notification jobId="j1" exitCode="0"><result>BUILD SUCCESSFUL</result></notification>'})
+check("a notification in a prompt is not taken for the job's result", results_of(*moved("j1"), quoted)["j1"].startswith("Still running"))
+
 if failures:
     print(f"\n{len(failures)} check(s) failed")
     raise SystemExit(1)

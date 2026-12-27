@@ -372,30 +372,83 @@ export const CHARACTERIZATION_MARKER = /probity:\s*characterization\b/
 // proof looks for that test, not its first word.
 const FUNCTION_NAME = /(?:func|fun)\s+(?:`([^`]+)`|([A-Za-z_]\w*))/
 
-/** Test names whose characterization markers this write removes,
- *  paired with `null` when a marker can't be tied to a function. */
+/** What may stand between a marker and its function: space, comments, a
+ *  Swift `#if` line, a modifier before an annotation, and an annotation's
+ *  name (its arguments are skipped by {@link argumentsEnd}). */
+const BEFORE_FUNCTION = /^(?:\s+|\/\/.*|\/\*[\s\S]*?\*\/|#if\b.*|[a-z]+\s+(?=@)|@[\w.:]+)/
+/** A function's modifiers, then its keyword and name. */
+const DECLARATION = new RegExp(`^(?:[a-z]+(?:\\([a-z]+\\))?\\s+)*?${FUNCTION_NAME.source}`)
+
+/** The end of the parenthesized arguments `text` starts with. A bracket in a string or comment doesn't count. */
+function argumentsEnd(text: string): number {
+  // A string's closing quote is optional, or an unclosed one is read again from each quote in it.
+  const tokens = /"""[\s\S]*?"""+|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])'|\/\/.*|\/\*[\s\S]*?\*\/|[()]/g
+  let depth = 0
+  for (const { 0: token, index } of text.matchAll(tokens)) {
+    if (token === '(') depth++
+    else if (token === ')' && --depth === 0) return index + 1
+  }
+  return text.length
+}
+
+/** The function declared next in `text`, when only comments and annotations come before it. */
+function nextFunction(text: string): string | null {
+  let rest = text
+  for (let skip = rest.match(BEFORE_FUNCTION); skip; skip = rest.match(BEFORE_FUNCTION)) {
+    rest = rest.slice(skip[0].length)
+    if (skip[0].startsWith('@') && rest.startsWith('(')) rest = rest.slice(argumentsEnd(rest))
+  }
+  const match = rest.match(DECLARATION)
+  return match ? (match[1] ?? match[2])! : null
+}
+
+/** The test each characterization marker declares: the function on its
+ *  line, or the one that only comments and annotations separate it from.
+ *  `null` when there is none, as for a marker inside a test's body. */
+function markedTests(content: string): (string | null)[] {
+  return [...content.matchAll(new RegExp(CHARACTERIZATION_MARKER, 'g'))].map(({ 0: marker, index }) => {
+    const line = content.slice(content.lastIndexOf('\n', index) + 1, index)
+    const onLine = line.match(FUNCTION_NAME)
+    if (onLine) return (onLine[1] ?? onLine[2])!
+    const inBlock = !line.includes('//') && content.lastIndexOf('/*', index) > content.lastIndexOf('*/', index)
+    const close = inBlock ? '*/' : '\n'
+    const end = content.indexOf(close, index + marker.length)
+    return end < 0 ? null : nextFunction(content.slice(end + close.length))
+  })
+}
+
+const untied = (found: (string | null)[]) => found.filter((name) => name === null).length
+
+const functionNames = (content: string) =>
+  [...content.matchAll(new RegExp(FUNCTION_NAME, 'g'))].map((match) => (match[1] ?? match[2])!)
+
+/** For each marker that declares no test, the function it sits in: the
+ *  last one before it, or the first in the file when none is. */
+function strayMarkerFunctions(content: string): (string | undefined)[] {
+  const tests = markedTests(content)
+  return [...content.matchAll(new RegExp(CHARACTERIZATION_MARKER, 'g'))]
+    .filter((_, marker) => tests[marker] === null)
+    .map(({ index }) => functionNames(content.slice(0, index)).at(-1) ?? functionNames(content)[0])
+}
+
+/** Test names whose characterization markers this write removes, and a
+ *  `null` when it removes one that can't be tied to a function. Such a
+ *  marker is still there when the write keeps it, or moves it to a test
+ *  that was in the file without one (#386). One whose own test is marked
+ *  as well is spare: that test's marker still asks for the proof. */
 function removedMarkerTests(
   before: string,
   after: string,
 ): (string | null)[] {
-  const names = (content: string): (string | null)[] => {
-    const lines = content.split('\n')
-    const found: (string | null)[] = []
-    lines.forEach((line, index) => {
-      if (!CHARACTERIZATION_MARKER.test(line)) return
-      for (let scan = index; scan < Math.min(index + 6, lines.length); scan++) {
-        const match = lines[scan]!.match(FUNCTION_NAME)
-        if (match) {
-          found.push((match[1] ?? match[2])!)
-          return
-        }
-      }
-      found.push(null)
-    })
-    return found
-  }
-  const remaining = new Set(names(after).filter(Boolean))
-  return names(before).filter((name) => name === null || !remaining.has(name))
+  const [was, is] = [markedTests(before), markedTests(after)]
+  const functions = functionNames(before)
+  const moved = is.filter((name) => name !== null && !was.includes(name) && functions.includes(name)).length
+  const kept = strayMarkerFunctions(after)
+  const spare = strayMarkerFunctions(before).filter(
+    (name) => name !== undefined && was.includes(name) && !kept.includes(name),
+  ).length
+  const removed = was.filter((name) => name !== null && !is.includes(name))
+  return untied(was) > untied(is) + moved + spare ? [...removed, null] : removed
 }
 
 // A test-layer denial that asks for a red the test can never have —
@@ -495,6 +548,19 @@ export function withCharacterizationTest(
     const before = await ctx?.readFile?.(action.path)
     const beforeText =
       before?.kind === 'present' ? before.content : ''
+    if (untied(markedTests(action.content)) > untied(markedTests(beforeText))) {
+      return {
+        kind: 'violation',
+        reason:
+          'This write adds a characterization marker that is not above a ' +
+          'test, so its proof could never be checked. Put the marker in a ' +
+          'comment directly above the test it declares (above its ' +
+          'annotations, or between them and the function), not inside ' +
+          'the test body. The test must be a `fun` or `func`, with only ' +
+          'comments and annotations between the two. Text that only ' +
+          'mentions the marker counts as one too.',
+      }
+    }
     const markerRemains = CHARACTERIZATION_MARKER.test(action.content)
     const removed = removedMarkerTests(beforeText, action.content)
     if (removed.length > 0) {

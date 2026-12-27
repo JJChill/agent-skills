@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.87
+
+**A test run that Kiro moved to the background counts once it ends** ([#344](https://github.com/JJChill/agent-skills/issues/344), [#371](https://github.com/JJChill/agent-skills/issues/371), [#375](https://github.com/JJChill/agent-skills/issues/375)). kiro-cli 3.x turns a shell call that runs past 60 seconds into a background job, and its own result then says only "Still running". The shim passed that on, so a green run didn't open the commit gate, and a red run didn't release a characterization marker.
+
+- **Now:** the shim reads the job's result from the session event Kiro writes when it ends. It counts from when the command started, so a green run doesn't cover code changed while it ran. A job that was cancelled, was stopped by a signal or has no exit code never counts as a zero exit.
+- **Kiro's job output files** are under `~/.kiro/sessions/`, outside the workspace. The agent template still doesn't allow reading them; `kiro/README.md` shows an optional rule.
+- **Decision log:** a hook that runs from inside a linked worktree, as Kiro's does, now records that worktree's name in `tree` instead of `main`.
+- **Migration:** refresh the Kiro shim copies in `.kiro/hooks/` (`/probity-update` does it).
+
+**A misplaced characterization marker no longer locks its file** ([#386](https://github.com/JJChill/agent-skills/issues/386)). A `// probity: characterization` marker inside a test's body was accepted, and then every edit to the file was denied.
+
+- **Now:** a marker belongs to the function on its line, or to the next one when only comments and annotations come between them. It used to be the first function within five lines, which could be the wrong test. A write that adds a marker with no such function is denied, and the message says where the marker goes. In a file that already has one, edits that keep it, or move it above a test already in the file, pass. So does dropping it once its own test is marked. Any other write that removes it is denied.
+- **Markers above a class** no longer count for the first test in it. Move such a marker directly above its test before removing it.
+- **Longer annotations and comments** between the marker and its test, such as a multi-line `@CsvSource`, now work.
+
 ## 0.4.86
 
 **The merge gate no longer lets through a `git merge` it can't read** ([#385](https://github.com/JJChill/agent-skills/issues/385)). Each of these could land unreviewed work on a protected branch.

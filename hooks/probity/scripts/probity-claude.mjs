@@ -853,9 +853,26 @@ function inTree(tree, path) {
   return rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) ? rel : OUTSIDE
 }
 
-/** `main` for the project, else the tree directory's name. */
+/** Whether `dir` is a linked worktree's root: its `.git` is a file naming a
+ *  gitdir that holds a `commondir`, which a submodule's doesn't. The size
+ *  and type are checked first, so nothing else put at that name is read or
+ *  waited on. */
+function isLinkedWorktree(dir) {
+  try {
+    const dotGit = join(dir, '.git')
+    const info = lstatSync(dotGit)
+    if (!info.isFile() || info.size >= 4096) return false
+    const gitdir = /^gitdir: (.+?)\s*$/.exec(readFileSync(dotGit, 'utf8'))?.[1]
+    return gitdir !== undefined && existsSync(join(resolve(dir, gitdir), 'commondir'))
+  } catch {
+    return false
+  }
+}
+
+/** `main` for the project, else the tree directory's name. Kiro's hook runs
+ *  from the worktree itself, which is then the project here (#344). */
 function treeLabel(tree, projectDir) {
-  return canonical(tree) === canonical(projectDir) ? 'main' : basename(tree)
+  return canonical(tree) === canonical(projectDir) && !isLinkedWorktree(tree) ? 'main' : basename(canonical(tree))
 }
 
 /**
