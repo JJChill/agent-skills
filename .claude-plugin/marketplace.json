@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "agent-skills",
-      "version": "0.6.43",
+      "version": "0.6.44",
       "source": {
         "source": "github",
         "repo": "JJChill/agent-skills"

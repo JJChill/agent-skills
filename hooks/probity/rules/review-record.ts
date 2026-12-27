@@ -9,7 +9,7 @@ import { gitSubcommand } from './commit-target.js'
 import { DEFAULT_PROTECTED_BRANCHES, type ReviewConfig, routedAgentsRequired, validateReviewConfig } from './review-config.js'
 import { obligationsOf, type ReviewedExemption } from './review-obligations.js'
 import { bareAgent, collectDiff, gitTop, parsePatch, routeReview, type DiffInput, type RoutedAgent, type Routing } from './review-router.js'
-import { COMMAND_PREFIXES, parseShell, type SimpleCommand } from './shell-writes.js'
+import { COMMAND_PREFIXES, parseShell, substitutionsIn, type SimpleCommand } from './shell-writes.js'
 
 /**
  * Review record (issue #178): a merge into a protected branch carries git
@@ -361,8 +361,9 @@ export type ReviewRecordGit = {
    *  command moves to (#195). */
   mergeFiles(dir: string, branches: string[], head?: string): string[]
   wouldFastForward(dir: string, branches: string[], head?: string): boolean
-  prFiles(pr: string | undefined, dir: string): string[]
-  prBase(pr: string | undefined, dir: string): string
+  /** `repo` is the one `gh pr merge -R` names, if any (#382). */
+  prFiles(pr: string | undefined, dir: string, repo?: string): string[]
+  prBase(pr: string | undefined, dir: string, repo?: string): string
   /** glab (#193): the MR's target branch, files, and the target project's
    *  merge method ('merge' | 'rebase_merge' | 'ff'). Optional so existing
    *  custom adapters still type-check; missing ones use the glab defaults. */
@@ -432,8 +433,8 @@ export const defaultReviewRecordGit: ReviewRecordGit = {
       return false
     }
   },
-  prFiles: (pr, dir) => lines(run('gh', ['pr', 'diff', ...(pr ? [pr] : []), '--name-only'], dir)),
-  prBase: (pr, dir) => run('gh', ['pr', 'view', ...(pr ? [pr] : []), '--json', 'baseRefName', '-q', '.baseRefName'], dir),
+  prFiles: (pr, dir, repo) => lines(run('gh', ghArgs('diff', pr, repo, ['--name-only']), dir)),
+  prBase: (pr, dir, repo) => run('gh', ghArgs('view', pr, repo, ['--json', 'baseRefName', '-q', '.baseRefName']), dir),
   upstreamRef: (dir, branch) => run('git', ['rev-parse', '--symbolic-full-name', `${branch}@{upstream}`], dir),
   fullRefName: (dir, rev) => run('git', ['rev-parse', '--symbolic-full-name', rev], dir),
   firstParentCommits(dir, range) {
@@ -453,14 +454,16 @@ export const defaultReviewRecordGit: ReviewRecordGit = {
   resolveCommit: (dir, rev) => run('git', ['rev-parse', '--verify', `${rev}^{commit}`], dir),
 }
 
-/** `glab mr <sub> [<mr>] [-R <repo>] <extra>` as an argv. */
-const glabArgs = (sub: string, mr: string | undefined, repo: string | undefined, extra: string[]) => [
-  'mr',
+/** `<group> <sub> [<id>] [-R <repo>] <extra>` as an argv, for gh (`pr`) and glab (`mr`). */
+const forgeArgs = (group: 'pr' | 'mr') => (sub: string, id: string | undefined, repo: string | undefined, extra: string[]) => [
+  group,
   sub,
-  ...(mr ? [mr] : []),
+  ...(id ? [id] : []),
   ...(repo ? ['-R', repo] : []),
   ...extra,
 ]
+const ghArgs = forgeArgs('pr')
+const glabArgs = forgeArgs('mr')
 const mrView = (mr: string | undefined, repo: string | undefined, dir: string) =>
   JSON.parse(run('glab', glabArgs('view', mr, repo, ['-F', 'json']), dir)) as Record<string, unknown>
 
@@ -524,7 +527,12 @@ type Merge = {
   expands?: string
   /** #227: the whole command is this merge, in the one shape that can be exempt. */
   plainFastForward?: boolean
+  /** #382: `xargs` runs it, and adds arguments from its input. */
+  xargs?: boolean
 }
+
+const THROUGH_XARGS =
+  "`xargs` adds arguments the gate can't see, so it can't tell what this merges; run the merge on its own, naming the pull request, merge request or branch"
 
 type Switch = { branch: string | null; head: string }
 
@@ -566,16 +574,26 @@ function dashCDir(dir: string, target: string): string {
   }
 }
 
-/** The `git merge` / `gh pr merge` invocations in a shell command, with the directory each runs in. */
-function findMerges(command: string, quoteAware: boolean): Merge[] {
+/** The `git merge`, `gh pr merge` and `glab mr merge` invocations in a shell
+ *  command, with the directory each runs in. `outer` is the state of the
+ *  command that `command` is a `$(…)` or backtick substitution of (#382). */
+function findMerges(command: string, quoteAware: boolean, outer?: { dir: string; switched: Map<string, Switch> }): Merge[] {
   const merges: Merge[] = []
-  const switched = new Map<string, Switch>()
-  const plainFastForward = PLAIN_FAST_FORWARD.test(command)
-  let dir = process.cwd()
+  const switched = outer?.switched ?? new Map<string, Switch>()
+  const plainFastForward = !outer && PLAIN_FAST_FORWARD.test(command)
+  let dir = outer?.dir ?? process.cwd()
   for (const simple of parseShell(command, { quoteAware })) {
-    const words = skipPrefixes(simple)
+    // Only the quote-aware reading looks inside: the other can end a quoted
+    // message at a stray `)` and take the text after it for commands. A shell
+    // that reads it that way too (bash 3.2) is left to the CI checker.
+    const inside = quoteAware ? [...simple.substitutions, ...simple.expandingStdin.flatMap(substitutionsIn)] : []
+    for (const inner of inside) if (!HELP_ONLY.test(inner)) merges.push(...findMerges(inner, quoteAware, { dir, switched }))
+    const typed = skipPrefixes(simple.words)
+    const xargs = basename(typed[0] ?? '') === 'xargs'
+    const words = xargs ? skipPrefixes(xargsCommand(typed)) : typed
     const name = basename(words[0] ?? '')
     if (name === 'cd' && words[1]) {
+      if (xargs) continue // in a child process: the shell stays where it is
       dir = isAbsolute(words[1]) ? words[1] : resolve(dir, words[1])
       continue
     }
@@ -586,18 +604,41 @@ function findMerges(command: string, quoteAware: boolean): Merge[] {
       const target = dashC >= 0 ? words[dashC + 2]! : undefined
       const gitDir = target ? dashCDir(dir, target) : dir
       if (sub === 'merge') {
-        merges.push({ kind: 'git', dir: gitDir, args: words.slice(index), stdin: simple.stdin, switched: switched.get(gitDir), expands: simple.expands, plainFastForward })
+        merges.push({ kind: 'git', dir: gitDir, args: words.slice(index), stdin: simple.stdin, switched: switched.get(gitDir), expands: simple.expands, plainFastForward, xargs })
       } else {
-        const move = branchSwitch(words.slice(index))
+        // Through xargs the branch is unknown, so a later merge is enforced.
+        // After `--` its input only names files to restore.
+        const move = xargs && !words.includes('--') ? { branch: null, head: 'HEAD' } : branchSwitch(words.slice(index))
         if (move) switched.set(gitDir, move)
       }
-    } else if (name === 'gh' && words[1] === 'pr' && words[2] === 'merge') {
-      merges.push({ kind: 'gh', dir, args: words.slice(2), stdin: simple.stdin })
-    } else if (name === 'glab' && words[1] === 'mr' && (words[2] === 'merge' || words[2] === 'accept')) {
-      merges.push({ kind: 'glab', dir, args: words.slice(2), stdin: simple.stdin })
+    } else if (name === 'gh') {
+      const args = forgeMergeArgs(words, 'pr', ['merge'])
+      if (args) merges.push({ kind: 'gh', dir, args, stdin: simple.stdin, xargs })
+    } else if (name === 'glab') {
+      const args = forgeMergeArgs(words, 'mr', ['merge', 'accept'])
+      if (args) merges.push({ kind: 'glab', dir, args, stdin: simple.stdin, xargs })
     }
   }
   return merges
+}
+
+/** The argv from the merge subcommand on, when `words` is `<cli> <group>
+ *  <subcommand>`. Flags may come before either word (#382); they are put
+ *  after the subcommand, where the CLI reads them the same. */
+function forgeMergeArgs(words: string[], group: string, subcommands: string[]): string[] | undefined {
+  const early: string[] = []
+  let expected = [group]
+  for (let k = 1; k < words.length; k++) {
+    const word = words[k]!
+    if (word.startsWith('-')) {
+      early.push(word)
+      // A flag written apart from its value takes the next word.
+      if (/^(?:-\w|--[\w-]+)$/.test(word) && !expected.includes(words[k + 1] ?? '')) early.push(...words.slice(++k, k + 1))
+    } else if (!expected.includes(word)) return undefined
+    else if (expected === subcommands) return [word, ...early, ...words.slice(k + 1)]
+    else expected = subcommands
+  }
+  return undefined
 }
 
 /**
@@ -621,54 +662,98 @@ const PLAIN_FAST_FORWARD = (() => {
 
 /**
  * A whole command that only prints `gh pr merge` or `glab mr merge` help
- * (#380): an optional `cd <dir> &&`, at most one plain id or branch, the help
- * flag last, then optionally `2>&1` and one pipe into a reader. It matches
- * the raw text, not parsed words, because the flag can be another flag's
- * value (`-m --help`) or be undone by a later `--help=false`, which shell
- * syntax the parser doesn't know can hide. Anything else stays gated.
+ * (#380): an optional `cd <dir> &&`, `-R <repo>` before the subcommand, at
+ * most one plain id or branch, the help flag last, then optionally `2>&1`
+ * and one pipe into a reader. It matches the raw text, not parsed words,
+ * because the flag can be another flag's value (`-m --help`) or be undone by
+ * a later `--help=false`, which shell syntax the parser doesn't know can
+ * hide. Anything else stays gated.
  */
 const HELP_ONLY =
-  /^[ \t]*(?:cd[ \t]+[\w./~-]+[ \t]*&&[ \t]*)?(?:gh[ \t]+pr[ \t]+merge|glab[ \t]+mr[ \t]+(?:merge|accept))(?:[ \t]+\w[\w./-]*)?[ \t]+(?:--help|-h)(?:[ \t]+2>&1)?(?:[ \t]*\|[ \t]*(?:head|tail|cat|grep)(?:[ \t]+(?:[\w./-]+|'[^'\n]*'))*)?[ \t]*$/
+  /^[ \t]*(?:cd[ \t]+[\w./~-]+[ \t]*&&[ \t]*)?(?:(?:gh|glab)(?:[ \t]+(?:-R|--repo)[ \t]+\w[\w./-]*)?[ \t]+[pm]r(?:[ \t]+(?:-R|--repo)[ \t]+\w[\w./-]*)?[ \t]+(?:merge|accept))(?:[ \t]+\w[\w./-]*)?[ \t]+(?:--help|-h)(?:[ \t]+2>&1)?(?:[ \t]*\|[ \t]*(?:head|tail|cat|grep)(?:[ \t]+(?:[\w./-]+|'[^'\n]*'))*)?[ \t]*$/
 
-function skipPrefixes(simple: SimpleCommand): string[] {
+/** The command an `xargs` argv runs: what follows its options. */
+function xargsCommand(words: string[]): string[] {
+  const VALUE = /^(?:-[0oprtx]*[adEIJLnPRsS]|--(?:arg-file|delimiter|max-args|max-chars|max-procs|process-slot-var))$/
+  let k = 1
+  while (words[k]?.startsWith('-')) k += VALUE.test(words[k]!) ? 2 : 1
+  return words.slice(k)
+}
+
+function skipPrefixes(words: string[]): string[] {
   let k = 0
-  const words = simple.words
   while (k < words.length && (/^[A-Za-z_]\w*=/.test(words[k]!) || COMMAND_PREFIXES.has(words[k]!))) k++
   return words.slice(k)
 }
 
 /** The `gh pr merge` body: inline, or read from the named file (`file` set
- *  when one was named, so an unreadable one can be reported). */
-function ghBody(args: string[], dir: string, stdin: string[]): { body?: string; file?: MessageFile } {
+ *  when one was named, so an unreadable one can be reported). The last one
+ *  given counts, as in gh. */
+function ghBody(argv: string[], dir: string, stdin: string[]): { body?: string; file?: MessageFile } {
+  const args = separateFlags(argv, GH_VALUE)
+  let out: { body?: string; file?: MessageFile } = {}
   for (let k = 1; k < args.length; k++) {
     const arg = args[k]!
-    if (arg === '-b' || arg === '--body') return { body: unwrap(args[k + 1] ?? '') }
-    if (arg.startsWith('--body=')) return { body: unwrap(arg.slice('--body='.length)) }
-    if (arg === '-F' || arg === '--body-file' || arg.startsWith('--body-file=')) {
-      const eq = arg.indexOf('=')
-      const path = eq > 0 ? arg.slice(eq + 1) : args[k + 1]
-      if (!path) return {}
-      const file = { flag: eq > 0 ? arg.slice(0, eq) : arg, path }
-      return { body: readMessageFile(path, dir, stdin), file }
+    const eq = arg.startsWith('--') ? arg.indexOf('=') : -1
+    const flag = eq > 0 ? arg.slice(0, eq) : arg
+    if (!GH_VALUE.has(flag)) continue
+    const value = eq > 0 ? arg.slice(eq + 1) : (args[++k] ?? '')
+    if (flag === '-b' || flag === '--body') out = { body: unwrap(value) }
+    else if (flag === '-F' || flag === '--body-file') {
+      out = value ? { body: readMessageFile(value, dir, stdin), file: { flag, path: value } } : {}
     }
   }
-  return {}
+  return out
 }
 
-function ghPr(args: string[]): string | undefined {
-  const GH_VALUE = new Set(['-b', '--body', '-F', '--body-file', '-t', '--subject', '-A', '--author-email', '--match-head-commit', '-R', '--repo'])
-  for (let k = 1; k < args.length; k++) {
-    const arg = args[k]!
-    if (GH_VALUE.has(arg)) k++
-    else if (!arg.startsWith('-')) return arg
-  }
-  return undefined
-}
-
+const GH_VALUE = new Set(['-b', '--body', '-F', '--body-file', '-t', '--subject', '-A', '--author-email', '--match-head-commit', '-R', '--repo'])
 const GLAB_VALUE = new Set(['-m', '--message', '--sha', '--squash-message', '-R', '--repo'])
 
+/** `argv` with each short flag and its value a word of its own: gh and glab
+ *  read `-yRo/r` and `-yR=o/r` as `-y -R o/r`. `values` are the flags that
+ *  take one, whose value is left as written. */
+function separateFlags(argv: string[], values: Set<string>): string[] {
+  const out: string[] = []
+  for (let k = 0; k < argv.length; k++) {
+    const arg = argv[k]!
+    let flag = arg
+    if (/^-\w./.test(arg)) {
+      for (let at = 1; at < arg.length; at++) {
+        flag = `-${arg[at]!}`
+        out.push(flag)
+        if (!values.has(flag)) {
+          if (arg[at + 1] === '=') break // `-d=t`: the rest says true or false
+          continue
+        }
+        if (at + 1 < arg.length) {
+          out.push(arg.slice(at + 1).replace(/^=/, ''))
+          flag = '' // it has its value
+        }
+        break
+      }
+    } else out.push(arg)
+    if (values.has(flag) && k + 1 < argv.length) out.push(argv[++k]!)
+  }
+  return out
+}
+
+/** The PR (number, URL or branch) and -R repo of a `gh pr merge` argv. */
+function ghTarget(argv: string[]): { pr?: string; repo?: string } {
+  const args = separateFlags(argv, GH_VALUE)
+  const out: { pr?: string; repo?: string } = {}
+  for (let k = 1; k < args.length; k++) {
+    const arg = args[k]!
+    if (arg === '-R' || arg === '--repo') out.repo = args[++k]
+    else if (arg.startsWith('--repo=')) out.repo = arg.slice('--repo='.length)
+    else if (GH_VALUE.has(arg)) k++
+    else if (!arg.startsWith('-')) out.pr ??= arg
+  }
+  return out
+}
+
 /** The MR (id or branch), -R repo and -m message of a `glab mr merge` argv. */
-function glabMerge(args: string[]): { mr?: string; repo?: string; message?: string } {
+function glabMerge(argv: string[]): { mr?: string; repo?: string; message?: string } {
+  const args = separateFlags(argv, GLAB_VALUE)
   const out: { mr?: string; repo?: string; message?: string } = {}
   for (let k = 1; k < args.length; k++) {
     const arg = args[k]!
@@ -908,11 +993,11 @@ function defaultRoutePr(
   review: ReviewConfig,
   git: ReviewRecordGit,
   obligations: readonly ReviewedExemption[],
-): (pr: string | undefined, dir: string) => Routing {
-  return (pr, dir) => {
+): (pr: string | undefined, dir: string, repo?: string) => Routing {
+  return (pr, dir, repo) => {
     const added: Record<string, string[]> = {}
-    parsePatch(run('gh', ['pr', 'diff', ...(pr ? [pr] : [])], dir), added)
-    return routeReview(review, { files: git.prFiles(pr, dir), added, binary: [] }, gitTop(dir), obligations)
+    parsePatch(run('gh', ghArgs('diff', pr, repo, []), dir), added)
+    return routeReview(review, { files: git.prFiles(pr, dir, repo), added, binary: [] }, gitTop(dir), obligations)
   }
 }
 
@@ -938,7 +1023,8 @@ function defaultRouteMr(
  * Gated: `git merge` run directly (after `cd`, or with `git -C`) and
  * `gh pr merge` (record in `--body`/`--body-file`), and `glab mr merge`
  * or `glab mr accept` (record in `-m`/`--message`; denied when the GitLab
- * project merges fast-forward, which makes no merge commit). A
+ * project merges fast-forward, which makes no merge commit). Each is also
+ * judged inside a `$(…)` or backticks, and denied when `xargs` runs it. A
  * `--ff-only` merge to the branch's own remote-tracking upstream passes
  * when its incoming commits carry records (#227; see upstreamFastForward).
  * Not gated:
@@ -952,7 +1038,7 @@ export function requireReviewRecord(
   deps: {
     git?: ReviewRecordGit
     routeMerge?: (dir: string, branches: string[], head?: string) => Routing
-    routePr?: (pr: string | undefined, dir: string) => Routing
+    routePr?: (pr: string | undefined, dir: string, repo?: string) => Routing
     routeMr?: (mr: string | undefined, repo: string | undefined, dir: string) => Routing
     /** The rule entries whose exemption obligations apply (a preset's
      *  output); needed for `record.requireObligations`. */
@@ -1033,7 +1119,7 @@ export function requireReviewRecord(
     // Not a merge that lands, if the gate has read the whole command: another
     // word could undo the option (`--squash --no-squash`).
     const literal = !branches.some((name) => /[$`\\]/.test(name)) // `"$X"` could hold an option
-    const readable = unread === undefined && merge.expands === undefined && literal
+    const readable = unread === undefined && merge.expands === undefined && literal && !merge.xargs
     const squash = lastFlag(flags, '--squash', '--no-squash') === '--squash'
     if (readable && (squash || ['--help', '--abort', '--continue', '--quit'].some((flag) => flags.has(flag)))) return undefined
     let branch: string | undefined
@@ -1049,6 +1135,7 @@ export function requireReviewRecord(
     if (branch !== undefined && !protectedBranches.includes(branch)) return undefined
     const target = branch ?? 'the current branch'
     const head = switched?.head ?? 'HEAD'
+    if (merge.xargs) return violation(target, [THROUGH_XARGS])
     if (unread !== undefined) {
       return violation(target, [
         `the gate can't tell which branch \`${unread}\` makes git merge; name each branch in full, and write each option on its own and unabbreviated (\`-q -m "…"\`, not \`-qm "…"\`)`,
@@ -1089,26 +1176,28 @@ export function requireReviewRecord(
     return found.length > 0 ? violation(target, found, options.requireFindingDispositions) : undefined
   }
 
-  function judgeGhMerge({ dir, args, stdin }: Merge): RuleResult | undefined {
-    const pr = ghPr(args)
+  function judgeGhMerge({ dir, args, stdin, xargs }: Merge): RuleResult | undefined {
+    if (xargs) return violation('a protected branch', [THROUGH_XARGS])
+    const { pr, repo } = ghTarget(args)
     let base: string | undefined
     try {
-      base = git.prBase(pr, dir)
+      base = git.prBase(pr, dir, repo)
     } catch {
       base = undefined // unknown: enforce (fail safe)
     }
     if (base !== undefined && !protectedBranches.includes(base)) return undefined
-    if (!touchesEnforced(() => git.prFiles(pr, dir))) return undefined
+    if (!touchesEnforced(() => git.prFiles(pr, dir, repo))) return undefined
     const target = base ?? 'a protected branch'
     const { body, file } = ghBody(args, dir, stdin)
     if (body === undefined) {
       return violation(target, [file ? unreadableFile(file, dir) : 'no --body or --body-file given'])
     }
-    const found = problems(parseReviewRecord(body), () => routePr(pr, dir))
+    const found = problems(parseReviewRecord(body), () => routePr(pr, dir, repo))
     return found.length > 0 ? violation(target, found, options.requireFindingDispositions) : undefined
   }
 
-  function judgeGlabMerge({ dir, args }: Merge): RuleResult | undefined {
+  function judgeGlabMerge({ dir, args, xargs }: Merge): RuleResult | undefined {
+    if (xargs) return violation('a protected branch', [THROUGH_XARGS])
     const { mr, repo, message } = glabMerge(args)
     let base: string | undefined
     try {

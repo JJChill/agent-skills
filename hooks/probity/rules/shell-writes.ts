@@ -145,8 +145,10 @@ export type SimpleCommand = {
   /** Heredoc bodies the shell expands (unquoted delimiter): `$(…)` and
    *  backticks in them run (issue #121). */
   expandingStdin: string[]
+  /** The text of each `<<<` word. */
+  hereStrings: string[]
   /** The commands inside the `$(…)` and backticks the shell runs in this
-   *  command's words: not single-quoted ones (issue #138). */
+   *  command's words and here-strings: not single-quoted ones (issue #138). */
   substitutions: string[]
   inputFiles: string[]
   /** The first text here the shell could turn into words that `words` doesn't
@@ -243,7 +245,8 @@ function closingParen(text: string, start: number): number | undefined {
 export function substitutionsIn(text: string): string[] {
   const found: string[] = []
   for (let i = 0; i < text.length; ) {
-    if (text[i] === '$' && text[i + 1] === '(') {
+    if (text[i] === '\\') i += 2 // `\$(` and `` \` `` print as text
+    else if (text[i] === '$' && text[i + 1] === '(') {
       const { end } = substitutionEnd(text, i)
       found.push(text.slice(i + 2, end - 1))
       i = end
@@ -493,7 +496,7 @@ function tokenize(command: string, quoteAware: boolean): Token[] {
 
 function parse(tokens: Token[]): SimpleCommand[] {
   const commands: SimpleCommand[] = []
-  const empty = (): SimpleCommand => ({ words: [], redirects: [], stdin: [], expandingStdin: [], substitutions: [], inputFiles: [] })
+  const empty = (): SimpleCommand => ({ words: [], redirects: [], stdin: [], expandingStdin: [], hereStrings: [], substitutions: [], inputFiles: [] })
   let current = empty()
   const flush = (pipe: boolean) => {
     const done = current.words.length || current.redirects.length || current.stdin.length ? current : undefined
@@ -530,8 +533,10 @@ function parse(tokens: Token[]): SimpleCommand[] {
       current.stdin.push(next.heredoc?.body ?? '')
       if (next.heredoc?.expands) current.expandingStdin.push(next.heredoc.body)
     } else if (token.text === '<<<') {
+      // Its escapes are already read, so what it runs comes from the word itself.
       current.stdin.push(next.text)
-      current.expandingStdin.push(next.text)
+      current.hereStrings.push(next.text)
+      current.substitutions.push(...next.substitutions)
     } else if (token.text === '<') current.inputFiles.push(next.text)
     else if (token.text === '>&' || token.text === '<&') {
       if (!/^(?:\d+|-)$/.test(next.text)) current.redirects.push({ op: '&>', target: next.text })
@@ -807,7 +812,7 @@ function scanShellWrites(command: string, cwd: string): {
       // reads (#148 review 2).
       const expanded =
         simple.substitutions.length > 0 ||
-        simple.expandingStdin.some((text) => /[$`]/.test(text)) ||
+        [...simple.expandingStdin, ...simple.hereStrings].some((text) => /[$`]/.test(text)) ||
         inline.some((text) => /[$`]/.test(text))
       // Python runs one source: the -c argument (ignoring stdin), else the
       // last heredoc or here-string. Several sources joined can open a
