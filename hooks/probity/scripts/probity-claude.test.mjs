@@ -4,7 +4,8 @@
 // repoints transcript_path so history-based rules see the sub-agent's
 // work.
 import assert from 'node:assert/strict'
-import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import * as childProcess from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
@@ -22,6 +23,16 @@ import { landedWithin } from '../rules/landing.ts'
 // decision log; a test that wants a line names a temp log instead.
 process.env.PROBITY_DECISION_LOG = 'off'
 delete process.env.PROBITY_DEBUG
+
+// A synchronous child blocks this process, so `--test-timeout` can't end a
+// test that waits on one: a Probity run that hung held a release run for
+// the wrapper's default 540 seconds (#387). The wrapper stops at 60 instead,
+// with a deny that says so (`hookEnv()` drops this, and its callers set 15),
+// and a synchronous child with no timeout of its own is killed at 90.
+process.env.PROBITY_CLAUDE_TIMEOUT_S = '60'
+const LIMIT = { timeout: 90_000, killSignal: 'SIGKILL' }
+const spawnSync = (file, args, options) => childProcess.spawnSync(file, args, { ...LIMIT, ...options })
+const execFileSync = (file, args, options) => childProcess.execFileSync(file, args, { ...LIMIT, ...options })
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const WRAPPER = join(HERE, 'probity-claude.mjs')
@@ -94,7 +105,7 @@ function runWrapper(project, payload) {
     }),
     encoding: 'utf8',
   })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   return JSON.parse(res.stdout).hookSpecificOutput.permissionDecisionReason
 }
 
@@ -452,7 +463,7 @@ export default defineConfig({ rules: [function whereAmI() { return { kind: 'viol
       input: JSON.stringify({ session_id: 'session-1', transcript_path: parent, hook_event_name: 'PreToolUse', ...payload }),
       encoding: 'utf8',
     })
-    assert.equal(res.status, 0, res.stderr)
+    assert.equal(res.status, 0, res.error?.message ?? res.stderr)
     return JSON.parse(res.stdout).hookSpecificOutput.permissionDecisionReason
   }
   const edit = (cwd, file_path) => ({ cwd, tool_name: 'Write', tool_input: { file_path, content: 'class A\n' } })
@@ -514,7 +525,7 @@ function runIn(project, payload) {
     input: JSON.stringify({ session_id: 'session-1', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', ...payload }),
     encoding: 'utf8',
   })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   return JSON.parse(res.stdout).hookSpecificOutput.permissionDecisionReason
 }
 
@@ -557,7 +568,7 @@ test('end to end: a command from the main checkout that writes into a sibling wo
       input: JSON.stringify({ session_id: 'session-1', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', ...bash(command) }),
       encoding: 'utf8',
     })
-    assert.equal(res.status, 0, res.stderr)
+    assert.equal(res.status, 0, res.error?.message ?? res.stderr)
     return res.stdout ? JSON.parse(res.stdout).hookSpecificOutput.permissionDecisionReason : null
   }
   assert.match(denied(`sed -i s/a/b/ ${join(sibling, 'src/A.kt')}`) ?? '', /writes src\/A\.kt/)
@@ -580,7 +591,7 @@ test('end to end: packages that resolve nowhere deny with an npm ci hint for the
     input: JSON.stringify({ session_id: 'session-1', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: sibling, tool_name: 'Bash', tool_input: { command: `cd ${sibling} && npm ci` } }),
     encoding: 'utf8',
   })
-  assert.equal(install.status, 0, install.stderr)
+  assert.equal(install.status, 0, install.error?.message ?? install.stderr)
   assert.equal(install.stdout, '', 'the install that fixes it goes through')
 })
 
@@ -616,7 +627,7 @@ function configProject(t, content) {
       input: JSON.stringify({ session_id: 's', hook_event_name: 'PreToolUse', cwd: dir, ...payload }),
       encoding: 'utf8',
     })
-    assert.equal(res.status, 0, res.stderr)
+    assert.equal(res.status, 0, res.error?.message ?? res.stderr)
     return res.stdout === '' ? null : JSON.parse(res.stdout).hookSpecificOutput.permissionDecisionReason
   }
   return { dir, config, run }
@@ -915,7 +926,7 @@ function runHookWithDeadline(dir, ms, env, payload = {}) {
 test('a Probity child killed by a signal blocks the call, naming the signal (#289)', { skip: !POSIX }, (t) => {
   const dir = ruleProject(t, 'process.abort()')
   const res = runHook(dir)
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.match(res.reason ?? '', /^Probity: /)
   assert.match(res.reason, /SIGABRT/)
   assert.match(res.reason, /no rule judged this call/)
@@ -925,14 +936,14 @@ test('a Probity child killed by a signal blocks the call, naming the signal (#28
 test('a Probity child that exits 1 with no output blocks the call, naming the status (#289)', (t) => {
   const dir = ruleProject(t, 'process.exit(1)')
   const res = runHook(dir)
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.match(res.reason ?? '', /^Probity: .*status 1/)
 })
 
 test('the block carries at most the last 500 characters of the child\'s stderr (#289)', (t) => {
   const dir = ruleProject(t, "writeSync(2, 'head-' + '#'.repeat(2000) + '-tail'); process.exit(1)")
   const res = runHook(dir)
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.match(res.reason ?? '', /-tail/)
   assert.doesNotMatch(res.reason, /head-/)
   assert.equal(res.reason.split('#').length - 1, 495)
@@ -942,14 +953,14 @@ test('a deny printed before a non-zero exit is forwarded unchanged, with exit 0 
   const deny = JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Probity: printed, then exited 3' } })
   const dir = ruleProject(t, `writeSync(1, ${JSON.stringify(deny)}); process.exit(3)`)
   const res = runHook(dir)
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.equal(res.stdout, deny)
 })
 
 test('an allow is forwarded as before: no output, exit 0 (#289)', (t) => {
   const dir = ruleProject(t, "return { kind: 'pass' }")
   const res = runHook(dir)
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.equal(res.stdout, '')
   assert.equal(res.stderr, '')
 })
@@ -959,7 +970,7 @@ test('a crash in a second tree blocks the call even when the first tree allows (
   writeFileSync(join(project, 'probity.config.ts'), ALLOW_ALL_CONFIG)
   symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
   const res = runHook(project, { payload: { tool_input: { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` } } })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.match(res.reason ?? '', /SIGABRT/)
   assert.ok(res.reason.includes(sibling), res.reason)
 })
@@ -969,7 +980,7 @@ test('when two trees crash, the block names the first (#289)', { skip: !POSIX },
   writeFileSync(join(project, 'probity.config.ts'), 'export default { rules: [function crash() { process.abort() }] }\n')
   symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
   const res = runHook(project, { payload: { tool_input: { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` } } })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.ok((res.reason ?? '').startsWith(`Probity: Probity in ${project} was killed by SIGABRT`), res.reason)
   assert.doesNotMatch(res.reason, /status 7/)
 })
@@ -982,7 +993,7 @@ test('an error inside the wrapper itself blocks the call (#289)', { skip: !POSIX
   truncateSync(transcript, PROBITY_MAX_TRANSCRIPT_BYTES + 1)
   chmodSync(transcript, 0o000)
   const res = runHook(dir, { payload: { transcript_path: transcript } })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.match(res.reason ?? '', /^Probity: probity-claude failed/)
   assert.match(res.reason, /EACCES/)
 })
@@ -996,7 +1007,7 @@ const slowStart = (detail) => `${detail} (a start slower than the 2-second deadl
 test('a run past PROBITY_CLAUDE_TIMEOUT_S blocks within seconds, and the child is stopped (#289)', { skip: !POSIX }, async (t) => {
   const dir = ruleProject(t, 'record(process.pid); await sleep()')
   const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.match(res.reason ?? '', /^Probity: Probity took longer than 2 seconds in /, slowStart(res.reason))
   assert.ok(res.reason.includes(dir), res.reason)
   assert.ok(res.ms < 8000, `took ${res.ms} ms`)
@@ -1010,7 +1021,7 @@ test('a grandchild holding the child\'s stdout open does not keep the wrapper wa
     "record(process.pid); record(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'inherit', 'inherit'] }).pid); await sleep()",
   )
   const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.match(res.reason ?? '', /took longer than 2 seconds/, slowStart(res.reason))
   assert.ok(res.ms < 8000, `took ${res.ms} ms`)
   assert.equal(recorded(dir).length, 2, slowStart(`${recorded(dir).length} pids recorded`))
@@ -1021,7 +1032,7 @@ test('an earlier PROBITY_HOOK_DEADLINE_MS wins over PROBITY_CLAUDE_TIMEOUT_S (#2
   const dir = ruleProject(t, 'record(process.pid); await sleep()')
   // Set inside the wrapper's process, so its start-up cannot pass the deadline before the wrapper reads it (#308).
   const res = runHookWithDeadline(dir, 2000, hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '120' }))
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.match(res.reason ?? '', /took longer than/)
   assert.ok(res.ms < 8000, `took ${res.ms} ms`)
   await assertGone(recorded(dir))
@@ -1052,7 +1063,7 @@ test('a timeout above 595 seconds warns once on stderr and still lets a quick al
   const dir = ruleProject(t, "return { kind: 'pass' }")
   for (const raw of ['595.1', '900', '2147483']) {
     const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: raw }) })
-    assert.equal(res.status, 0, res.stderr)
+    assert.equal(res.status, 0, res.error?.message ?? res.stderr)
     assert.equal(res.stdout, '', raw)
     const warnings = res.stderr.split('\n').filter((line) => line.includes('PROBITY_CLAUDE_TIMEOUT_S'))
     assert.equal(warnings.length, 1, res.stderr)
@@ -1101,7 +1112,7 @@ test('a host deadline that passed before the runs started blocks with a reason t
   const dir = ruleProject(t, "return { kind: 'pass' }")
   const content = 'await new Promise((done) => setTimeout(done, 1000))\nexport default { rules: [] }\n'
   const res = runHookWithDeadline(dir, 400, hookEnv(), { tool_name: 'Write', tool_input: { file_path: join(dir, 'probity.config.mjs'), content } })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.match(res.reason ?? '', /^Probity: the host's hook deadline had already passed before Probity could run in /)
   assert.doesNotMatch(res.reason, /-?\d+(\.\d+)? seconds?/)
 })
@@ -1143,7 +1154,7 @@ const NOISY_DENY = (reason) => JSON.stringify({ hookSpecificOutput: { hookEventN
 test('a rule that logs to stdout before denying still blocks: the deny alone on stdout, the log on stderr (#289)', (t) => {
   const dir = ruleProject(t, "console.log('debug line from a rule'); return { kind: 'violation', reason: 'noisy' }")
   const res = runHook(dir)
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.equal(res.stdout, NOISY_DENY('noisy'))
   assert.match(res.stderr, /debug line from a rule/)
 })
@@ -1151,7 +1162,7 @@ test('a rule that logs to stdout before denying still blocks: the deny alone on 
 test('noise with no line break right before the deny still blocks (#289)', (t) => {
   const dir = ruleProject(t, "writeSync(1, 'partial line, no break'); return { kind: 'violation', reason: 'glued' }")
   const res = runHook(dir)
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.equal(res.stdout, NOISY_DENY('glued'))
   assert.match(res.stderr, /partial line, no break/)
 })
@@ -1169,7 +1180,7 @@ test('a noisy deny in a second tree blocks even when the first tree allows (#289
   writeFileSync(join(project, 'probity.config.ts'), ALLOW_ALL_CONFIG)
   symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
   const res = runHook(project, { payload: { tool_input: { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` } } })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.equal(res.stdout, NOISY_DENY('sibling denies'))
 })
 
@@ -1177,21 +1188,21 @@ test('a noisy deny with exit 1 is a deny (#289)', (t) => {
   const deny = NOISY_DENY('then exit 1')
   const dir = ruleProject(t, `writeSync(1, 'noise\\n' + ${JSON.stringify(deny)} + '\\nmore noise'); process.exit(1)`)
   const res = runHook(dir)
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.equal(res.stdout, deny)
 })
 
 test('noise with no response in it, exit 0, is forwarded as before (#289)', (t) => {
   const dir = ruleProject(t, "console.log('only noise'); return { kind: 'pass' }")
   const res = runHook(dir)
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.equal(res.stdout, 'only noise\n')
 })
 
 test('a brace-heavy fragment that is not JSON does not hide the deny after it (#289)', (t) => {
   const dir = ruleProject(t, "console.log('{ { \"a\": [1, } {{ } \"x'); return { kind: 'violation', reason: 'after braces' }")
   const res = runHook(dir)
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.equal(res.stdout, NOISY_DENY('after braces'))
 })
 
@@ -1229,7 +1240,7 @@ const sinceAnswer = (dir, res) => res.ended - Number(readFileSync(join(dir, 'ans
 test('a deny from a child that exited stands though a grandchild holds its stdout, and the grandchild is stopped (#289)', { skip: !POSIX }, async (t) => {
   const dir = ruleProject(t, `${HOLDER}; ${ANSWERED}; return { kind: 'violation', reason: 'answered, then exited' }`)
   const res = runHook(dir)
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.equal(res.stdout, NOISY_DENY('answered, then exited'))
   assert.ok(sinceAnswer(dir, res) < 5000, `took ${sinceAnswer(dir, res)} ms after the answer`)
   assert.equal(recorded(dir).length, 1)
@@ -1239,7 +1250,7 @@ test('a deny from a child that exited stands though a grandchild holds its stdou
 test('an allow from a child that exited stands though a grandchild holds its stdout, and the grandchild is stopped (#289)', { skip: !POSIX }, async (t) => {
   const dir = ruleProject(t, `${HOLDER}; ${ANSWERED}; return { kind: 'pass' }`)
   const res = runHook(dir)
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.equal(res.stdout, '')
   assert.ok(sinceAnswer(dir, res) < 5000, `took ${sinceAnswer(dir, res)} ms after the answer`)
   assert.equal(recorded(dir).length, 1)
@@ -1249,7 +1260,7 @@ test('an allow from a child that exited stands though a grandchild holds its std
 test('a child killed by a signal while a grandchild holds its stdout has no usable answer (#289)', { skip: !POSIX }, async (t) => {
   const dir = ruleProject(t, `${HOLDER}; ${ANSWERED}; process.kill(process.pid, 'SIGKILL')`)
   const res = runHook(dir)
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.match(res.reason ?? '', /killed by SIGKILL/)
   assert.ok(sinceAnswer(dir, res) < 5000, `took ${sinceAnswer(dir, res)} ms after the child died`)
   await assertGone(recorded(dir))
@@ -1267,7 +1278,7 @@ test('an edit whose config never finishes loading is denied, not let through on 
   const dir = ruleProject(t, "return { kind: 'pass' }")
   const config = join(dir, 'probity.config.mjs')
   const res = runHook(dir, { payload: { tool_name: 'Write', tool_input: { file_path: config, content: 'await new Promise(() => {})\nexport default { rules: [] }\n' } } })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.match(res.reason ?? '', /^Probity: probity-claude failed before any rule judged this call/)
   assert.match(res.reason, /status 13/)
   assert.deepEqual(checkCopies(dir), [])
@@ -1281,7 +1292,7 @@ test('an edit whose config keeps loading forever is denied by the backstop after
   const config = join(dir, 'probity.config.mjs')
   const content = 'setInterval(() => {}, 1000)\nawait new Promise(() => {})\nexport default { rules: [] }\n'
   const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }), payload: { tool_name: 'Write', tool_input: { file_path: config, content } } })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.match(res.reason ?? '', /^Probity: Probity took longer than 2 seconds/)
   assert.ok(res.ms < 10_000, `took ${res.ms} ms`)
   assert.deepEqual(checkCopies(dir), [])
@@ -1337,7 +1348,7 @@ test('the stale-copy sweep leaves a live process\'s copy and files with similar 
   ]
   for (const name of [...kept, `.probity-config-check-${dead}.mjs`]) writeFileSync(join(dir, name), 'user file\n')
   const res = runHook(dir, { payload: { tool_name: 'Write', tool_input: { file_path: config, content: 'export default { rules: [] }\n' } } })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.deepEqual(readdirSync(dir).filter((name) => name.includes('probity-config-check')).sort(), kept.sort())
   for (const name of kept) assert.equal(readFileSync(join(dir, name), 'utf8'), 'user file\n', name)
 })
@@ -1354,7 +1365,7 @@ test('an entry the stale-copy sweep cannot remove is left in place, and the chec
   writeFileSync(join(stuck, 'user file'), 'kept\n')
   for (let attempt = 0; attempt < 2; attempt++) {
     const res = runHook(dir, { payload: { tool_name: 'Write', tool_input: { file_path: config, content: 'syntax error (\n' } } })
-    assert.equal(res.status, 0, res.stderr)
+    assert.equal(res.status, 0, res.error?.message ?? res.stderr)
     assert.match(res.reason ?? '', /unable to load/, res.stderr)
     assert.equal(readFileSync(join(stuck, 'user file'), 'utf8'), 'kept\n')
     assert.deepEqual(checkCopies(dir), [name])
@@ -1392,7 +1403,7 @@ test('a scratch write the directory refuses is a check that cannot run, and leav
     assert.deepEqual(checkCopies(dir), [])
     // Through the wrapper, the edit goes on to Probity, as for any check that cannot run.
     const res = runHook(dir, { payload: { tool_name: 'Write', tool_input: { file_path: config, content: 'syntax error (\n' } } })
-    assert.equal(res.status, 0, res.stderr)
+    assert.equal(res.status, 0, res.error?.message ?? res.stderr)
     assert.match(res.stderr, /cannot check the edit to .*EACCES/)
     assert.equal(res.stdout, '')
     assert.deepEqual(checkCopies(dir), [])
@@ -1460,7 +1471,7 @@ test('the wrapper reads hundreds of KiB of unclosed response starts within 3 s o
   // Timed from the rule's answer, with no short deadline that a slow start could reach first (#308).
   const dir = ruleProject(t, `await new Promise((done) => process.stdout.write(${JSON.stringify(UNCLOSED)}, done)); ${ANSWERED}; return { kind: 'pass' }`)
   const res = runHook(dir)
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.equal(res.stdout, UNCLOSED)
   assert.ok(sinceAnswer(dir, res) < 3000, `took ${sinceAnswer(dir, res)} ms after the answer`)
 })
@@ -1564,7 +1575,7 @@ test('a deadline that falls inside the drain keeps the exited child\'s verdict (
     `${HOLDER}; await new Promise((done) => setTimeout(done, Number(process.env.PROBITY_HOOK_DEADLINE_MS) - Date.now() - 400)); return { kind: 'violation', reason: 'answered just before the deadline' }`,
   )
   const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.equal(res.reason, 'Probity: answered just before the deadline', slowStart(res.reason))
   await assertGone(recorded(dir))
 })
@@ -1583,7 +1594,7 @@ test('a pipe holder outside the child\'s process group does not keep the wrapper
     "record(spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'inherit', 'inherit'], detached: true }).pid); await sleep()",
   )
   const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.match(res.reason ?? '', /took longer than 2 seconds/)
   assert.ok(res.ms < 8000, `took ${res.ms} ms`)
 })
@@ -1594,7 +1605,7 @@ test('a deny in time from one tree beats a timeout in another (#289)', { skip: !
   writeFileSync(join(project, 'probity.config.ts'), "export default { rules: [function deny() { return { kind: 'violation', reason: 'denied in time' } }] }\n")
   symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
   const res = runHook(project, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }), payload: { tool_input: { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` } } })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.equal(res.reason, 'Probity: denied in time', slowStart(res.reason))
 })
 
@@ -1653,7 +1664,7 @@ test('a pipe holder that needs a moment to stop after the drain gets the grace p
   const holder = "const dir = process.argv[1]; process.on('SIGTERM', () => setTimeout(() => { require('fs').appendFileSync(require('path').join(dir, 'stopped'), 'yes'); process.exit(0) }, 100)); require('fs').writeFileSync(require('path').join(dir, 'ready'), ''); setInterval(() => {}, 1000)"
   const dir = ruleProject(t, `record(spawn(process.execPath, ['-e', ${JSON.stringify(holder)}, ROOT], { stdio: ['ignore', 'inherit', 'inherit'] }).pid); while (!existsSync(join(ROOT, 'ready'))) await new Promise((done) => setTimeout(done, 10)); return { kind: 'pass' }`)
   const res = runHook(dir)
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.equal(res.stdout, '')
   assert.ok(await waitFor(() => existsSync(join(dir, 'stopped')), 1000), 'the pipe holder was killed before it could finish')
   await assertGone(recorded(dir))
@@ -1719,7 +1730,7 @@ test('a deny printed by a child that then hangs is reported as a timeout (#289)'
   const deny = NOISY_DENY('printed, then hung')
   const dir = ruleProject(t, `await new Promise((done) => process.stdout.write(${JSON.stringify(deny)}, done)); record(process.pid); await sleep()`)
   const res = runHook(dir, { env: hookEnv({ PROBITY_CLAUDE_TIMEOUT_S: '2' }) })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.match(res.reason ?? '', /^Probity: Probity took longer than 2 seconds/)
 })
 
@@ -1779,7 +1790,7 @@ test('one decision line per call, from a private --debug file that is gone after
   const ids = [hookId(), hookId()]
   for (const id of ids) {
     const res = runHook(dir, { env: env({ PROBITY_HOOK_ID: id }) })
-    assert.equal(res.status, 0, res.stderr)
+    assert.equal(res.status, 0, res.error?.message ?? res.stderr)
     assert.equal(res.reason, 'Probity: debug=true')
   }
   for (const id of ids) {
@@ -1803,7 +1814,7 @@ test('the line names the file relative to its tree, never the content (#267)', a
   const { log, env } = logSetup(t)
   const id = hookId()
   const res = runHook(dir, { env: env({ PROBITY_HOOK_ID: id }), payload: { tool_name: 'Write', tool_input: { file_path: join(dir, 'src', 'A.kt'), content: 'CANARY-CONTENT' } } })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   const [line] = await linesWith(log, id)
   assert.deepEqual([line.tool, line.file, line.decision], ['Write', join('src', 'A.kt'), 'allow'])
   assert.ok(!readFileSync(log, 'utf8').includes('CANARY'))
@@ -1999,7 +2010,7 @@ test('a Bash call that writes into a second tree gives one line, with trees and 
   const { log, env } = logSetup(t)
   const id = hookId()
   const res = runHook(project, { env: env({ PROBITY_HOOK_ID: id }), payload: { tool_input: { command: `sed -i s/a/b/ ${join(sibling, 'src/A.kt')}` } } })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.equal(res.reason, 'Probity: sib')
   const [line, ...more] = await linesWith(log, id)
   assert.deepEqual(more, [])
@@ -2189,7 +2200,7 @@ test('a bare line leaves out the Kiro shim\'s stages, as it leaves out the tree 
   const { log, env } = logSetup(t)
   const id = hookId()
   const res = runDriven(dir, { env: env({ PROBITY_HOOK_ID: id, PROBITY_KIRO_HOOK_STARTED: '1797219455', PROBITY_KIRO_STAGES: 'worktree=1797219455.5' }), seams: { load: 'throw' } })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   const [line] = await linesWith(log, id)
   assert.deepEqual([line.harness, line.missing, 'kiro' in line], ['kiro', ['decision-line'], false], JSON.stringify(line))
 })
@@ -2243,7 +2254,7 @@ test('--debug a --debug: the later bare flag is dropped, so the call runs as it 
   const { log, env } = logSetup(t)
   const id = hookId()
   const res = runHook(dir, { env: env({ PROBITY_HOOK_ID: id }), args: ['--debug', 'a.jsonl', '--debug'] })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.equal(res.reason, 'Probity: judged')
   assert.equal(fileLines(join(dir, 'a.jsonl')).length, 1)
   await linesWith(log, id)
@@ -2300,7 +2311,7 @@ test('with no user ids, no --debug is taken over and no writer starts; the user 
   const dir = ruleProject(t, "return { kind: 'violation', reason: 'debug=' + process.argv[process.argv.indexOf('--debug') + 1] }")
   const { scratch, env } = logSetup(t)
   const res = runDriven(dir, { env: env(), args: ['--debug', 'mine.jsonl'], seams: { userIds: false } })
-  assert.equal(res.status, 0, res.stderr)
+  assert.equal(res.status, 0, res.error?.message ?? res.stderr)
   assert.equal(res.reason ?? reasonOf(res.stdout), `Probity: debug=${join(dir, 'mine.jsonl')}`)
   assert.equal(fileLines(join(dir, 'mine.jsonl')).length, 1)
   assert.deepEqual(res.handed, [], 'no line was handed off')
