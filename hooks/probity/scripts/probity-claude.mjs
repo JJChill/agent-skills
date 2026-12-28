@@ -115,8 +115,10 @@ import {
   readFileSync,
   readSync,
   readdirSync,
+  readlinkSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
   writeSync,
 } from 'node:fs'
@@ -306,12 +308,24 @@ export function preparePayload(raw, limits = {}, env = process.env) {
 
 const CONFIG_NAMES = ['ts', 'mts', 'js', 'mjs'].map((ext) => `probity.config.${ext}`)
 
-function canonical(path) {
+/** Where the symlink at `path` points, or null when it isn't one. */
+function linkTarget(path) {
+  try {
+    return resolve(realpathSync(dirname(path)), readlinkSync(path))
+  } catch {
+    return null
+  }
+}
+
+function canonical(path, depth = 0) {
   // Resolve symlinks on the longest existing prefix (a file being
   // created does not exist yet), so paths compare like the project dir.
+  // A link whose target does not exist yet is followed too (#324).
   let head = resolve(path)
   const tail = []
   while (!existsSync(head) && dirname(head) !== head) {
+    const target = depth < 40 ? linkTarget(head) : null
+    if (target !== null) return join(canonical(target, depth + 1), ...tail)
     tail.unshift(basename(head))
     head = dirname(head)
   }
@@ -371,7 +385,10 @@ function listWorktrees(dir) {
  * file (for a command, the session's cwd), when it lies below
  * `projectDir` and has its own Probity config. Outside `projectDir`, the
  * worktree of the project's repository that holds that path (a sibling
- * made with `git worktree add ../<name>`), when it has its own config. A
+ * made with `git worktree add ../<name>`), when it has its own config.
+ * Else, for a path written below one of those trees that a symlink takes
+ * outside them, the repository it lands in, when it has its own config that
+ * no other user can have written (#324). A file goes by where it lands. A
  * command's directory is its `git -C <dir>` or leading `cd <dir> &&`,
  * else the session's cwd.
  */
@@ -386,16 +403,47 @@ export function probityDirectory(payload, projectDir) {
   else if (cwd) start = cwd
   else return null
   const project = canonical(projectDir)
+  const folder = canonical(start)
+  // A file that is itself a link lands elsewhere than its folder (#324).
+  // Where it lands decides, unless no config there can be used.
+  const landing = file ? dirname(canonical(join(start, basename(file)))) : folder
+  const tree = coveringTree(landing, start, project) ?? (landing === folder ? null : coveringTree(folder, start, project))
+  return tree === project ? null : tree
+}
+
+/** The tree whose config covers the folder `target` (canonical), reached by
+ *  `start` as written: `project` for its own files, null when none does. */
+function coveringTree(target, start, project) {
   const hasConfig = (dir) => CONFIG_NAMES.some((name) => existsSync(join(dir, name)))
-  const target = canonical(start)
   for (let dir = target; isBelow(project, dir); dir = dirname(dir)) {
     if (existsSync(join(dir, '.git'))) return hasConfig(dir) ? dir : null
   }
-  if (target === project || isBelow(project, target)) return null
+  if (target === project || isBelow(project, target)) return project
   const sibling = worktreeRoots(project)
     .filter((root) => root !== project && (root === target || isBelow(root, target)))
     .sort((a, b) => b.length - a.length)[0]
-  return sibling && hasConfig(sibling) ? sibling : null
+  if (sibling) return hasConfig(sibling) ? sibling : null
+  if (!isWrittenBelow([project, ...worktreeRoots(project)], start)) return null
+  let linked = target
+  while (!existsSync(join(linked, '.git')) && dirname(linked) !== linked) linked = dirname(linked)
+  const config = CONFIG_NAMES.map((name) => join(linked, name)).find((path) => existsSync(path))
+  return config && isOurs(linked) && isOurs(config) ? linked : null
+}
+
+/** Whether `path` as written, links not followed, is one of `roots` (canonical) or below it. */
+function isWrittenBelow(roots, path) {
+  for (let dir = resolve(path); ; dir = dirname(dir)) {
+    if (roots.includes(canonical(dir))) return true
+    if (dirname(dir) === dir) return false
+  }
+}
+
+/** Whether only this user, its group or root can have written `path`: a
+ *  link can lead to a shared folder, and a config there is code (#324). */
+function isOurs(path) {
+  if (typeof process.getuid !== 'function') return true
+  const { uid, mode } = statSync(path)
+  return (uid === process.getuid() || uid === 0) && (mode & 0o002) === 0
 }
 
 /**
@@ -468,8 +516,12 @@ export function landedInput(input, root, landedWithin) {
 export function writtenTrees(payload, projectDir, workDir, shellWritePaths) {
   const skip = canonical(workDir)
   const trees = new Set()
-  for (const { tree } of writeTargets(payload, projectDir, shellWritePaths)) {
-    if (tree && tree !== skip) trees.add(tree)
+  const project = canonical(projectDir)
+  for (const { file, tree } of writeTargets(payload, projectDir, shellWritePaths)) {
+    // `mv` and `ln -sf` replace a link itself, so the tree that holds it counts too (#324).
+    const folder = canonical(dirname(file))
+    const holder = dirname(canonical(file)) === folder ? null : coveringTree(folder, dirname(file), project)
+    for (const each of [tree, holder]) if (each && each !== skip) trees.add(each)
   }
   return [...trees]
 }
