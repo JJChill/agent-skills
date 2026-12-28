@@ -102,7 +102,7 @@ A custom git adapter can supply `mrHasPipeline`. See [options.md](docs/options.m
 - **Before:** the record was read whenever the transcript was missing, on any machine and under Kiro, whatever its owner or mode.
 - **Now:** it is read only when `CLAUDE_CODE_REMOTE` is `true`, which Claude Code sets in cloud sessions, and never under Kiro. It must be a regular file with mode `0600` and one link, owned by the user the hook runs as. Otherwise a missing transcript is an empty history, so the commit gate asks for a test run.
 - **Still open:** in a cloud session an agent with a free-form shell can append to its own record, as it can to a local transcript.
-- **Migration:** none for Claude Code. If you run `probity-claude` in a container of your own that has no transcript, set the variable on the wrapper itself, after the `cd`: `cd "$CLAUDE_PROJECT_DIR" && CLAUDE_CODE_REMOTE=true ./node_modules/.bin/probity-claude`.
+- **Migration:** none for Claude Code. If you run `probity-claude` in a container of your own that has no transcript, set the variable on the wrapper itself, after the `cd`: `cd "$CLAUDE_PROJECT_DIR" && CLAUDE_CODE_REMOTE=true ./node_modules/.bin/probity-claude`. From plugin 0.6.51 the plugin's session-record hook checks the variable too, so set it in the environment Claude Code starts in, not only on the wrapper ([#383](https://github.com/JJChill/agent-skills/issues/383)).
 
 ## 0.4.83
 

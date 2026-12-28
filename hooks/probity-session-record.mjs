@@ -8,10 +8,11 @@
 // container, so every history rule saw an empty session and the commit gate
 // denied every commit, even right after a green run (#338).
 //
-// When the payload's transcript is missing, this hook appends the call it
-// was given to a substitute transcript, in the transcript's own format: one
-// `tool_use` line and one `tool_result` line per tool call, a user `text`
-// line per prompt. probity-claude (`scripts/probity-claude.mjs` in the
+// In a cloud session (CLAUDE_CODE_REMOTE is `true`), when the payload's
+// transcript is missing, this hook appends the call it was given to a
+// substitute transcript, in the transcript's own format: one `tool_use`
+// line and one `tool_result` line per tool call, a user `text` line per
+// prompt. probity-claude (`scripts/probity-claude.mjs` in the
 // probity-rules package) reads it in place of the missing transcript. When
 // the transcript exists, nothing is written.
 //
@@ -110,6 +111,9 @@ export function linesFor(payload) {
 /** Appends the payload's lines to its session record when its transcript is missing. Returns the path written, or null. */
 export function record(payload, env = process.env) {
   if (env.PROBITY_SESSION_RECORD === 'off') return null
+  // probity-claude reads the record only there. Locally a new session's
+  // first prompt comes before its transcript file, and was left here (#383).
+  if (env.CLAUDE_CODE_REMOTE !== 'true') return null
   const transcript = payload?.transcript_path
   if (typeof transcript === 'string' && transcript !== '' && existsSync(transcript)) return null
   const path = sessionRecordPath(payload, env)

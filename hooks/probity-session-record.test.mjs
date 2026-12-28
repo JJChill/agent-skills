@@ -14,7 +14,8 @@ const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'probity-session-re
 function setup(t) {
   const dir = mkdtempSync(join(tmpdir(), 'probity-record-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
-  const env = { PROBITY_SESSION_RECORD_DIR: join(dir, 'record') }
+  // Claude Code sets CLAUDE_CODE_REMOTE=true in a cloud session, and not locally.
+  const env = { PROBITY_SESSION_RECORD_DIR: join(dir, 'record'), CLAUDE_CODE_REMOTE: 'true' }
   const missing = join(dir, 'host', 'session-1.jsonl')
   return { dir, env, missing }
 }
@@ -94,6 +95,15 @@ test('should keep the directory 0700 and the file 0600', (t) => {
   const path = record(bash({ transcript_path: missing }), env)
   assert.equal(statSync(env.PROBITY_SESSION_RECORD_DIR).mode & 0o777, 0o700)
   assert.equal(statSync(path).mode & 0o777, 0o600)
+})
+
+test('should record nothing outside a cloud session, where nothing reads the record (#383)', (t) => {
+  const { env, missing } = setup(t)
+  const prompt = { hook_event_name: 'UserPromptSubmit', session_id: 'session-1', transcript_path: missing, prompt: 'fix it' }
+  for (const remote of [undefined, '', 'false', '1']) {
+    assert.equal(record(prompt, { ...env, CLAUDE_CODE_REMOTE: remote }), null, String(remote))
+  }
+  assert.equal(existsSync(env.PROBITY_SESSION_RECORD_DIR), false)
 })
 
 test('should record nothing when switched off', (t) => {
