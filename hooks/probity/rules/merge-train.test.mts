@@ -152,6 +152,10 @@ test('should leave merges into other branches alone, and hold a protected one wh
   assert.equal((await judge('glab api -X PUT projects/group%2Frepo/merge_requests/42/merge', other)).kind, 'pass')
   assert.equal((await judge('glab api -X PUT projects/:id/merge_requests/43/merge', other)).kind, 'pass')
   assert.deepEqual(asked, [['42', undefined], ['42', 'group/repo'], ['43', undefined]])
+  asked.length = 0
+  assert.equal((await judge('GITLAB_REPO= glab api -X PUT projects/:id/merge_requests/43/merge', other)).kind, 'pass', 'an empty GITLAB_REPO')
+  assert.equal((await judge('glab api -X PUT projects/group%2Fmy%2Eapp/merge_requests/42/merge', other)).kind, 'pass')
+  assert.deepEqual(asked, [['43', undefined], ['42', 'group/my.app']])
   const docsOnly = fakeGitLab({ mrFiles: () => ['docs/a.md'] })
   assert.equal((await judge('glab mr merge 42 -y --auto-merge=false', docsOnly)).kind, 'violation')
 })

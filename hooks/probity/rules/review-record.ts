@@ -583,6 +583,9 @@ type Merge = {
   /** #388: set when a fetch earlier in the command moves refs after the gate
    *  has read them, to the local branches it moves with the remote ones. */
   fetched?: string[]
+  /** #403: the project `GITLAB_REPO` names in the command. glab uses it
+   *  without `-R`, and the gate's own glab doesn't see it. */
+  gitlabRepo?: string
 }
 
 const THROUGH_XARGS =
@@ -591,9 +594,12 @@ const THROUGH_XARGS =
 /** `unknown`: the name given to `git checkout`, when git knows no such name (#388). */
 type Switch = { branch: string | null; head: string; unknown?: string }
 
-/** #388: what a command does to refs before a merge in it: the branches it
- *  makes, and `Merge.fetched`. */
-type RefChanges = { created: string[]; fetched?: string[] }
+/** What a command does before a merge in it: to refs, the branches it makes
+ *  and `Merge.fetched` (#388), and to the shell's `GITLAB_REPO` (#403). */
+type RefChanges = { created: string[]; fetched?: string[]; gitlabRepo?: ShellVariable }
+
+/** glab sees the value only when it is exported. */
+type ShellVariable = { value: string | undefined; exported: boolean }
 
 /** A `git branch` option that lists or deletes. */
 const MAKES_NO_BRANCH = /^(?:-[dDl]|--(?:delete|list|(?:no-)?contains|(?:no-)?merged|points-at))$/
@@ -635,6 +641,20 @@ function dashCDir(dir: string, target: string): string {
   } catch {
     return text
   }
+}
+
+/** The last value `words` assign to the variable `name`. */
+function assigned(name: string, words: string[]): string | undefined {
+  return words.filter((word) => word.startsWith(`${name}=`)).at(-1)?.slice(name.length + 1)
+}
+
+/** `GITLAB_REPO` after a step of `words` that only sets, exports or unsets variables. */
+function afterShellStep(before: ShellVariable | undefined, builtin: string, words: string[]): ShellVariable | undefined {
+  const value = assigned('GITLAB_REPO', words)
+  if (value === undefined && !words.includes('GITLAB_REPO')) return before
+  if (builtin === 'unset') return undefined
+  const exports = builtin === 'export' || (builtin !== '' && words.some((word) => /^-\w*x/.test(word)))
+  return { value: value ?? before?.value, exported: exports || (before?.exported ?? false) }
 }
 
 function checkedOut(git: ReviewRecordGit, dir: string): string | undefined {
@@ -709,11 +729,16 @@ function findMerges(
     } else if (name === 'gh') {
       const args = forgeMergeArgs(words, 'pr', ['merge'])
       if (args) merges.push({ kind: 'gh', dir, args, stdin: simple.stdin, xargs })
+    } else if (name === '' || /^(?:export|declare|typeset|unset)$/.test(name)) {
+      refs.gitlabRepo = afterShellStep(refs.gitlabRepo, name, simple.words)
     } else if (name === 'glab') {
+      const exported = refs.gitlabRepo?.exported ? refs.gitlabRepo.value : undefined
+      const gitlabRepo = assigned('GITLAB_REPO', simple.words.slice(0, simple.words.length - typed.length)) ?? exported
       const args = forgeMergeArgs(words, 'mr', ['merge', 'accept'])
-      if (args) merges.push({ kind: 'glab', dir, args, stdin: simple.stdin, xargs })
-      else if (MERGE_ENDPOINT.test(glabApi(words.slice(1)).endpoint)) {
-        merges.push({ kind: 'glab-api', dir, args: words.slice(1), stdin: simple.stdin, xargs })
+      if (args) merges.push({ kind: 'glab', dir, args, stdin: simple.stdin, xargs, gitlabRepo })
+      const { endpoint } = glabApi(words.slice(1))
+      if (MERGE_ENDPOINT.test(endpoint) || TRAIN_ENDPOINT.test(endpoint)) {
+        merges.push({ kind: 'glab-api', dir, args: words.slice(1), stdin: simple.stdin, xargs, gitlabRepo })
       }
     }
   }
@@ -871,11 +896,16 @@ function glabMerge(argv: string[]): { mr?: string; repo?: string; message?: stri
   return out
 }
 
+/** #390: the line that lets a specs change with no code through. */
+const NO_PAIRED_CODE = /^Paired-code: none \([^)\n]*\S[^\n]*\)[ \t]*$/m
+
 export type MrHead = { project: string; commit: string; squash: boolean }
 
 /** #380: GitLab's merge endpoint, any part before `/merge` perhaps in a
  *  variable or a substitution. */
 const MERGE_ENDPOINT = /(?:\/merge_requests\/|[$`]).+\/merge(?:\.json)?\/*(?:\?|$)/
+/** #403: the endpoint that adds a merge request to a merge train, on POST. */
+const TRAIN_ENDPOINT = /\/merge_trains\/merge_requests\//
 
 const GLAB_API_VALUE = new Set(['-X', '--method', '-f', '--raw-field', '-F', '--field', '-H', '--header', '--hostname', '--input', '--form', '--output', '--placeholder'])
 
@@ -884,7 +914,7 @@ const GLAB_API_VALUE = new Set(['-X', '--method', '-f', '--raw-field', '-F', '--
  *  when a request body comes from a file or stdin, `host` when it names one. */
 function glabApi(argv: string[]): { endpoint: string; method: string; params: URLSearchParams; input: boolean; host: boolean } {
   const args = separateFlags(argv, GLAB_API_VALUE)
-  const out = { endpoint: '', method: 'GET', params: new URLSearchParams(), input: false, host: false }
+  const out = { endpoint: '', method: '', params: new URLSearchParams(), input: false, host: false }
   const positional: string[] = []
   for (let k = 0; k < args.length; k++) {
     const arg = args[k]!
@@ -903,6 +933,8 @@ function glabApi(argv: string[]): { endpoint: string; method: string; params: UR
       out.params.append(name, rest.join('='))
     }
   }
+  // glab sends a POST when there are fields and no method.
+  out.method ||= out.input || out.params.size > 0 ? 'POST' : 'GET'
   if (positional[0] === 'api') out.endpoint = positional[1] ?? ''
   new URLSearchParams(out.endpoint.split('?')[1]).forEach((value, name) => out.params.append(name, value))
   return out
@@ -1259,7 +1291,7 @@ export function requireReviewRecord(
   }
 
   return async function requireReviewRecord(action): Promise<RuleResult> {
-    if (action.kind !== 'command' || !/\b(merge|accept)\b/.test(action.command)) return { kind: 'pass' }
+    if (action.kind !== 'command' || !/\b(merge|accept|merge_trains)\b/.test(action.command)) return { kind: 'pass' }
     if (HELP_ONLY.test(action.command)) return { kind: 'pass' }
     // Shells disagree on where a `$(…)` ends, so both readings have to pass.
     const plain = findMerges(action.command, false, git)
@@ -1384,32 +1416,68 @@ export function requireReviewRecord(
     const head = glab.mrHead(mr, repo, dir)
     if (head.project.toLowerCase() !== specsProject.toLowerCase()) return undefined
     if (rewrites || head.squash) {
-      return `${codeProject} points at a commit of this specs merge request, and a squash or rebase lands a new commit in its place. Merge it without --squash or --rebase, and with squashing turned off on the merge request or in the project's settings.`
+      return `${codeProject} points at a commit of this specs merge request, and a squash or rebase lands a new commit in its place. Merge it without --squash or --rebase (in an API call, without \`squash\` or an \`--input\` body), and with squashing turned off on the merge request or in the project's settings.`
     }
     const landed = glab.submoduleCommit(codeProject, submodulePath, codeBranch, dir)
     if (glab.containsCommit(specsProject, landed, head.commit, dir)) return undefined
-    return `${codeProject} ${codeBranch} has not landed this specs merge request yet: its \`${submodulePath}\` submodule points at ${landed.slice(0, 12)}, which doesn't contain the merge request's head ${head.commit.slice(0, 12)}. Merge the code merge request that points at that commit first, then this one in a separate command once it has landed. If its code has already landed and only the target branch was merged in since, or the change needs no code, such as a wording fix, say so on a line of the merge message: \`Paired-code: none (<reason>)\`.`
+    return `${codeProject} ${codeBranch} has not landed this specs merge request yet: its \`${submodulePath}\` submodule points at ${landed.slice(0, 12)}, which doesn't contain the merge request's head ${head.commit.slice(0, 12)}. Merge the code merge request that points at that commit first, then this one in a separate command once it has landed. If its code has already landed and only the target branch was merged in since, or the change needs no code, such as a wording fix, say so on a line of the merge message (\`-m\`, or \`merge_commit_message\` in an API merge; a merge-train call takes no message, so use \`glab mr merge\` there):\`Paired-code: none (<reason>)\`.`
   }
 
-  /** Judged only for the merge train: the record check doesn't read API merges. */
-  function judgeGlabApiMerge({ dir, args }: Merge): RuleResult | undefined {
-    if (!options.requireMergeTrain) return undefined
+  /** The refusal for a specs MR that can't merge yet, or that can't be checked. */
+  function pairedViolation(paired: PairedSpecs, rewrites: boolean, mr: string | undefined, repo: string | undefined, dir: string): RuleResult | undefined {
+    let unpaired: string | undefined
+    try {
+      unpaired = unpairedSpecs(paired, rewrites, mr, repo, dir)
+    } catch (error) {
+      const { specsProject, codeProject } = paired
+      unpaired = `The gate couldn't check whether this is a ${specsProject} merge request that ${codeProject} has landed (${error instanceof Error ? error.message : String(error)}). Name the merge request by its number, check that \`glab\` can read both projects, and run this again.`
+    }
+    return unpaired ? { kind: 'violation', reason: unpaired } : undefined
+  }
+
+  /** Judged for the merge train and the paired specs: the record check doesn't read API merges. */
+  function judgeGlabApiMerge({ dir, args, xargs, gitlabRepo }: Merge): RuleResult | undefined {
     const { endpoint, method, params, input, host } = glabApi(args)
-    if (/^(?:GET|HEAD|POST|PATCH|DELETE)$/.test(method)) return undefined // GitLab merges on PUT
+    const train = TRAIN_ENDPOINT.test(endpoint)
+    // GitLab merges on PUT, and adds to a train on POST.
+    if ((train ? /^(?:GET|HEAD|PUT|PATCH|DELETE)$/ : /^(?:GET|HEAD|POST|PATCH|DELETE)$/).test(method)) return undefined
     const auto = params.getAll('auto_merge')
     const joins = auto.length > 0 && auto.every((value) => value === 'true')
     const skips = params.getAll('skip_merge_train').some((value) => value !== 'false')
-    if (joins && !skips && !input) return undefined
+    const outsideTrain = options.requireMergeTrain && !train && !(joins && !skips && !input)
+    if (!outsideTrain && !options.pairedSpecs) return undefined
+    // `:id` and `:fullpath` stand for the current repository. `glab mr view`
+    // takes no numeric project, other placeholder or other host's URL.
+    let named = host ? null : /^\/?projects\/(?:(?::id|:fullpath)|([^/:$]+%2F[^/:$]+))\/(?:merge_trains\/)?merge_requests\/(\d+)(?:[/?]|$)/i.exec(endpoint)
+    if (named?.[1] === undefined && gitlabRepo) named = null // `:id` may stand for that project
+    let repo: string | undefined
     let base: string | undefined
     try {
-      // `:id` and `:fullpath` stand for the current repository. `glab mr view`
-      // takes no numeric project, other placeholder or other host's URL.
-      const [, current, path, mr] = /^\/?projects\/(?:(:id|:fullpath)|([^/:$]+%2F[^/:$]+))\/merge_requests\/(\d+)\/merge/i.exec(endpoint)!
-      if (!host) base = glab.mrBase(mr, current ? undefined : decodeURIComponent(path!), dir)
+      if (named?.[1]) repo = decodeURIComponent(named[1])
+      if (named) base = glab.mrBase(named[2], repo, dir)
     } catch {
       base = undefined // unknown: enforce (fail safe)
     }
     if (base !== undefined && !protectedBranches.includes(base)) return undefined
+    if (!outsideTrain && options.pairedSpecs) {
+      const { specsProject } = options.pairedSpecs
+      if (xargs) {
+        return {
+          kind: 'violation',
+          reason: `\`xargs\` adds arguments the gate can't see to this API call, so it can't check whether it merges a ${specsProject} merge request whose code has landed. Merge with \`glab mr merge <number> -R <group>/<project>\` instead.`,
+        }
+      }
+      // GitLab uses the last message given, and takes none for a merge train.
+      const messages = train ? [] : params.getAll('merge_commit_message')
+      if (messages.length > 0 && messages.every((text) => NO_PAIRED_CODE.test(unwrap(text)))) return undefined
+      // A request body can ask for a squash too.
+      const rewrites = input || params.getAll('squash').some((value) => value !== 'false')
+      if (named) return pairedViolation(options.pairedSpecs, rewrites, named[2], repo, dir)
+      return {
+        kind: 'violation',
+        reason: `The gate can't tell which project or merge request this API call merges, so it can't check whether it is a ${specsProject} one whose code has landed. Merge with \`glab mr merge <number> -R <group>/<project>\` instead.`,
+      }
+    }
     const unknown = base === undefined ? " The gate couldn't look up its target branch, so it treats it as protected." : ''
     return trainViolation(
       base,
@@ -1417,9 +1485,9 @@ export function requireReviewRecord(
     )
   }
 
-  function judgeGlabMerge({ dir, args, xargs }: Merge): RuleResult | undefined {
+  function judgeGlabMerge({ dir, args, xargs, gitlabRepo }: Merge): RuleResult | undefined {
     if (xargs) return violation('a protected branch', [THROUGH_XARGS])
-    const { mr, repo, message, mergesNow, rewrites } = glabMerge(args)
+    const { mr, repo = gitlabRepo, message, mergesNow, rewrites } = glabMerge(args)
     let base: string | undefined
     try {
       base = glab.mrBase(mr, repo, dir)
@@ -1429,16 +1497,9 @@ export function requireReviewRecord(
     if (base !== undefined && !protectedBranches.includes(base)) return undefined
     const skips = options.requireMergeTrain ? skipsMergeTrain(mergesNow, () => glab.mrHasPipeline(mr, repo, dir)) : undefined
     if (skips) return trainViolation(base, skips)
-    const noCode = /^Paired-code: none \([^)\n]*\S[^\n]*\)[ \t]*$/m.test(message ?? '')
-    if (options.pairedSpecs && !noCode) {
-      let unpaired: string | undefined
-      try {
-        unpaired = unpairedSpecs(options.pairedSpecs, rewrites, mr, repo, dir)
-      } catch (error) {
-        const { specsProject, codeProject } = options.pairedSpecs
-        unpaired = `The gate couldn't check whether this is a ${specsProject} merge request that ${codeProject} has landed (${error instanceof Error ? error.message : String(error)}). Name the merge request by its number, check that \`glab\` can read both projects, and run this again.`
-      }
-      if (unpaired) return { kind: 'violation', reason: unpaired }
+    if (options.pairedSpecs && !NO_PAIRED_CODE.test(message ?? '')) {
+      const unpaired = pairedViolation(options.pairedSpecs, rewrites, mr, repo, dir)
+      if (unpaired) return unpaired
     }
     if (!touchesEnforced(() => glab.mrFiles(mr, repo, dir))) return undefined
     const target = base ?? 'a protected branch'
