@@ -4,7 +4,8 @@ import { basename, dirname, join, relative, sep } from 'node:path'
 
 import type { Action, Rule, RuleContext, RuleResult } from '@nizos/probity'
 
-import { isGitCommit, nestedCommitTree } from './commit-target.js'
+import { committedAsStaged } from './commit-files.js'
+import { canonical, gitToplevel, isGitCommit, nestedCommitTree } from './commit-target.js'
 import { transcriptLimitViolation } from './gates.js'
 
 /**
@@ -49,12 +50,32 @@ function skipsDir(name: string, inSource: boolean): boolean {
 function isScanned(path: string): boolean {
   let tree = dirname(path)
   while (tree !== dirname(tree) && !existsSync(join(tree, '.git'))) tree = dirname(tree)
+  return isReached(relative(tree, dirname(path)).split(sep))
+}
+
+function isReached(dirs: string[]): boolean {
   let inSource = false
-  for (const name of relative(tree, dirname(path)).split(sep)) {
+  for (const name of dirs) {
     if (skipsDir(name, inSource)) return false
     inSource ||= SOURCE_DIRS.has(name)
   }
   return true
+}
+
+/** The files below `dir` with staged changes whose staged version carries
+ *  `marker`, relative to it (#397); none when git can't say. */
+function stagedMarkedFiles(dir: string, filePattern: RegExp, marker: RegExp): string[] {
+  const git = (...args: string[]) =>
+    execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 })
+  try {
+    const changed = new Set(git('diff', '--cached', '--relative', '--no-renames', '--name-only', '-z').split('\0'))
+    return git('grep', '--cached', '-lzF', '--no-color', '--no-full-name', '--no-recurse-submodules', '-e', 'probity:')
+      .split('\0')
+      .filter((file) => changed.has(file) && filePattern.test(file) && isReached(file.split('/').slice(0, -1)))
+      .filter((file) => marker.test(git('show', `:./${file}`)))
+  } catch {
+    return [] // no match, or no repository
+  }
 }
 
 function walkFiles(dir: string, out: string[] = [], top = true, inSource = false): string[] {
@@ -103,7 +124,7 @@ function markedFiles(
 ): string[] {
   return roots.flatMap((root) => {
     const scanned = nestedCommitTree(command, root) ?? root
-    return walkFiles(scanned)
+    const onDisk = walkFiles(scanned)
       .filter((file) => filePattern.test(file))
       .filter((file) => {
         try {
@@ -113,7 +134,24 @@ function markedFiles(
         }
       })
       .map((file) => relative(scanned, file).split(sep).join('/'))
+    const staged = stagedMarkedFiles(scanned, filePattern, marker).filter((file) => !onDisk.includes(file))
+    if (staged.length === 0) return onDisk
+    const top = gitToplevel(scanned) ?? scanned
+    const below = relative(canonical(top), canonical(scanned)).split(sep).join('/')
+    const prefix = below ? `${below}/` : ''
+    const recorded = committedAsStaged(command, process.cwd(), top, staged.map((file) => prefix + file))
+    return [...onDisk, ...recorded.map((file) => `${file.slice(prefix.length)}${STAGED}`)]
   })
+}
+
+const STAGED = ' (staged)'
+
+/** The end of a refusal: the files {@link markedFiles} found, one a line. */
+function listOutstanding(files: string[]): string {
+  const advice = files.some((file) => file.endsWith(STAGED))
+    ? ' A file marked (staged) has no marker on disk, but the commit would take the version staged earlier, which has one: run `git add <file>` in a command of its own first.'
+    : ''
+  return `${advice}\n${files.map((file) => `    ${file}`).join('\n')}`
 }
 
 /**
@@ -173,17 +211,24 @@ export function withMutationProbe(rule: Rule): Rule {
   return wrapped
 }
 
-/** The file as last committed; absent, so that all of it is new, when it
- *  never was or was committed with its marker. */
+/** The file as last committed, at its old path after an uncommitted
+ *  `git mv` (#397); absent, so that all of it is new, when it never was or
+ *  was committed with its marker. */
 function committed(path: string): { kind: 'present'; content: string } | { kind: 'absent' } {
   try {
     // Git keeps a link's target path as its content, and knows a path by one letter case.
     const file = realpathSync.native(path)
-    const content = execFileSync('git', ['-C', dirname(file), 'show', `HEAD:./${basename(file)}`], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      maxBuffer: 64 * 1024 * 1024,
-    })
+    const git = (...args: string[]) =>
+      execFileSync('git', ['-C', dirname(file), ...args], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        maxBuffer: 64 * 1024 * 1024,
+      })
+    const now = git('rev-parse', '--show-prefix').replace(/\n$/, '') + basename(file)
+    // Each rename is three fields: its score, the old path and the new one.
+    const renames = git('diff', '--cached', '--no-relative', '-M', '--diff-filter=R', '--name-status', '-z', 'HEAD', '--').split('\0')
+    const at = renames.findIndex((field, k) => k % 3 === 2 && field === now)
+    const content = git('show', `HEAD:${at < 0 ? now : renames[at - 1]}`)
     return MUTATION_PROBE_MARKER.test(content) ? { kind: 'absent' } : { kind: 'present', content }
   } catch {
     return { kind: 'absent' }
@@ -409,13 +454,13 @@ export function enforceProbeReversion(options: {
     return {
       kind: 'violation',
       reason:
-        'Mutation probe(s) still on disk — a deliberate break made to ' +
+        'Mutation probe(s) still on disk or staged — a deliberate break made to ' +
         'prove a test bites must be undone before committing. For ' +
         'each, restore the original code with the edit tool and leave ' +
         'the marker, run the tests, then delete the marker comment. git ' +
         'checkout -- <file> also works, but only for a file with no other ' +
-        'uncommitted work: it reverts the whole file.\n' +
-        outstanding.map((file) => `    ${file}`).join('\n'),
+        'uncommitted work: it reverts the whole file.' +
+        listOutstanding(outstanding),
     }
   }
 }
@@ -779,12 +824,12 @@ export function enforceCharacterizationResolution(options: {
     return {
       kind: 'violation',
       reason:
-        'Characterization marker(s) still on disk — a first test for ' +
+        'Characterization marker(s) still on disk or staged — a first test for ' +
         'pre-existing behavior must be proven to bite before it lands: ' +
         'mutation-probe the production path, watch the marked test ' +
         'fail, revert the probe, then remove the marker (the removal ' +
-        'is checked against the recorded red):\n' +
-        outstanding.map((file) => `    ${file}`).join('\n'),
+        'is checked against the recorded red).' +
+        listOutstanding(outstanding),
     }
   }
 }

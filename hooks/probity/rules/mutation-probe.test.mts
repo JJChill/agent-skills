@@ -71,6 +71,35 @@ test('the write that removes the marker is judged against the last commit', asyn
   }
 })
 
+// #397: nothing is committed at the new path, so all of it read as new.
+test('the write that removes the marker from a renamed file is judged against the file as committed at its old path', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'probe-rename-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const git = (...args: string[]) => execFileSync('git', ['-C', root, '-c', 'user.name=t', '-c', 'user.email=t@example.com', ...args])
+  const original = `${Array.from({ length: 9 }, (_, n) => `fun part${n}() = ${n}`).join('\n')}\nfun total() = 1\n`
+  const broken = original.replace('total() = 1', 'total() = 2 // probity: mutation-probe')
+  mkdirSync(join(root, 'old'))
+  mkdirSync(join(root, 'new'))
+  writeFileSync(join(root, 'old/Prix é.kt'), original)
+  git('init', '-q')
+  git('add', '.')
+  git('commit', '-q', '-m', 'x')
+  git('mv', 'old/Prix é.kt', 'new/Total é.kt')
+  writeFileSync(join(root, 'new/HEAD'), 'a file git could take for the commit\n')
+  const path = join(root, 'new/Total é.kt')
+  writeFileSync(path, broken)
+  const seen: unknown[] = []
+  const rule: Rule = async (action, context) => {
+    seen.push(await context?.readFile?.((action as { path: string }).path))
+    return { kind: 'pass' }
+  }
+  const disk = { readFile: async (file: string) => ({ kind: 'present', content: readFileSync(file, 'utf8') }) } as RuleContext
+  await roundTrips.withProbeExemption(rule)({ kind: 'write', path, content: original }, disk)
+  git('add', '.') // the break staged with the rename
+  await roundTrips.withProbeExemption(rule)({ kind: 'write', path, content: original }, disk)
+  assert.deepEqual(seen, [{ kind: 'present', content: original }, { kind: 'present', content: original }])
+})
+
 test('a marker in build output, which the commit gate skips, exempts nothing', async () => {
   const { rule } = denying('a domain rule in an adapter')
   const marked = (path: string) =>
@@ -171,6 +200,20 @@ test('the commit block names an edit-tool revert, not a whole-file checkout', (t
   assert.match(text, /Probe\.kt/)
   assert.match(text, /leave the marker/i)
   assert.match(text, /only for a file with no other uncommitted work/i)
+})
+
+// #397: the file on disk is already restored, so an edit clears nothing.
+test('the commit block says how to clear a marker that is only staged', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'probe-staged-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  writeFileSync(join(root, 'Probe.kt'), 'fun x() = 2 // probity: mutation-probe\n// probity: characterization\n')
+  execFileSync('git', ['-C', root, 'init', '-q'])
+  execFileSync('git', ['-C', root, 'add', '.'])
+  writeFileSync(join(root, 'Probe.kt'), 'fun x() = 1\n')
+  for (const gate of [enforceProbeReversion, roundTrips.enforceCharacterizationResolution]) {
+    const result = gate({ roots: [root] })({ kind: 'command', command: `git -C ${root} commit -m x` }) as { reason: string }
+    assert.match(result.reason, /^[^—]*still on disk or staged — .*marked \(staged\).*`git add <file>` in a command of its own/s, gate.name)
+  }
 })
 
 // `adapter/out` and `port/out` are common package names, not build output.

@@ -85,9 +85,11 @@ const abbreviates = (name: string, ...full: string[]) => name.length > 2 && full
  * substitutions other than the commit-message idiom, backticks,
  * parameter expansions in braces, background `&`, `||`, here-strings,
  * and heredocs whose delimiter isn't a plain word (or whose unquoted body
- * could run a substitution).
+ * could run a substitution). `breaks` collects where the text has a `;` or
+ * a newline between commands: past one, a command runs whether or not the
+ * one before it worked.
  */
-function flatText(command: string): string {
+function flatText(command: string, breaks: number[] = []): string {
   let out = ''
   let i = 0
   let pending: { delimiter: string; tabs: boolean; quoted: boolean }[] = []
@@ -141,7 +143,12 @@ function flatText(command: string): string {
     } else if (ch === '#' && atWordStart) {
       const end = command.indexOf('\n', i)
       i = end < 0 ? command.length : end
+    } else if (ch === ';') {
+      breaks.push(out.length)
+      out += ch
+      i++
     } else if (ch === '\n') {
+      if (!/(?:&&|\|)$/.test(out.trimEnd().slice(-2))) breaks.push(out.length) // else the list goes on
       out += ch
       i++
       for (const { delimiter, tabs, quoted } of pending) {
@@ -285,18 +292,26 @@ function isDirectory(path: string): boolean {
   }
 }
 
-type Walk = { commits: { dir: string; all: boolean }[]; stagings: Staging[]; written: string[] }
+/** An `add`, `stage`, `rm`, `mv` or `commit`, as run: the command's `at`th.
+ *  With `hidesFailure` (`!`, or a pipe after it), what follows runs even if it failed. */
+type Step = { dir: string; subcommand: string; args: string[]; specs: string[]; wholeTree: boolean; all: boolean; at: number; hidesFailure: boolean }
+/** `andList` numbers the list a command is in: the same for two joined by `&&` alone. */
+type Walk = { commits: { dir: string; all: boolean }[]; stagings: Staging[]; written: string[]; steps: Step[]; andList: (at: number) => number }
 
 /** The commits and staging in a flat command, each with the directory it runs in. */
 function walk(command: string, sessionDir: string, isTest: (command: string) => boolean): Walk {
-  const parts = parseShell(flatText(command))
+  const breaks: number[] = []
+  const text = flatText(command, breaks)
+  const parts = parseShell(text)
   if (/\bCDPATH\b/.test(command)) unreadable('CDPATH')
   // The gate lists git's own index, not one prepared elsewhere (#258).
   if (/\bGIT_INDEX_FILE=/.test(command)) unreadable('GIT_INDEX_FILE')
-  const found: Walk = { commits: [], stagings: [], written: [] }
+  // Parsed only when asked: a long script has many breaks.
+  const andList = (at: number) => breaks.filter((end) => parseShell(text.slice(0, end)).length <= at).length
+  const found: Walk = { commits: [], stagings: [], written: [], steps: [], andList }
   let dir = sessionDir
   let changedTree = false
-  for (const part of parts) {
+  for (const [at, part] of parts.entries()) {
     const start = commandStart(part)
     for (const word of part.words.slice(0, start + 1)) if (COMPOUND.has(word)) unreadable(word)
     for (const inner of part.substitutions) if (!/^cat <<-?[ \t]*'/.test(inner)) unreadable('substitution')
@@ -359,6 +374,8 @@ function walk(command: string, sessionDir: string, isTest: (command: string) => 
       const read = pathspecs(subcommand, rest)
       for (const spec of read.specs) if (UNREADABLE.test(spec)) unreadable(spec)
       const specs = read.wholeTree && read.specs.length === 0 ? [':/'] : read.specs
+      const hidesFailure = part.words.slice(0, start).includes('!') || parts.some((other) => other.pipedFrom === part)
+      found.steps.push({ dir: gitDir, subcommand, args: rest, specs, wholeTree: read.wholeTree, all: read.all, at, hidesFailure })
       if (subcommand === 'commit') found.commits.push({ dir: gitDir, all: read.all })
       if (specs.length > 0) {
         // A wide pathspec stages whatever an earlier command left in the tree.
@@ -444,4 +461,47 @@ export function commitFiles(command: string, sessionDir: string, isTest: (comman
     for (const file of git(where, ['ls-files', '-z', ...kinds, '--', ...specs]).split('\0')) if (file) add(where, file)
   }
   return [...files]
+}
+
+// `git add` flags that still take each file whole, as it is on disk.
+const WHOLE_FILE_FLAG = /^(?:-[Aufv]+|--(?:all|update|force|verbose))$/
+
+/**
+ * Which of the tracked `files`, relative to the top of the working tree
+ * at `top`, a `git commit` command records as they are staged now, rather
+ * than as they are on disk (#397). Disk versions go in with `-a`, a commit
+ * pathspec, or a `git add` before the commit. All of `files` when the
+ * command can't be read, makes several commits, or commits elsewhere.
+ */
+export function committedAsStaged(command: string, sessionDir: string, top: string, files: string[]): string[] {
+  try {
+    // Any other program is taken as leaving the tree alone: only files
+    // that are tracked already are asked about here.
+    const { steps, andList } = walk(command, sessionDir, () => true)
+    const commit = steps.at(-1)
+    if (commit?.subcommand !== 'commit' || commit.wholeTree || steps.filter((step) => step.subcommand === 'commit').length > 1) return files
+    // Options that turn `-a` off or make git read pathspecs otherwise.
+    if (commit.args.some((arg) => /^--no-al?l?$/.test(arg)) || /-pathspecs\b|_PATHSPECS=/.test(command)) return files
+    if (steps.some(({ dir }) => canonical(gitToplevel(dir) ?? '/') !== canonical(top))) return files
+    // A file tagged other than `H` (skip-worktree, assume-unchanged) isn't read from disk.
+    const tagged = git(top, ['--literal-pathspecs', 'ls-files', '-v', '-z', '--', ...files]).split('\0')
+    const ignored = files.filter((file) => !tagged.includes(`H ${file}`))
+    if (commit.all) return ignored
+    // Read loosely: taking a message for `--include` only blocks more.
+    const include = commit.args.some((arg) => /^-(?:[a-zA-Z]*i|-i)/.test(arg))
+    if (commit.specs.length > 0 && !include) return ignored
+    const fromDisk = new Set<string>()
+    const commitList = andList(commit.at)
+    for (const { dir, subcommand, args, specs, at, hidesFailure } of steps) {
+      const flags = args.slice(0, args.includes('--') ? args.indexOf('--') : undefined).filter((arg) => arg.startsWith('-'))
+      // An `add` that failed or never ran stops the commit only through `&&`.
+      const staged = /^(?:add|stage)$/.test(subcommand) && flags.every((flag) => WHOLE_FILE_FLAG.test(flag)) && !hidesFailure && andList(at) === commitList
+      const takesDisk = subcommand === 'commit' || staged
+      if (!takesDisk || specs.length === 0) continue
+      for (const file of git(dir, ['ls-files', '-z', '--full-name', '--', ...specs]).split('\0')) fromDisk.add(file)
+    }
+    return files.filter((file) => !fromDisk.has(file) || ignored.includes(file))
+  } catch {
+    return files
+  }
 }
