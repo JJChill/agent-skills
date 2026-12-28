@@ -7,7 +7,7 @@
     "test": "bash scripts/test-all.sh"
   },
   "devDependencies": {
-    "@jjchill/probity-rules": "^0.4.100",
+    "@jjchill/probity-rules": "^0.4.101",
     "@nizos/probity": "^1.10.1"
   }
 }
