@@ -16,6 +16,7 @@ import {
 } from './commit-target.js'
 import { commitAlias } from './commit-alias.js'
 import { commitFiles, UnreadableCommitPaths } from './commit-files.js'
+import { bringsInUncommitted, directIncomingCommit } from './incoming-commits.js'
 import { withJudgeTask } from './judge-task.js'
 import { sessionCwd } from './shell-writes.js'
 import { JUDGE_FAILURE_REASON, PROVIDER_UNAVAILABLE, isJudgeUnavailable, isUnjudgedDeny, judgeOutput } from './trace-forms.js'
@@ -722,6 +723,20 @@ export function requireGreenTestRun(options: {
           'Write the command out as `git commit …` instead.',
       }
     }
+    const uncommitted = directIncomingCommit(action.command, sessionCwd(process.cwd()), options.enforceForPaths)
+    if (uncommitted !== null) {
+      return {
+        kind: 'violation',
+        reason:
+          'This commits code from another commit or a patch before the suite has run on it. ' +
+          `Bring it in uncommitted, one commit at a time, with \`${uncommitted}\`, run the test suite, then \`git commit\` it. ` +
+          'For a cherry-pick, `git commit -C <commit>` keeps its author and message. ' +
+          'After a conflict, stage the resolution, run the suite and `git commit`.' +
+          (options.enforceForPaths
+            ? ' If it touches no code the suite covers, run it in a call of its own with no other options, so the path scope can apply.'
+            : ''),
+      }
+    }
     if (!isGitCommit(action.command)) return { kind: 'pass' }
     // Scope the gate to commits that stage code the suite validates.
     // On any error listing files, fall through and enforce (fail safe).
@@ -749,6 +764,14 @@ export function requireGreenTestRun(options: {
         return { kind: 'pass' }
       }
     }
+    if (bringsInUncommitted(action.command)) {
+      return {
+        kind: 'violation',
+        reason:
+          'This brings code in from another commit or a patch and commits it before a test run on it is recorded. ' +
+          'Bring it in first, run the test suite, then `git commit` in a command of its own.',
+      }
+    }
     let history
     try {
       history = (await ctx?.history?.()) ?? []
@@ -768,10 +791,17 @@ export function requireGreenTestRun(options: {
       const owner = owningTree(path, roots)
       return owner !== null && owner !== commitTree
     }
-    const lastWrite = history.reduce(
-      (last, event, index) => (event.kind === 'write' && !elsewhere(event.path) ? index : last),
-      -1,
-    )
+    // A `cherry-pick --no-commit` or the like changes the tree as a write
+    // does, so a run before it tested other code (issue #258).
+    const lastWrite = history.reduce((last, event, index) => {
+      if (event.kind === 'write') return elsewhere(event.path) ? last : index
+      if (event.kind !== 'command' || !bringsInUncommitted(event.command)) return last
+      if (elsewhere(leadingCdDirectory(event.command))) return last
+      // A run later in the same command did test the change.
+      const steps = splitTopLevelCommands(event.command)
+      const change = steps.reduce((at, step, k) => (bringsInUncommitted(step) ? k : at), steps.length)
+      return steps.slice(change + 1).some(isTestCommand) ? index - 1 : index
+    }, -1)
     const runs = history.filter(
       (event, index) =>
         index > lastWrite &&
