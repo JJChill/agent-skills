@@ -14,7 +14,7 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { PROBITY_MAX_TRANSCRIPT_BYTES, activeConfig, afterState, isInstallCommand, kiroFacts, landedInput, preparePayload, probityDirectory, sessionRecordPath, subagentTranscript, targetsConfig, transcriptTail, withoutRequestBlobs } from './probity-claude.mjs'
+import { PROBITY_MAX_TRANSCRIPT_BYTES, activeConfig, afterState, isInstallCommand, kiroFacts, landedInput, preparePayload, probityDirectory, sessionRecordPath, subagentTranscript, targetsConfig, transcriptTail, withoutRequestBlobs, writtenTrees } from './probity-claude.mjs'
 import { logFileName, repositoryKey } from './decision-log.mjs'
 import { record, sessionRecordPath as recorderPath } from '../../probity-session-record.mjs'
 import { landedWithin } from '../rules/landing.ts'
@@ -512,6 +512,131 @@ test('probityDirectory keeps the project for an unrelated outside path and a sib
   assert.ok(sibling)
 })
 
+// Issue #324: a repository linked into the project (`links/repo -> ../../repo`)
+// resolves outside it, so the project's config judged its edits, and one
+// with no rules let them all through.
+function linkedLayout(t, { config = 'export default {}\n' } = {}) {
+  const base = realpathSync(tempDir(t))
+  const project = join(base, 'project')
+  const repo = join(base, 'repo')
+  mkdirSync(join(project, 'links'), { recursive: true })
+  mkdirSync(join(project, '.git'))
+  writeFileSync(join(project, 'probity.config.ts'), 'export default {}\n')
+  mkdirSync(join(repo, 'src'), { recursive: true })
+  mkdirSync(join(repo, '.git'))
+  if (config !== null) writeFileSync(join(repo, 'probity.config.ts'), config)
+  writeFileSync(join(repo, 'src/A.kt'), 'class A\n')
+  symlinkSync('../../repo', join(project, 'links/repo'))
+  symlinkSync('../../repo/src', join(project, 'links/src'))
+  symlinkSync('../../repo/src/A.kt', join(project, 'links/A.kt'))
+  symlinkSync(project, join(base, 'alias'))
+  return { base, project, repo }
+}
+
+test('probityDirectory picks a repository linked into the project, reached through the link (#324)', (t) => {
+  const { base, project, repo } = linkedLayout(t)
+  const edit = (file_path, cwd = project) => probityDirectory({ cwd, tool_name: 'Edit', tool_input: { file_path } }, project)
+  const bash = (command, cwd = project) => probityDirectory({ cwd, tool_name: 'Bash', tool_input: { command } }, project)
+  assert.equal(edit(join(project, 'links/repo/src/A.kt')), repo)
+  assert.equal(edit('links/repo/src/new/B.kt'), repo, 'a new file, by relative path')
+  assert.equal(edit(join(project, 'links/src/A.kt')), repo, 'a link to a folder inside the repository')
+  assert.equal(edit(join(project, 'links/A.kt')), repo, 'a link to one file')
+  assert.equal(edit(join(base, 'alias/links/repo/src/A.kt')), repo, 'the project under another spelling')
+  assert.equal(bash('cd links/repo && git commit -m x'), repo)
+  assert.equal(bash('git -C links/repo commit -m x'), repo)
+  assert.equal(bash('ls', join(project, 'links/repo')), repo)
+  assert.equal(edit(join(repo, 'src/A.kt')), null, 'not through the link: outside the project, as before')
+  const bare = linkedLayout(t, { config: null })
+  assert.equal(probityDirectory({ cwd: bare.project, tool_name: 'Edit', tool_input: { file_path: 'links/repo/src/A.kt' } }, bare.project), null)
+})
+
+test('probityDirectory goes by where a linked file lands, whichever tree holds the link (#324)', (t) => {
+  const { project, repo } = linkedLayout(t)
+  const nested = join(project, 'nested')
+  for (const dir of ['nested/src', 'nested/.git', 'src']) mkdirSync(join(project, dir), { recursive: true })
+  writeFileSync(join(nested, 'probity.config.ts'), 'export default {}\n')
+  writeFileSync(join(nested, 'src/A.kt'), 'class A\n')
+  writeFileSync(join(project, 'src/A.kt'), 'class A\n')
+  const links = {
+    'links/New.kt': [join(repo, 'src/New.kt'), repo], // nothing there yet
+    'links/newdir': [join(repo, 'src/newdir'), repo],
+    'links/chain.kt': ['New.kt', repo],
+    'links/nestedA.kt': [join(nested, 'src/A.kt'), nested],
+    'nested/fileA.kt': [join(repo, 'src/A.kt'), repo],
+    'nested/main.kt': [join(project, 'src/A.kt'), null],
+    'links/own.kt': ['../src/A.kt', null],
+    'links/loop.kt': ['loop.kt', null],
+  }
+  const chosen = {}
+  const expected = {}
+  for (const [link, [to, tree]] of Object.entries(links)) {
+    symlinkSync(to, join(project, link))
+    const file_path = join(project, link, link.endsWith('newdir') ? 'B.kt' : '')
+    chosen[link] = probityDirectory({ cwd: project, tool_name: 'Write', tool_input: { file_path } }, project)
+    expected[link] = tree
+  }
+  assert.deepEqual(chosen, expected)
+  symlinkSync(join(project, 'src/A.kt'), join(repo, 'back.kt'))
+  const back = { cwd: project, tool_name: 'Write', tool_input: { file_path: 'links/repo/back.kt' } }
+  assert.equal(probityDirectory(back, project), null, 'a link in the repository back into the project')
+})
+
+test('probityDirectory keeps a worktree\'s own config for its link to a place with none to use (#324)', (t) => {
+  const { base, project, sibling } = siblingLayout(t)
+  const nested = join(project, 'nested')
+  for (const dir of [join(nested, '.git'), join(base, 'plain'), join(base, 'bare/.git'), join(base, 'open/.git'), join(project, 'src')]) mkdirSync(dir, { recursive: true })
+  writeFileSync(join(nested, 'probity.config.ts'), 'export default {}\n')
+  writeFileSync(join(base, 'open/probity.config.ts'), 'export default {}\n')
+  chmodSync(join(base, 'open/probity.config.ts'), 0o666)
+  for (const tree of [nested, sibling]) {
+    for (const [name, to, chosen] of [
+      ['plain.kt', join(base, 'plain/A.kt'), tree],
+      ['bare.kt', join(base, 'bare/A.kt'), tree],
+      ...(process.getuid ? [['open.kt', join(base, 'open/A.kt'), tree]] : []),
+      ['main.kt', join(project, 'src/A.kt'), null],
+    ]) {
+      symlinkSync(to, join(tree, name))
+      assert.equal(probityDirectory({ cwd: project, tool_name: 'Write', tool_input: { file_path: join(tree, name) } }, project), chosen, `${tree}: ${name}`)
+    }
+  }
+})
+
+// `mv x link` and `ln -sf x link` replace the link itself, not what it names.
+test('writtenTrees names the tree that holds a link as well as the one it lands in (#324)', (t) => {
+  const { project, sibling } = siblingLayout(t)
+  const repo = linkedLayout(t).repo
+  symlinkSync(join(repo, 'src/A.kt'), join(sibling, 'src/Link.kt'))
+  symlinkSync(join(repo, 'src/A.kt'), join(project, 'Link.kt'))
+  const trees = (file, workDir) => writtenTrees({ cwd: project, tool_name: 'Bash', tool_input: { command: 'mv' } }, project, workDir, () => [file]).sort()
+  assert.deepEqual(trees(join(sibling, 'src/Link.kt'), project), [repo, sibling].sort())
+  assert.deepEqual(trees(join(project, 'Link.kt'), sibling), [project, repo].sort())
+  assert.deepEqual(trees(join(sibling, 'src/A.kt'), project), [sibling])
+})
+
+test('probityDirectory follows a link to another repository from a sibling worktree (#324)', (t) => {
+  const { base, project, sibling } = siblingLayout(t)
+  const repo = join(base, 'repo')
+  mkdirSync(join(repo, '.git'), { recursive: true })
+  writeFileSync(join(repo, 'probity.config.ts'), 'export default {}\n')
+  symlinkSync(repo, join(sibling, 'linked'))
+  assert.equal(probityDirectory({ cwd: project, tool_name: 'Edit', tool_input: { file_path: join(sibling, 'linked/src/A.kt') } }, project), repo)
+})
+
+test('probityDirectory runs no linked config that another user could have put there (#324)', { skip: !process.getuid }, (t) => {
+  const { project, repo } = linkedLayout(t)
+  const edit = () => probityDirectory({ cwd: project, tool_name: 'Edit', tool_input: { file_path: 'links/repo/src/A.kt' } }, project)
+  for (const path of [repo, join(repo, 'probity.config.ts')]) {
+    const { mode } = statSync(path)
+    chmodSync(path, 0o777)
+    assert.equal(edit(), null, `anyone can write ${path}`)
+    chmodSync(path, mode)
+  }
+  assert.equal(edit(), repo)
+  const uid = process.getuid()
+  t.mock.method(process, 'getuid', () => uid + 1) // only root could change the owner
+  assert.equal(edit(), asRoot ? repo : null, 'another user owns it')
+})
+
 const ROOT_REPORTING_CONFIG = `import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineConfig } from '@nizos/probity'
@@ -576,6 +701,36 @@ test('end to end: a command from the main checkout that writes into a sibling wo
   assert.match(denied(`python3 - <<'EOF'\nopen('${join(sibling, 'src/A.kt')}', 'w').write('x')\nEOF`) ?? '', /writes src\/A\.kt/)
   assert.equal(denied(`sed -i s/a/b/ ${join(sibling, 'docs/notes.md')}`), null, 'an unscoped sibling path passes')
   assert.equal(denied(`sed -i s/a/b/ ${join(project, 'src/A.kt')}`), null, 'the main checkout keeps its own config')
+})
+
+test('end to end: an edit or a command through a linked repository is judged by that repository\'s config (#324)', (t) => {
+  const { project, repo } = linkedLayout(t, { config: SCREEN_CONFIG.replace('rules: [', "rules: [{ files: ['src/**'], rules: [function scoped(action) { return action.path ? { kind: 'violation', reason: 'judged ' + action.path } : { kind: 'pass' } }] }, ") })
+  writeFileSync(join(project, 'probity.config.ts'), ALLOW_ALL_CONFIG)
+  symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
+  const run = (tool_name, tool_input) => {
+    const res = spawnSync(process.execPath, [WRAPPER], {
+      cwd: project,
+      input: JSON.stringify({ session_id: 'session-1', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd: project, tool_name, tool_input }),
+      encoding: 'utf8',
+    })
+    assert.equal(res.status, 0, res.error?.message ?? res.stderr)
+    return res.stdout ? JSON.parse(res.stdout).hookSpecificOutput.permissionDecisionReason : null
+  }
+  const write = (file_path) => run('Write', { file_path, content: 'class A\n' })
+  const judged = `Probity: judged ${join(repo, 'src/A.kt')}`
+  assert.equal(write(join(project, 'links/repo/src/A.kt')), judged)
+  assert.equal(write('links/repo/src/A.kt'), judged)
+  assert.equal(write(join(project, 'links/A.kt')), judged)
+  assert.equal(write(join(project, 'links/repo/docs/notes.md')), null, 'a file its rules leave alone')
+  assert.match(run('Bash', { command: 'sed -i s/a/b/ links/repo/src/A.kt' }) ?? '', /writes src\/A\.kt/)
+  assert.match(run('Bash', { command: 'cd links/repo && sed -i s/a/b/ src/A.kt' }) ?? '', /writes src\/A\.kt/)
+  // A link in the repository back into the project: the project's rules.
+  writeFileSync(join(project, 'probity.config.ts'), SCREEN_CONFIG)
+  writeFileSync(join(repo, 'probity.config.ts'), ALLOW_ALL_CONFIG)
+  mkdirSync(join(project, 'src'))
+  writeFileSync(join(project, 'src/Own.kt'), 'class Own\n')
+  symlinkSync(join(project, 'src/Own.kt'), join(repo, 'back.kt'))
+  assert.match(run('Bash', { command: 'cd links/repo && echo x > back.kt' }) ?? '', /writes src\/Own\.kt/)
 })
 
 test('end to end: packages that resolve nowhere deny with an npm ci hint for the tree', (t) => {

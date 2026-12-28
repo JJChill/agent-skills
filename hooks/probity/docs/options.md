@@ -30,7 +30,7 @@ A `{ files, rules }` block's `files` list accepts `!`-prefixed globs as negation
 
 The KMP, Kotlin and JS presets take `excludeGlobs` (default `['spikes/**', '**/build/**']`), which appends a `!` negation for each glob to *every* files-scoped block the preset wires. A throwaway spike or generated build output is then never claimed by the TDD gate, the boundary rules or any other write-scoped rule, without hand-editing each block. It doesn't affect flat rules that aren't files-scoped (the commit gates). `excludeGlobs: []` turns it off.
 
-A path is matched where a write to it really lands: through a symlink (or a chain of them, or a symlinked directory), the file it points at, when that is inside the project. A link at an excluded path that points at an in-scope file is judged as that file, by the shell-write screen and, for Edit and Write calls through `probity-claude` (Claude Code and the Kiro shim), by every rule. A link that lands outside the project is matched as written.
+A path is matched where a write to it really lands: through a symlink (or a chain of them, or a symlinked directory), the file it points at, when that is inside the project. A link at an excluded path that points at an in-scope file is judged as that file, by the shell-write screen and, for Edit and Write calls through `probity-claude` (Claude Code and the Kiro shim), by every rule. A link that lands outside the project is matched as written, unless it lands in a worktree or a [linked repository](claude-code-hook.md#worktrees-are-judged-by-their-own-config) with its own config, which then judges the file at its path there.
 
 ## Adapters only an app can exercise (`harnessGlobs`)
 

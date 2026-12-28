@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.102
+
+**An edit through a symlink to another repository is judged by that repository's config** ([#324](https://github.com/JJChill/agent-skills/issues/324)). `probity-claude` ran the project's config for a file under `links/<repo> -> ../<repo>`, so a workspace with no rules of its own let every such edit through.
+
+- **What changes:** an Edit, Write or Bash call that reaches a repository through a symlink in the project now runs that repository's `probity.config.*`, as for a repository cloned inside the project.
+- **Links to files:** a file is judged by the config of the tree it lands in. A link to one file in a linked repository, a nested clone or a worktree counts, also when the file doesn't exist yet. Before, the tree that held the link judged it. It still does when the landing has no config to use, and for Bash both trees judge.
+- **Without a config** in the linked repository, the project's config judges the call, as before. The same goes for a repository folder or config that belongs to another user or that everyone can write to, since the config is code the hook would run.
+- **Migration:** none for most projects. If a linked repository's packages are installed neither there nor in the project, its calls are denied with "Run npm ci in <repo>".
+
 ## 0.4.101
 
 **Spec parity reads `Example:` and `Scenario Template:` in `.feature` files** ([#400](https://github.com/JJChill/agent-skills/issues/400)). Gherkin treats them as `Scenario:` and `Scenario Outline:`, but the parity gate, the scenario-fidelity judge and `spec-parity.mjs` skipped them, so nothing asked for a test.
