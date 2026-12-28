@@ -48,16 +48,51 @@ function aliasValue(name: string, cwd: string): string {
 function readGit(args: string[], cwd: string, given: Aliases) {
   const aliases = new Map(given)
   let dir = cwd
+  let placed = true
   let k = 0
   for (; k < args.length && args[k]!.startsWith('-'); k++) {
+    if (/^--(?:git-dir|work-tree)(?:=|$)/.test(args[k]!)) placed = false
     if (!GIT_VALUE_OPTIONS.has(args[k]!)) continue
     const option = args[k]
     const value = args[++k] ?? ''
-    if (option === '-C' && existsSync(resolve(dir, value))) dir = resolve(dir, value)
+    if (option === '-C') {
+      if (existsSync(resolve(dir, value))) dir = resolve(dir, value)
+      else placed = false
+    }
     const alias = option === '-c' ? /^alias\.([^=]+)=([^]*)$/i.exec(value) : null
     if (alias) aliases.set(alias[1]!, alias[2]!)
   }
-  return { name: args[k], dir, aliases }
+  return { name: args[k], args: args.slice(k + 1), dir, aliases, placed }
+}
+
+/**
+ * `leads`: `dir` is known, and nothing but `cd` comes before the call, so
+ * the tree and refs it reads are the ones the hook sees.
+ */
+export type GitCall = { name: string; args: string[]; dir: string; aliases: Aliases; leads: boolean }
+
+/** Each `git <name> <args>` that `command` runs itself, with the directory its `cd`s and `-C` lead to. */
+export function gitCalls(command: string, cwd: string, given: Aliases = new Map()): GitCall[] {
+  const calls: GitCall[] = []
+  let first = true
+  let here = cwd
+  for (const part of parseShell(command)) {
+    const [program = '', ...args] = part.words.slice(commandStart(part))
+    const leads: boolean = first
+    first = false
+    if (program === 'cd') {
+      const operand = args.find((arg) => !arg.startsWith('-'))
+      if (operand !== undefined && existsSync(resolve(here, operand))) {
+        here = resolve(here, operand)
+        first = leads
+      }
+    }
+    if (basename(program) !== 'git') continue
+    const { name, placed, ...call } = readGit(args, here, given)
+    const elsewhere = part.words.some((word) => /^GIT_(?:DIR|WORK_TREE)=/.test(word))
+    if (name !== undefined) calls.push({ name, leads: leads && placed && !elsewhere, ...call })
+  }
+  return calls
 }
 
 /**
@@ -66,16 +101,8 @@ function readGit(args: string[], cwd: string, given: Aliases) {
  * commit from them, with any `-a` it holds and the tree it commits in.
  */
 export function commitAlias(command: string, cwd: string, given: Aliases = new Map(), depth = 1): string | null {
-  let here = cwd
-  for (const part of parseShell(command)) {
-    const [program = '', ...args] = part.words.slice(commandStart(part))
-    if (program === 'cd') {
-      const target = resolve(here, args.find((arg) => !arg.startsWith('-')) ?? '')
-      if (existsSync(target)) here = target
-    }
-    if (basename(program) !== 'git') continue
-    const { name, dir, aliases } = readGit(args, here, given)
-    if (name === undefined || GIT_COMMANDS.has(name)) continue
+  for (const { name, dir, aliases } of gitCalls(command, cwd, given)) {
+    if (GIT_COMMANDS.has(name)) continue
     const value = aliases.get(name) ?? aliasValue(name, dir)
     if (value === '') continue
     const expanded = value.startsWith('!') ? value.slice(1) : `git ${value}`

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.96
+
+**The green-test gate covers code brought in by `git cherry-pick`, `git revert` and `git am`** ([#258](https://github.com/JJChill/agent-skills/issues/258)). They commit code from another commit or a patch, and never reached the gate.
+
+- **Now:** `requireGreenTestRun` refuses them when they commit directly, even after a green run, because that run tested other code. The refusal names the route: bring the change in with `--no-commit` (`git apply --index` in place of `git am`), run the suite, then `git commit`.
+- **Earlier runs don't count** once a change has come in that way or through `git apply`. Bringing one in and committing it in the same command is refused.
+- **Scope:** with `enforceForPaths`, one that touches no matching file still passes when it runs in a call of its own.
+- **Unchanged:** `git merge` and `git rebase` are not gated.
+- **Migration:** agents that cherry-pick, revert or apply mailed patches need the extra step.
+
 ## 0.4.95
 
 **The green-test gate refuses a commit made through a git alias, and no longer mis-scopes one from another index file** ([#258](https://github.com/JJChill/agent-skills/issues/258)).
