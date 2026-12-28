@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.98
+
+**A characterization marker directly above its test is accepted in more shapes** ([#391](https://github.com/JJChill/agent-skills/issues/391)). `// probity: characterization` was refused as misplaced in these:
+
+- **Kotlin:** above `@[Test Ignore]`, `@Foo<Bar>("x")`, `fun <T> a()`, a comment between modifiers, or an annotation whose string holds a quoted expression.
+- **Swift:** above `@available (iOS 17, *)` with a space, a string with a quoted interpolation, or a raw string such as `#"a"b"#`.
+- **Both:** above a nested block comment, or after a URL on a line of a doc comment.
+
+**Test names with letters outside ASCII are read whole.** `fun größe()` was recorded as `gr`, so a failure of any test starting with those letters could prove it. A name that starts with such a letter, like `été`, wasn't seen at all, and its marker was refused.
+
 ## 0.4.97
 
 **The merge gate no longer judges the wrong branch after a file checkout or a fetch** ([#388](https://github.com/JJChill/agent-skills/issues/388)). Both let an unreviewed merge into a protected branch through.

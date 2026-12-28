@@ -1,6 +1,6 @@
 {
   "name": "agent-skills",
-  "version": "0.6.54",
+  "version": "0.6.55",
   "description": "Production-grade engineering skills for AI coding agents — covering the full software development lifecycle from spec to ship.",
   "author": {
     "name": "Addy Osmani"
