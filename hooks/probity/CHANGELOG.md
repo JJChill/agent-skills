@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.93
+
+**`AGENTS.template.md` no longer tells every project to merge with `git merge --no-ff`** ([#343](https://github.com/JJChill/agent-skills/issues/343)). In a project that merges through GitLab or GitHub, that command can be refused on a protected branch, so an agent following the rule lost a round. The rule now says to merge with the project's command, always creating a commit. The `code-review-and-quality` skill names the GitLab and GitHub commands, with `git merge --no-ff` for a project that names none. No rule changed.
+
 ## 0.4.92
 
 **The scenario-fidelity judge sees the Background, and its refusals say how to change a scenario and its test together.**
