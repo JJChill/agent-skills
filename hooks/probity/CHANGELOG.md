@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.97
+
+**The merge gate no longer judges the wrong branch after a file checkout or a fetch** ([#388](https://github.com/JJChill/agent-skills/issues/388)). Both let an unreviewed merge into a protected branch through.
+
+- `git checkout README.md && git merge feature`: the gate took the file name for a branch. It now stays on the current branch. A checkout of a name git doesn't know (`"$FILE"`, a typo) no longer counts as leaving the protected branch, and neither does `git checkout HEAD`.
+- `git fetch origin feature && git merge FETCH_HEAD`: the gate read the ref from before the fetch. A merge into a protected branch is now denied when a `git fetch`, `git pull` or `git remote update` earlier in the same command can move what it names: `FETCH_HEAD`, a remote-tracking branch such as `origin/feature`, or a local branch it updates.
+- **Adapters:** a custom `ReviewRecordGit` can add the optional `checkoutKind`. Without it, a checked-out name is taken for a branch, as before.
+- **Migration:** run the fetch in a command of its own, then the merge. The same goes for checking out a branch the fetch has just brought in, or one named by a variable, before a merge.
+
 ## 0.4.96
 
 **The green-test gate covers code brought in by `git cherry-pick`, `git revert` and `git am`** ([#258](https://github.com/JJChill/agent-skills/issues/258)). They commit code from another commit or a patch, and never reached the gate.

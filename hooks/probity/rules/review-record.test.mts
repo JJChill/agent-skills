@@ -3,7 +3,7 @@
 // reviewed" no longer look the same in history.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -1031,6 +1031,113 @@ for (const [name, command] of switchAway) {
 test('should not treat a path checkout as a branch switch', async () => {
   assert.equal((await judge('git checkout -- main && git merge --no-ff b -m "Merge b"', onFeature())).kind, 'pass')
   assert.equal((await judge('git checkout main -- src/a.kt && git merge --no-ff b -m "Merge b"', onFeature())).kind, 'pass')
+})
+
+test('should judge a merge after a file checkout against the current branch (#388)', async () => {
+  const git = fakeGit({ checkoutKind: (_dir, name) => (name === 'README.md' ? 'files' : 'branch') })
+  assert.equal((await judge('git checkout README.md && git merge --no-ff b -m "Merge b"', git)).kind, 'violation')
+  assert.equal((await judge('git checkout topic && git merge --no-ff b -m "Merge b"', git)).kind, 'pass')
+})
+
+test('should tell a file checkout from a branch switch in a real repository (#388)', async () => {
+  const { dir, git, verdict } = await behindUpstream()
+  writeFileSync(join(dir, 'topic'), 'x\n')
+  writeFileSync(join(dir, 'notes.md'), 'x\n')
+  git('add', '.')
+  git('commit', '-q', '-m', 'files')
+  git('branch', 'topic')
+  rmSync(join(dir, 'notes.md'))
+  assert.equal(await verdict('git checkout notes.md && git merge --no-ff feature -m x'), 'violation', 'a deleted file')
+  assert.equal(await verdict("git checkout '*.md' && git merge --no-ff feature -m x"), 'violation', 'a pattern')
+  assert.equal(await verdict('git checkout topic && git merge --no-ff feature -m x'), 'pass', 'git prefers the branch')
+})
+
+test('should refuse to judge a merge of what a fetch in the same command brings (#388)', async () => {
+  // The refs the gate can read are the ones from before the fetch.
+  const git = fakeGit({ mergeFiles: () => [], fullRefName: (_dir, rev) => (rev === 'origin/b' ? 'refs/remotes/origin/b' : `refs/heads/${rev}`) })
+  const alone = /run the fetch in a command of its own/
+  const refused = async (command: string) => (await judge(command, git)).reason ?? 'pass'
+  assert.match(await refused(`git fetch origin b && git merge --no-ff FETCH_HEAD -m ${VALID}`), alone)
+  assert.equal(await refused(`git merge --no-ff FETCH_HEAD -m ${VALID}`), 'pass')
+  assert.match(await refused(`git fetch origin && git merge --no-ff origin/b -m ${VALID}`), alone, 'a remote-tracking branch')
+  assert.equal(await refused(`git fetch origin && git merge --no-ff b -m ${VALID}`), 'pass', 'a local branch')
+  assert.match(await refused(`git pull -q && git merge --no-ff origin/b -m ${VALID}`), alone, 'git pull fetches too')
+  assert.equal(await refused(`git fetch origin '+refs/heads/*:refs/remotes/origin/*' && git merge --no-ff b -m ${VALID}`), 'pass')
+  assert.match(await refused(`git remote update && git merge --no-ff origin/b -m ${VALID}`), alone, 'and git remote update')
+  assert.match(await refused(`git remote -v update && git merge --no-ff origin/b -m ${VALID}`), alone, 'with an option')
+  assert.equal(await refused(`git remote -v && git merge --no-ff origin/b -m ${VALID}`), 'pass')
+})
+
+test('should not take a checkout name git knows nothing about for a branch (#388)', async () => {
+  const { dir, git, verdict } = await behindUpstream()
+  const merge = 'git merge --no-ff feature -m x'
+  for (const command of [`git checkout nosuch; ${merge}`, `git checkout "$F" && ${merge}`, `git checkout {README,b}.md && ${merge}`]) {
+    assert.equal(await verdict(command), 'violation', command)
+  }
+  // Still a switch: a branch only the remote has, and one made on the way.
+  git('update-ref', 'refs/remotes/origin/theirs', 'HEAD')
+  assert.equal(await verdict(`git checkout theirs && ${merge}`), 'pass')
+  assert.equal(await verdict(`git branch made && git checkout made && ${merge}`), 'pass')
+  assert.equal(await verdict(`git switch -c made && git switch main && git checkout made && ${merge}`), 'pass')
+  assert.equal(await verdict(`git branch --no-track made main && git checkout made && ${merge}`), 'pass')
+  assert.equal(await verdict(`git branch -m feature renamed && git checkout renamed && ${merge}`), 'pass')
+  assert.equal(await verdict(`git fetch origin late:late && git checkout late && ${merge}`), 'pass')
+  // `git branch` that lists or deletes makes no branch.
+  for (const option of ['-d', '-D', '--delete', '-l', '--list', '--contains', '--no-contains', '--merged', '--no-merged', '--points-at']) {
+    assert.equal(await verdict(`git branch ${option} README.md; git checkout README.md && ${merge}`), 'violation', option)
+  }
+  // A file only main has, read while another branch is checked out.
+  writeFileSync(join(dir, 'onlymain.md'), 'x\n')
+  git('add', '.')
+  git('commit', '-q', '-m', 'only main')
+  git('switch', '-q', '-c', 'topic', 'HEAD~1')
+  assert.equal(await verdict(`git switch main && git checkout onlymain.md && ${merge}`), 'violation')
+})
+
+test('should say that it cannot tell where a checkout of an unknown name leads (#388)', async () => {
+  const { dir, rule } = await behindUpstream()
+  const result = await rule(action(`cd ${dir} && git fetch origin && git checkout late && git merge --no-ff feature -m x`))
+  assert.match(result.reason ?? '', /can't tell what `git checkout late` moves to; .*in a command of its own/)
+})
+
+test('should not take a checkout of HEAD for a switch (#388)', async () => {
+  for (const name of ['HEAD', '@']) {
+    assert.equal((await judge(`git checkout ${name} && git merge --no-ff b -m "Merge b"`)).kind, 'violation', name)
+  }
+  assert.equal((await judge('git checkout --detach && git merge --no-ff b -m "Merge b"')).kind, 'pass')
+})
+
+test('should name the form that is allowed when a fetch comes before the upstream fast-forward (#388)', async () => {
+  const { dir, rule } = await behindUpstream()
+  const result = await rule(action(`cd ${dir} && git fetch origin && git merge --ff-only origin/main`))
+  assert.match(result.reason ?? '', /run `git fetch` separately, then `git -C <dir> merge --ff-only origin\/main`/)
+})
+
+test('should see through a revision suffix on a ref the fetch moves (#388)', async () => {
+  const { dir, git, rule } = await behindUpstream()
+  git('push', '-q', '-u', 'origin', 'feature')
+  git('fetch', '-q', 'origin')
+  for (const name of ["'feature@{u}'", "'feature@{push}'", 'origin/feature~0', "'origin/feature^{commit}'", "'origin/feature@{0}'", 'FETCH_HEAD~0']) {
+    const result = await rule(action(`cd ${dir} && git fetch origin && git merge --no-ff ${name} -m ${VALID}`))
+    assert.match(result.reason ?? '', /run the fetch in a command of its own/, name)
+  }
+})
+
+test('should refuse to merge a local branch the command itself updates from a remote (#388)', async () => {
+  const git = fakeGit({ mergeFiles: () => [], fullRefName: (_dir, rev) => (rev.startsWith('origin/') ? 'refs/remotes/' : 'refs/heads/') + rev })
+  for (const before of [
+    'git fetch origin b:b',
+    'git fetch origin +refs/heads/b:refs/heads/b',
+    'git switch b && git pull -q && git switch main',
+    'git fetch origin b:heads/b',
+    "git fetch origin '+refs/heads/*:refs/heads/*'",
+  ]) {
+    assert.match((await judge(`${before} && git merge --no-ff b -m ${VALID}`, git)).reason ?? '', /run the fetch in a command of its own/, before)
+  }
+  assert.equal((await judge(`git switch other && git pull -q && git switch main && git merge --no-ff b -m ${VALID}`, git)).kind, 'pass')
+  const onB = { ...git, currentBranch: () => 'b' }
+  assert.equal((await judge(`git pull -q && git switch main && git merge --no-ff b -m ${VALID}`, onB)).kind, 'violation', 'the branch checked out')
+  assert.equal((await judge(`git -C w switch b && git -C w pull && git merge --no-ff b -m ${VALID}`, git)).kind, 'violation', 'another worktree')
 })
 
 test('should not carry a switch in one repository over to a merge in another', async () => {

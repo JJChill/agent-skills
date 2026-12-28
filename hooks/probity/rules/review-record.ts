@@ -361,6 +361,10 @@ export type ReviewRecordGit = {
    *  command moves to (#195). */
   mergeFiles(dir: string, branches: string[], head?: string): string[]
   wouldFastForward(dir: string, branches: string[], head?: string): boolean
+  /** #388: what `git checkout <name>` does: move to a branch or commit, or
+   *  restore files and stay on the branch; undefined when git knows no such
+   *  name. Optional: without it, `name` is taken for a branch. */
+  checkoutKind?(dir: string, name: string): 'branch' | 'files' | undefined
   /** `repo` is the one `gh pr merge -R` names, if any (#382). */
   prFiles(pr: string | undefined, dir: string, repo?: string): string[]
   prBase(pr: string | undefined, dir: string, repo?: string): string
@@ -439,6 +443,22 @@ export const defaultReviewRecordGit: ReviewRecordGit = {
       return true
     } catch {
       return false
+    }
+  },
+  // git takes a name for a commit first, then for the files it tracks, then
+  // for a remote's branch to make a local one from.
+  checkoutKind(dir, name) {
+    try {
+      run('git', ['rev-parse', '--verify', '--quiet', `${name}^{commit}`], dir)
+      return 'branch'
+    } catch {
+      try {
+        if (run('git', ['ls-files', '--', name], dir) !== '') return 'files'
+        const remote = lines(run('git', ['for-each-ref', '--format=%(refname)', 'refs/remotes'], dir))
+        return remote.some((ref) => ref.replace(/^refs\/remotes\/[^/]+\//, '') === name) ? 'branch' : undefined
+      } catch {
+        return undefined
+      }
     }
   },
   prFiles: (pr, dir, repo) => lines(run('gh', ghArgs('diff', pr, repo, ['--name-only']), dir)),
@@ -560,12 +580,23 @@ type Merge = {
   plainFastForward?: boolean
   /** #382: `xargs` runs it, and adds arguments from its input. */
   xargs?: boolean
+  /** #388: set when a fetch earlier in the command moves refs after the gate
+   *  has read them, to the local branches it moves with the remote ones. */
+  fetched?: string[]
 }
 
 const THROUGH_XARGS =
   "`xargs` adds arguments the gate can't see, so it can't tell what this merges; run the merge on its own, naming the pull request, merge request or branch"
 
-type Switch = { branch: string | null; head: string }
+/** `unknown`: the name given to `git checkout`, when git knows no such name (#388). */
+type Switch = { branch: string | null; head: string; unknown?: string }
+
+/** #388: what a command does to refs before a merge in it: the branches it
+ *  makes, and `Merge.fetched`. */
+type RefChanges = { created: string[]; fetched?: string[] }
+
+/** A `git branch` option that lists or deletes. */
+const MAKES_NO_BRANCH = /^(?:-[dDl]|--(?:delete|list|(?:no-)?contains|(?:no-)?merged|points-at))$/
 
 /**
  * The branch a `git switch` / `git checkout` argv (from the subcommand on)
@@ -588,6 +619,7 @@ function branchSwitch(args: string[]): Switch | undefined {
   if (created !== undefined) return { branch: created, head: positional[0] ?? 'HEAD' }
   if (positional.length !== 1) return undefined // checkout <tree> <paths>, or nothing to switch to
   const target = positional[0]!
+  if (target === 'HEAD' || target === '@') return undefined // stays on the branch
   return target === '-' ? { branch: null, head: '@{-1}' } : { branch: target, head: target }
 }
 
@@ -605,11 +637,25 @@ function dashCDir(dir: string, target: string): string {
   }
 }
 
+function checkedOut(git: ReviewRecordGit, dir: string): string | undefined {
+  try {
+    return git.currentBranch(dir)
+  } catch {
+    return undefined
+  }
+}
+
 /** The `git merge`, `gh pr merge` and `glab mr merge` invocations in a shell
  *  command, with the directory each runs in. `outer` is the state of the
  *  command that `command` is a `$(…)` or backtick substitution of (#382). */
-function findMerges(command: string, quoteAware: boolean, outer?: { dir: string; switched: Map<string, Switch> }): Merge[] {
+function findMerges(
+  command: string,
+  quoteAware: boolean,
+  git: ReviewRecordGit,
+  outer?: { dir: string; switched: Map<string, Switch>; refs: RefChanges },
+): Merge[] {
   const merges: Merge[] = []
+  const refs: RefChanges = outer?.refs ?? { created: [] }
   const switched = outer?.switched ?? new Map<string, Switch>()
   const plainFastForward = !outer && PLAIN_FAST_FORWARD.test(command)
   let dir = outer?.dir ?? process.cwd()
@@ -618,7 +664,7 @@ function findMerges(command: string, quoteAware: boolean, outer?: { dir: string;
     // message at a stray `)` and take the text after it for commands. A shell
     // that reads it that way too (bash 3.2) is left to the CI checker.
     const inside = quoteAware ? [...simple.substitutions, ...simple.expandingStdin.flatMap(substitutionsIn)] : []
-    for (const inner of inside) if (!HELP_ONLY.test(inner)) merges.push(...findMerges(inner, quoteAware, { dir, switched }))
+    for (const inner of inside) if (!HELP_ONLY.test(inner)) merges.push(...findMerges(inner, quoteAware, git, { dir, switched, refs }))
     const typed = skipPrefixes(simple.words)
     const xargs = basename(typed[0] ?? '') === 'xargs'
     const words = xargs ? skipPrefixes(xargsCommand(typed)) : typed
@@ -629,18 +675,36 @@ function findMerges(command: string, quoteAware: boolean, outer?: { dir: string;
       continue
     }
     const sub = name === 'git' ? gitSubcommand(words.slice(1)) : undefined
+    const index = sub === undefined ? 0 : words.indexOf(sub)
+    const dashC = words.slice(1, index).indexOf('-C')
+    const target = dashC >= 0 ? words[dashC + 2]! : undefined
+    const gitDir = target ? dashCDir(dir, target) : dir
+    if (sub === 'fetch' || sub === 'pull' || (sub === 'remote' && words.slice(index + 1).find((arg) => !arg.startsWith('-')) === 'update')) {
+      const updated = words
+        .filter((arg) => arg.includes(':')) // `<src>:<dst>`
+        .map((arg) => arg.slice(arg.lastIndexOf(':') + 1).replace(/^(?:refs\/)?heads\//, ''))
+      refs.created.push(...updated)
+      const pulled = sub === 'pull' ? (switched.get(gitDir)?.branch ?? checkedOut(git, gitDir)) : undefined
+      refs.fetched = [
+        ...(refs.fetched ?? []),
+        ...(pulled ? [pulled] : []),
+        ...updated,
+      ]
+    }
+    // Any start point or old name here is one git knows already.
+    if (sub === 'branch' && !words.some((arg) => MAKES_NO_BRANCH.test(arg))) refs.created.push(...words.slice(index + 1).filter((arg) => !arg.startsWith('-')))
     if (sub === 'merge' || sub === 'switch' || sub === 'checkout') {
-      const index = words.indexOf(sub)
-      const dashC = words.slice(1, index).indexOf('-C')
-      const target = dashC >= 0 ? words[dashC + 2]! : undefined
-      const gitDir = target ? dashCDir(dir, target) : dir
       if (sub === 'merge') {
-        merges.push({ kind: 'git', dir: gitDir, args: words.slice(index), stdin: simple.stdin, switched: switched.get(gitDir), expands: simple.expands, plainFastForward, xargs })
+        merges.push({ kind: 'git', dir: gitDir, args: words.slice(index), stdin: simple.stdin, switched: switched.get(gitDir), expands: simple.expands, plainFastForward, xargs, fetched: refs.fetched })
       } else {
         // Through xargs the branch is unknown, so a later merge is enforced.
         // After `--` its input only names files to restore.
         const move = xargs && !words.includes('--') ? { branch: null, head: 'HEAD' } : branchSwitch(words.slice(index))
-        if (move) switched.set(gitDir, move)
+        const named = sub === 'checkout' && move?.branch === move?.head ? move?.branch : undefined
+        const kind = named && git.checkoutKind && !refs.created.includes(named) ? git.checkoutKind(gitDir, named) : 'branch'
+        if (kind === undefined) switched.set(gitDir, { branch: null, head: switched.get(gitDir)?.head ?? 'HEAD', unknown: named })
+        else if (move && kind === 'branch') switched.set(gitDir, move)
+        if (move?.branch && !named) refs.created.push(move.branch)
       }
     } else if (name === 'gh') {
       const args = forgeMergeArgs(words, 'pr', ['merge'])
@@ -1198,8 +1262,8 @@ export function requireReviewRecord(
     if (action.kind !== 'command' || !/\b(merge|accept)\b/.test(action.command)) return { kind: 'pass' }
     if (HELP_ONLY.test(action.command)) return { kind: 'pass' }
     // Shells disagree on where a `$(…)` ends, so both readings have to pass.
-    const plain = findMerges(action.command, false)
-    const quoteAware = findMerges(action.command, true)
+    const plain = findMerges(action.command, false, git)
+    const quoteAware = findMerges(action.command, true, git)
     const same = JSON.stringify(plain) === JSON.stringify(quoteAware)
     for (const merge of same ? plain : [...quoteAware, ...plain]) {
       const result =
@@ -1249,7 +1313,23 @@ export function requireReviewRecord(
       ])
     }
     const incoming = branches.length > 0 ? branches : [head === 'HEAD' ? '@{upstream}' : `${head}@{upstream}`]
+    const { fetched } = merge
+    const moved = fetched && incoming.find((name) => movedByFetch(dir, name, fetched))
+    if (moved !== undefined) {
+      // Never `true` here: a command with a fetch in it isn't the exempt form.
+      const upstream = flags.has('--ff-only') ? upstreamFastForward(merge, branch, head) : undefined
+      return violation(target, [
+        typeof upstream === 'string'
+          ? upstream
+          : `the fetch before it can move \`${moved}\`, so the gate can't tell what this merges; run the fetch in a command of its own, then the merge`,
+      ])
+    }
     if (!touchesEnforced(() => git.mergeFiles(dir, incoming, head))) return undefined
+    if (switched?.unknown !== undefined) {
+      return violation(target, [
+        `the gate can't tell what \`git checkout ${switched.unknown}\` moves to; write the branch name out, and run the checkout, with any fetch it needs, in a command of its own, then the merge`,
+      ])
+    }
     const ff = lastFlag(flags, '--no-ff', '--ff', '--ff-only')
     const ffOnly = ff === '--ff-only'
     // Left to the CI checker, unless it could fast-forward: git then moves the
@@ -1442,6 +1522,19 @@ export function requireReviewRecord(
       }
     }
     return true
+  }
+
+  /** #388: whether a fetch that also moves the `local` branches can change what `name` merges. */
+  function movedByFetch(dir: string, name: string, local: string[]): boolean {
+    // git names no ref for `origin/x~1`, `origin/x^{commit}` or `origin/x@{0}`.
+    const ref = name.replace(/(?:[~^]|@\{(?!(?:u|upstream|push)\})).*$/i, '')
+    if (ref === 'FETCH_HEAD' || local.includes(ref.replace(/^(?:refs\/)?heads\//, ''))) return true
+    if (local.some((branch) => branch.includes('*') && !branch.startsWith('refs/'))) return true // `refs/heads/*:refs/heads/*`
+    try {
+      return git.fullRefName?.(dir, ref).startsWith('refs/remotes/') ?? false
+    } catch {
+      return false
+    }
   }
 
   function safeFastForward(dir: string, branches: string[], head: string): boolean {
