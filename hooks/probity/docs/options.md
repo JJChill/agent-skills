@@ -431,6 +431,7 @@ It follows shell variables, `for` loop variables and `cd` within the command, an
 **Commit detection.** The commit gates (`requireGreenTestRun`, `enforceSpecTestParity`, `enforceProbeReversion`, `enforceCharacterizationResolution`) read commands with the same parser (`isGitCommit`).
 
 - **A commit** is `git` running with `commit` as its subcommand (any global options before it), or those words reaching something that might execute them: a shell, `eval`, `xargs`, `find -exec`, an interpreter, a pipeline into one, or a `$(…)`/backtick substitution the shell expands whose own command is a commit.
+- **A git alias:** `requireGreenTestRun` refuses a commit made through a git alias (`git ci`, a shell alias such as `!git commit -am wip`, `git -c alias.ci=commit ci`) and asks for plain `git commit`, whatever ran before. An alias hides from every commit gate what is committed and where ([#258](https://github.com/JJChill/agent-skills/issues/258)). The other commit gates don't look for aliases themselves.
 - **Not a commit:** the same words as data. That covers a quoted heredoc written to a file with `cat`, an `echo`, a `gh` or `glab` body (including `--body "$(cat <<'EOF' … EOF)"`), a `grep` pattern, and backticks inside single quotes. `"$(git commit …)"` and backticks inside double quotes still count.
 - **Fail closed.** Commands not known to treat their input as data still count.
 
