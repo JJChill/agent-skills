@@ -268,7 +268,13 @@ export function jsRuleEntries(options: JsPresetOptions = {}): RuleEntry[] {
     '!**/*.stories.*',
   ]
 
+  const layersBlock = layeredImportsBlock(options.layers)
   const entries: RuleEntry[] = [
+    // Ordered layers (issue #253): opt-in and deterministic, so it sits
+    // ahead of every AI-validated rule, the core block's boundary judge
+    // included (issue #260).
+    ...(layersBlock ? [layersBlock] : []),
+
     // ── Boundaries: ports-and-adapters ──────────────────────────────
     // Core purity. Point these globs at your core/domain/use-case
     // code only — adapters and composition roots import vendors by
@@ -310,11 +316,6 @@ export function jsRuleEntries(options: JsPresetOptions = {}): RuleEntry[] {
     // Delta-based, so waits already in a file don't block edits to it.
     ...fixedWaitBlock(options.fixedWaitGlobs, JS_FIXED_WAIT_PATTERNS),
   ]
-
-  // Ordered layers (issue #253): opt-in, deterministic, so it sits
-  // with the free screens ahead of every AI-validated rule.
-  const layered = layeredImportsBlock(options.layers)
-  if (layered) entries.push(layered)
 
   // Driving adapters must be thin (issue #72). The core-purity block
   // above stops vendors getting INTO core code; this stops business

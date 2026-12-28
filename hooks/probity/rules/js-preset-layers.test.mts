@@ -52,6 +52,15 @@ test('jsRuleEntries: layers blocks a domain file importing an adapter, before th
   assert.ok(tdd && found.index < tdd.index, 'the free screen runs before the TDD judge')
 })
 
+test('jsRuleEntries: the layer screen runs before the ports-boundary judge on a core file (#260)', () => {
+  const entries = jsRuleEntries({ layers: LAYERS })
+  const layers = find(entries, 'enforceLayeredImports')!
+  const boundary = find(entries, 'enforcePortsBoundary')!
+  const core = `${ROOT}/src/domain/order.ts`
+  assert.ok(covers(layers.block, core) && covers(boundary.block, core))
+  assert.ok(layers.index < boundary.index, "the layer block precedes the boundary judge's block")
+})
+
 test('jsRuleEntries: layers covers every layer but leaves tests and excluded paths out', () => {
   const found = find(jsRuleEntries({ layers: LAYERS }), 'enforceLayeredImports')!
   assert.ok(covers(found.block, `${ROOT}/src/adapters/db.ts`))
