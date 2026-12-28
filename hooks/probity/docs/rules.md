@@ -195,11 +195,11 @@ The deny text, shared with the Kotlin and KMP presets, names "clock, randomness,
 
 - A production write marked `// probity: mutation-probe` (a deliberate break proving a retrofitted test bites) bypasses the TDD gate.
 - The same write also skips the AI judges of architecture (ports boundary, thin driving adapter, forwarding-only adapter, adapter observability), since the break that best proves a test is often a misplaced rule. Deterministic screens, such as forbidden imports, still apply.
-- `git commit` is blocked while any probe marker is still on disk. Folders named `build`, `out` or `dist` are skipped as build output unless they are below a `src` or `Sources` folder; a marker in a skipped folder doesn't skip the architecture judges.
+- `git commit` is blocked while any probe marker is still on disk, or in the staged version of a file the commit would record. A staged marker doesn't block a commit that takes the restored file from disk: `git commit -a`, `git commit <path>`, or `git add` joined to the commit with `&&`. When the gate can't tell, it blocks, and `git add <file>` in a command of its own clears it. Folders named `build`, `out` or `dist` are skipped as build output unless they are below a `src` or `Sources` folder; a marker in a skipped folder doesn't skip the architecture judges.
 
 The result is an enforced mark → red → revert → commit round-trip instead of an override. The marker works on any file the TDD block covers, including a test-support stub or fake in a `src/main` source set (judged as production code). An unmarked write denied for lacking a red gets a deny-text note naming the marker.
 
-The revert takes two edits: restore the original code with the marker left in place, which passes as the probe did, run the tests and watch them pass, then delete the marker comment. Removing only the marker first is the wrong order: the TDD gate sees only a deleted comment and may let the break through, and once the marker is gone the commit gate can't see the break either. The architecture judges compare the write that removes the last marker with the last commit instead of the file on disk, so they do see a break left behind, but they judge only where code belongs, not whether it is correct. The probe deny texts offer `git checkout -- <file>` only for a file with no other uncommitted work, since it reverts the whole file.
+The revert takes two edits: restore the original code with the marker left in place, which passes as the probe did, run the tests and watch them pass, then delete the marker comment. Removing only the marker first is the wrong order: the TDD gate sees only a deleted comment and may let the break through, and once the marker is gone the commit gate can't see the break either. The architecture judges compare the write that removes the last marker with the last commit instead of the file on disk, so they do see a break left behind (after an uncommitted `git mv`, they compare with the file at its old path), but they judge only where code belongs, not whether it is correct. The probe deny texts offer `git checkout -- <file>` only for a file with no other uncommitted work, since it reverts the whole file.
 
 ## `enforceControlledPreconditions()`
 
@@ -220,7 +220,7 @@ Other denials pass through untouched.
 
 1. A test-layer write marked `// probity: characterization` bypasses the TDD gate. Production writes can't borrow the marker.
 2. The marker comes off only through a proof-checked removal: the transcript must record that test failing under a mutation probe.
-3. `git commit` is blocked while any marker is on disk.
+3. `git commit` is blocked while any marker is on disk or in a staged version the commit would record, as for the mutation probe.
 
 That makes an enforced write → probe → red → revert → prove → commit round-trip.
 

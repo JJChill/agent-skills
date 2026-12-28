@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.100
+
+**The commit gates also find a mutation probe that is only staged** ([#397](https://github.com/JJChill/agent-skills/issues/397)). The commit gates looked for markers on disk only, so a break staged with its marker went in after the file on disk was restored.
+
+- **`enforceProbeReversion` and `enforceCharacterizationResolution`** also read the staged version of each file they cover, and list such a file as `(staged)`. Run `git add <file>` to clear it. Commits that take the file from disk (`git commit -a`, `git commit <path>`, `git add … && git commit`) still pass.
+- **`withProbeExemption`:** when a file was renamed with `git mv` and not committed yet, the write that removes its last marker is compared with the file at its old path. Before, all of it was judged as new, and existing code could be refused. That still happens to the last file in a chain of renames (`b` to `c`, then `a` to `b`).
+- **Migration:** none.
+
 ## 0.4.99
 
 **The paired-specs check covers `glab api` merges and `GITLAB_REPO`** ([#403](https://github.com/JJChill/agent-skills/issues/403)). With `record.pairedSpecs` on, both let a specs merge request land before its code.
