@@ -14,6 +14,7 @@ import {
   splitTopLevelCommands,
   worktreeRoots,
 } from './commit-target.js'
+import { commitAlias } from './commit-alias.js'
 import { commitFiles, UnreadableCommitPaths } from './commit-files.js'
 import { withJudgeTask } from './judge-task.js'
 import { sessionCwd } from './shell-writes.js'
@@ -712,6 +713,15 @@ export function requireGreenTestRun(options: {
     ctx?: RuleContext,
   ): Promise<RuleResult> {
     if (action.kind !== 'command') return { kind: 'pass' }
+    const alias = commitAlias(action.command, sessionCwd(process.cwd()))
+    if (alias !== null) {
+      return {
+        kind: 'violation',
+        reason:
+          `This commits through the git alias \`${alias}\`, which hides what it commits and where from the commit gates. ` +
+          'Write the command out as `git commit …` instead.',
+      }
+    }
     if (!isGitCommit(action.command)) return { kind: 'pass' }
     // Scope the gate to commits that stage code the suite validates.
     // On any error listing files, fall through and enforce (fail safe).

@@ -271,7 +271,7 @@ function pathspecs(
 }
 
 /** Index of the command name in the words, past assignments and prefixes such as `sudo`. */
-function commandStart(command: SimpleCommand): number {
+export function commandStart(command: SimpleCommand): number {
   let k = 0
   while (k < command.words.length && (/^[A-Za-z_]\w*=/.test(command.words[k]!) || COMMAND_PREFIXES.has(command.words[k]!))) k++
   return k
@@ -291,6 +291,8 @@ type Walk = { commits: { dir: string; all: boolean }[]; stagings: Staging[]; wri
 function walk(command: string, sessionDir: string, isTest: (command: string) => boolean): Walk {
   const parts = parseShell(flatText(command))
   if (/\bCDPATH\b/.test(command)) unreadable('CDPATH')
+  // The gate lists git's own index, not one prepared elsewhere (#258).
+  if (/\bGIT_INDEX_FILE=/.test(command)) unreadable('GIT_INDEX_FILE')
   const found: Walk = { commits: [], stagings: [], written: [] }
   let dir = sessionDir
   let changedTree = false

@@ -486,6 +486,74 @@ test('a readable code commit keeps the plain run-the-suite reason', async (t) =>
   assert.doesNotMatch(result.kind === 'violation' ? result.reason : '', /Couldn't tell/)
 })
 
+// Issue #258: an index prepared in an earlier call isn't the one git lists.
+test('a commit from an alternate index file enforces the gate', async (t) => {
+  const root = repo(t)
+  write(root, 'README.md', '# app v2\n')
+  await expectEach('violation', [
+    'GIT_INDEX_FILE=/tmp/idx git commit -m x',
+    'export GIT_INDEX_FILE=/tmp/idx && git commit -m x',
+  ])
+  await expectEach('pass', ['git add README.md && git commit -m x'])
+})
+
+// Issue #258: an alias hides the commit, its `-a` and its tree from every
+// commit gate, so it is refused whatever ran before; plain `git commit` isn't.
+async function expectAliasDeny(name: string, command: string) {
+  const greenRun = { kind: 'command', command: 'npm test', output: '3 passed' }
+  const result = await rule({ kind: 'command', command }, { history: async () => [greenRun] } as unknown as RuleContext)
+  assert.equal(result.kind, 'violation', command)
+  assert.match((result as { reason: string }).reason, new RegExp(`alias \`${name}\``), command)
+}
+
+test('a commit through a configured git alias is refused, naming the alias', async (t) => {
+  const root = repo(t)
+  git(root, 'config', 'alias.probityci', 'commit -a')
+  await expectAliasDeny('probityci', 'git probityci -m x')
+})
+
+test('a commit through an alias of an alias is refused, and an alias loop ends', async (t) => {
+  const root = repo(t)
+  git(root, 'config', 'alias.probityci', 'commit')
+  git(root, 'config', 'alias.probitywip', 'probityci -m wip')
+  git(root, 'config', 'alias.probityloop', 'probityloop -m')
+  await expectAliasDeny('probitywip', 'git probitywip')
+  await expectEach('pass', ['git probityloop x'])
+})
+
+test("an alias in the repository git -C names, or given with -c, is refused", async (t) => {
+  const root = repo(t)
+  git(root, 'config', 'alias.probityci', 'commit')
+  process.chdir(tmpdir())
+  await expectAliasDeny('probityci', `git -C ${root} probityci -m x`)
+  await expectAliasDeny('probityone', 'git -c alias.probityone=commit probityone -m x')
+})
+
+test("an alias named like one of git's own commands is ignored, as git does", async (t) => {
+  const root = repo(t)
+  git(root, 'config', 'alias.status', 'commit -a')
+  await expectEach('pass', ['git status'])
+})
+
+test('an alias is found after a cd, an assignment or a prefix command', async (t) => {
+  const root = repo(t)
+  git(root, 'config', 'alias.probityci', 'commit')
+  process.chdir(tmpdir())
+  await expectAliasDeny('probityci', `cd ${root} && LANG=C env git probityci -m x`)
+  await expectAliasDeny('probityci', `cd -P -- ${root} && git probityci -m x`)
+})
+
+test("an unknown subcommand named like an object's own property is no alias", async (t) => {
+  repo(t)
+  await expectEach('pass', ['git constructor'])
+})
+
+test('a commit through a shell alias is refused', async (t) => {
+  const root = repo(t)
+  git(root, 'config', 'alias.probitysave', '!git commit -am wip')
+  await expectAliasDeny('probitysave', 'git probitysave')
+})
+
 // Issue #345, part 2: a new branch at HEAD leaves the tree and index alone,
 // and creating it in the commit command is a common habit.
 test('creating a branch at HEAD in the commit command keeps the files readable', async (t) => {

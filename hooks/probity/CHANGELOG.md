@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.95
+
+**The green-test gate refuses a commit made through a git alias, and no longer mis-scopes one from another index file** ([#258](https://github.com/JJChill/agent-skills/issues/258)).
+
+- **Aliases:** `git ci -m x`, with `alias.ci=commit` in the git config, never reached a commit gate, because the command doesn't hold the word `commit`. `requireGreenTestRun` now looks an unknown git subcommand up in the config and refuses one that leads to a commit, shell aliases (`!git commit …`) and `-c alias.ci=…` included. It asks for plain `git commit`, even after a green run: the alias can hide a `-a`, and the commit gates read the files and the tree from the command's own words.
+- **`GIT_INDEX_FILE`:** `GIT_INDEX_FILE=/tmp/idx git commit` was scoped by git's own index, not the one it commits. With `enforceForPaths`, a command that sets it now needs the test run.
+- **Migration:** if your agents commit through an alias, have them write `git commit`.
+
 ## 0.4.94
 
 **The JS preset's `layers` screen runs before the boundary judge** ([#260](https://github.com/JJChill/agent-skills/issues/260), seen in a consuming project). A file under `coreGlobs` that imported a layer above it was denied by the ports-boundary judge, a model call, before the free layer check ran. `jsRuleEntries({ layers })` now puts the layer block first, so that write is denied at once and names the layers. The same writes are allowed and denied as before. A write that breaks both a layer and a core-purity rule now gets the layer message first; set the `layers` option's `hint` to name your ports.
