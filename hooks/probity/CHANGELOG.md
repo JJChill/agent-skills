@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.101
+
+**Spec parity reads `Example:` and `Scenario Template:` in `.feature` files** ([#400](https://github.com/JJChill/agent-skills/issues/400)). Gherkin treats them as `Scenario:` and `Scenario Outline:`, but the parity gate, the scenario-fidelity judge and `spec-parity.mjs` skipped them, so nothing asked for a test.
+
+- **Migration:** a project that uses either keyword may see those scenarios reported as uncovered. Claim each with `// Covers: <spec>.feature :: Scenario: <title>` (the tag always says `Scenario:`), tag it `@wip`, or add it to the parity baseline.
+- **Docstrings:** a line inside a step's docstring no longer counts as a scenario, a tag or a comment. A fence in a description, or one never closed, is an ordinary line.
+- **Dependency claims:** the hash changes for a scenario followed directly by a `Scenario Template:`, and for one whose docstring has a line that starts like a comment, a tag or a keyword (`# …`, `@Test`, `Example:`). If a claim list has one, the dependency writes its list again with 0.4.101 or later, and the app takes the new list and 0.4.101 together.
+
 ## 0.4.100
 
 **The commit gates also find a mutation probe that is only staged** ([#397](https://github.com/JJChill/agent-skills/issues/397)). The commit gates looked for markers on disk only, so a break staged with its marker went in after the file on disk was restored.

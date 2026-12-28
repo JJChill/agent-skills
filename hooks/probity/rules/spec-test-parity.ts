@@ -54,7 +54,9 @@ import { canonical, isGitCommit, gitToplevel, isWithin, nestedCommitTree } from 
 // parseScenarios below handles both, line by line.
 const MD_SCENARIO =
   /^##\s*Scenario(\s*\((?:wip|planned)\))?(\s*\[([^\]]+)\])?\s*:\s*(.+?)\s*$/
-const GHERKIN_SCENARIO = /^Scenario(?:\s+Outline)?:\s*(.+?)\s*$/
+const GHERKIN_SCENARIO = /^(?:Scenario(?:\s+(?:Outline|Template))?|Example):\s*(.+?)\s*$/
+// In a Markdown spec an `Example:` line is prose (#400).
+const GHERKIN_SCENARIO_IN_MD = /^Scenario(?:\s+Outline)?:\s*(.+?)\s*$/
 const COVERS_TAG = /Covers:\s*([\w.-]+\.feature(?:\.md)?)\s*::\s*Scenario:\s*([^\n]+)/g
 const COVERS_ID = /Covers:\s*@id:([\w.-]+)/g
 const ID_REF = /^@id:([\w.-]+)$/
@@ -105,23 +107,50 @@ function scenarioKey(specFile: string, title: string): string {
   return `${specStem(specFile)} :: ${normalizeTitle(title)}`
 }
 
+const DOCSTRING_FENCE = /^\s*("""|```)/
+
+const GHERKIN_STEP = /^\s*(?:Given|When|Then|And|But|\*)\s/
+
+/**
+ * The lines of a Gherkin file that belong to docstrings, fences included.
+ * One opens on a fence after a step and closes on the same kind of fence.
+ * A fence anywhere else, or never closed, is an ordinary line, so it hides
+ * no scenario. Mirrored by `docstringLines` in `scripts/spec-parity.mjs`.
+ */
+function docstringLines(lines: string[]): Set<number> {
+  const inside = new Set<number>()
+  let afterStep = false
+  for (let at = 0; at < lines.length; at++) {
+    const line = lines[at]!
+    if (/^\s*(?:#|$)/.test(line)) continue
+    const fence = afterStep ? DOCSTRING_FENCE.exec(line)?.[1] : undefined
+    afterStep = GHERKIN_STEP.test(line)
+    const end = fence ? lines.findIndex((other, k) => k > at && other.trim().startsWith(fence)) : -1
+    if (end >= 0) for (inside.add(at); at < end; ) inside.add(++at)
+  }
+  return inside
+}
+
 const MD_BOUNDARY = /^#{1,6}\s/
-const GHERKIN_BOUNDARY = /^\s*(?:@\S|(?:Scenario(?: Outline)?|Example|Rule|Background|Feature):)/
+const GHERKIN_BOUNDARY = /^\s*(?:@\S|(?:Scenario(?: Outline| Template)?|Example|Rule|Background|Feature):)/
 
 /**
  * A hash of a scenario's steps (issue #114): the lines after its heading
  * up to the next scenario or heading, trimmed, whitespace collapsed,
- * blank and comment lines dropped. A reworded title keeps the hash;
+ * blank and comment lines dropped. A docstring's lines are all steps
+ * text, whatever they look like (#400). A reworded title keeps the hash;
  * changed steps change it. Mirrored by `stepsHash` in
  * `scripts/spec-parity.mjs`, which writes the claim lists this checks.
  */
 export function scenarioStepsHash(specFile: string, content: string, headingLine: number): string {
   const lines = content.split(/\r?\n/)
-  const boundary = specFile.endsWith('.md') ? MD_BOUNDARY : GHERKIN_BOUNDARY
+  const markdown = specFile.endsWith('.md')
+  const boundary = markdown ? MD_BOUNDARY : GHERKIN_BOUNDARY
+  const docstrings = markdown ? new Set<number>() : docstringLines(lines)
   const steps: string[] = []
-  for (let i = headingLine + 1; i < lines.length && !boundary.test(lines[i]!); i++) {
+  for (let i = headingLine + 1; i < lines.length && (docstrings.has(i) || !boundary.test(lines[i]!)); i++) {
     const step = lines[i]!.trim().replace(/\s+/g, ' ')
-    if (step && !step.startsWith('#')) steps.push(step)
+    if (step && (docstrings.has(i) || !step.startsWith('#'))) steps.push(step)
   }
   return createHash('sha256').update(steps.join('\n')).digest('hex').slice(0, 12)
 }
@@ -241,7 +270,10 @@ function parseScopes(tag: string | undefined): string[] {
 export function extractScenarios(specFile: string, content: string): Scenario[] {
   const scenarios: Scenario[] = []
   let tags: string[] = []
-  for (const [index, line] of content.split(/\r?\n/).entries()) {
+  const lines = content.split(/\r?\n/)
+  const docstrings = specFile.endsWith('.md') ? new Set<number>() : docstringLines(lines)
+  for (const [index, line] of lines.entries()) {
+    if (docstrings.has(index)) continue
     const md = line.match(MD_SCENARIO)
     if (md) {
       const title = md[4] ?? ''
@@ -270,7 +302,7 @@ export function extractScenarios(specFile: string, content: string): Scenario[] 
       )
       continue
     }
-    const gherkin = trimmed.match(GHERKIN_SCENARIO)
+    const gherkin = trimmed.match(specFile.endsWith('.md') ? GHERKIN_SCENARIO_IN_MD : GHERKIN_SCENARIO)
     if (gherkin) {
       const title = gherkin[1] ?? ''
       const ids = tags.filter(isIdTag).map((tag) => tag.slice(3))

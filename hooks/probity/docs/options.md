@@ -527,7 +527,7 @@ The KMP and Swift presets enforce the `acceptance-testing` skill's definition of
 // Covers: messaging.feature.md :: Scenario: Message is delivered to a contact
 ```
 
-**Spec formats.** Markdown feature files (`<name>.feature.md`, `## Scenario:` headings, `(wip)`/`[scope]` markers) and Gherkin (`<name>.feature`, `Scenario:` lines, `@wip`/`@scope` tags) are interchangeable. `Covers:` tags resolve by spec *stem*, so a tag's extension needn't match the file on disk: a suite can migrate one file at a time, or reference specs from a shared `.feature` repository (say, a `docs/specs` git submodule), with parity green throughout. A stem present with both extensions at once is rejected as an unfinished rename.
+**Spec formats.** Markdown feature files (`<name>.feature.md`, `## Scenario:` headings, `(wip)`/`[scope]` markers) and Gherkin (`<name>.feature`, `Scenario:` lines, `@wip`/`@scope` tags) are interchangeable. `Covers:` tags resolve by spec *stem*, so a tag's extension needn't match the file on disk: a suite can migrate one file at a time, or reference specs from a shared `.feature` repository (say, a `docs/specs` git submodule), with parity green throughout. In a `.feature` file, `Scenario Outline:`, `Scenario Template:` and `Example:` count like `Scenario:`, and a step's docstring is only text; a `Covers:` tag writes `Scenario:` before the title whichever keyword the file uses. In a Markdown file an `Example:` line is prose. A stem present with both extensions at once is rejected as an unfinished rename.
 
 ### The rules
 
