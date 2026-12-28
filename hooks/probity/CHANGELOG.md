@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.94
+
+**The JS preset's `layers` screen runs before the boundary judge** ([#260](https://github.com/JJChill/agent-skills/issues/260), seen in a consuming project). A file under `coreGlobs` that imported a layer above it was denied by the ports-boundary judge, a model call, before the free layer check ran. `jsRuleEntries({ layers })` now puts the layer block first, so that write is denied at once and names the layers. The same writes are allowed and denied as before. A write that breaks both a layer and a core-purity rule now gets the layer message first; set the `layers` option's `hint` to name your ports.
+
 ## 0.4.93
 
 **`AGENTS.template.md` no longer tells every project to merge with `git merge --no-ff`** ([#343](https://github.com/JJChill/agent-skills/issues/343)). In a project that merges through GitLab or GitHub, that command can be refused on a protected branch, so an agent following the rule lost a round. The rule now says to merge with the project's command, always creating a commit. The `code-review-and-quality` skill names the GitLab and GitHub commands, with `git merge --no-ff` for a project that names none. No rule changed.
