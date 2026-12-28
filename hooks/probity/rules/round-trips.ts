@@ -434,33 +434,83 @@ export const CHARACTERIZATION_MARKER = /probity:\s*characterization\b/
 // Kotlin test names are often backticked sentences
 // (fun `rejects blank ids`()); capture the whole name so the removal
 // proof looks for that test, not its first word.
-const FUNCTION_NAME = /(?:func|fun)\s+(?:`([^`]+)`|([A-Za-z_]\w*))/
+// The `>` of a function type's `->` closes nothing.
+const TYPE_PARAMETERS = '<(?:->|(?!->)[^<>]|<(?:->|(?!->)[^<>])*>)*>'
+const FUNCTION_NAME = new RegExp(
+  `(?:func|fun)\\s+(?:${TYPE_PARAMETERS}\\s*)?(?:\`([^\`]+)\`|([\\p{L}_][\\p{L}\\p{M}\\p{N}_]*))`,
+  'u',
+)
 
-/** What may stand between a marker and its function: space, comments, a
- *  Swift `#if` line, a modifier before an annotation, and an annotation's
- *  name (its arguments are skipped by {@link argumentsEnd}). */
-const BEFORE_FUNCTION = /^(?:\s+|\/\/.*|\/\*[\s\S]*?\*\/|#if\b.*|[a-z]+\s+(?=@)|@[\w.:]+)/
+/** Kotlin's and Swift's function modifiers: any other word before a comment is code. */
+const MODIFIERS =
+  'public|private|internal|protected|fileprivate|package|open|final|abstract|override|suspend|inline|operator|infix|' +
+  'tailrec|external|expect|actual|static|class|mutating|nonmutating|nonisolated|isolated|dynamic|distributed'
+
+/** What may stand between a marker and its function: space, comments (the
+ *  end of a block comment is found by {@link nestedCommentEnd}), a Swift
+ *  `#if` line, a modifier, a word before an annotation, and an
+ *  annotation's name (its arguments are skipped by {@link argumentsEnd}). */
+const BEFORE_FUNCTION = new RegExp(
+  `^(?:\\s+|//.*|/\\*|#if\\b.*|(?:${MODIFIERS})\\s+|[a-z]+\\s+(?=@)|@[\\w.:]+(?:${TYPE_PARAMETERS})?|@(?=\\[))`,
+)
 /** A function's modifiers, then its keyword and name. */
-const DECLARATION = new RegExp(`^(?:[a-z]+(?:\\([a-z]+\\))?\\s+)*?${FUNCTION_NAME.source}`)
+const DECLARATION = new RegExp(`^(?:[a-z]+(?:\\([a-z]+\\))?\\s+)*?${FUNCTION_NAME.source}`, 'u')
 
-/** The end of the parenthesized arguments `text` starts with. A bracket in a string or comment doesn't count. */
+/** The brackets in an annotation's arguments, and the strings and comments
+ *  a bracket doesn't count in. A string's closing quote is optional, or an
+ *  unclosed one is read again from each quote in it. An expression in a
+ *  string can hold quotes; its length is limited for the same reason. */
+const ARGUMENT_TOKENS = new RegExp(
+  [
+    String.raw`"""[\s\S]*?"""+`,
+    String.raw`(?<!#)#+"[^\n]{0,500}?"#+`, // a Swift raw string
+    String.raw`"(?:\$\{(?:[^{}"\n]|"[^"\n]{0,100}"){0,50}\}|\\\((?:[^()"\n]|"[^"\n]{0,100}"|\((?:[^()"\n]|"[^"\n]{0,100}"){0,50}\)){0,50}\)|\\.|[^"\\\n])*"?`,
+    String.raw`'(?:\\.|[^'\\\n])'`,
+    String.raw`//.*`,
+    String.raw`/\*[\s\S]*?\*/`,
+    String.raw`[()[\]]`,
+  ].join('|'),
+  'g',
+)
+
+/** The end of the bracketed arguments `text` starts with. */
 function argumentsEnd(text: string): number {
-  // A string's closing quote is optional, or an unclosed one is read again from each quote in it.
-  const tokens = /"""[\s\S]*?"""+|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])'|\/\/.*|\/\*[\s\S]*?\*\/|[()]/g
   let depth = 0
-  for (const { 0: token, index } of text.matchAll(tokens)) {
-    if (token === '(') depth++
-    else if (token === ')' && --depth === 0) return index + 1
+  for (const { 0: token, index } of text.matchAll(ARGUMENT_TOKENS)) {
+    if (token === '(' || token === '[') depth++
+    else if ((token === ')' || token === ']') && --depth === 0) return index + 1
   }
   return text.length
+}
+
+/** The end of the block comment `text` starts inside, when the comments
+ *  nested in it (Kotlin and Swift allow them) all close within 5000 characters. */
+function nestedCommentEnd(text: string): number | undefined {
+  let depth = 1
+  for (const { 0: token, index } of text.slice(0, 5000).matchAll(/\/\*|\*\//g)) {
+    depth += token === '/*' ? 1 : -1
+    if (depth === 0) return index + 2
+  }
+  return undefined
+}
+
+/** The end of the block comment `text` starts inside, by its first closing mark. */
+function firstCommentEnd(text: string): number {
+  const first = text.indexOf('*/')
+  return first < 0 ? text.length : first + 2
 }
 
 /** The function declared next in `text`, when only comments and annotations come before it. */
 function nextFunction(text: string): string | null {
   let rest = text
+  let nests = true
   for (let skip = rest.match(BEFORE_FUNCTION); skip; skip = rest.match(BEFORE_FUNCTION)) {
     rest = rest.slice(skip[0].length)
-    if (skip[0].startsWith('@') && rest.startsWith('(')) rest = rest.slice(argumentsEnd(rest))
+    if (skip[0] === '/*') {
+      const end: number | undefined = nests ? nestedCommentEnd(rest) : undefined
+      nests = end !== undefined // else each later comment is searched for nesting too
+      rest = rest.slice(end ?? firstCommentEnd(rest))
+    } else if (skip[0].startsWith('@') && /^[ \t]*[([]/.test(rest)) rest = rest.slice(argumentsEnd(rest))
   }
   const match = rest.match(DECLARATION)
   return match ? (match[1] ?? match[2])! : null
@@ -474,7 +524,8 @@ function markedTests(content: string): (string | null)[] {
     const line = content.slice(content.lastIndexOf('\n', index) + 1, index)
     const onLine = line.match(FUNCTION_NAME)
     if (onLine) return (onLine[1] ?? onLine[2])!
-    const inBlock = !line.includes('//') && content.lastIndexOf('/*', index) > content.lastIndexOf('*/', index)
+    const lineComment = /(?<!:)\/\//.test(line) // not the `//` of a URL
+    const inBlock = !lineComment && content.lastIndexOf('/*', index) > content.lastIndexOf('*/', index)
     const close = inBlock ? '*/' : '\n'
     const end = content.indexOf(close, index + marker.length)
     return end < 0 ? null : nextFunction(content.slice(end + close.length))
@@ -484,7 +535,7 @@ function markedTests(content: string): (string | null)[] {
 const untied = (found: (string | null)[]) => found.filter((name) => name === null).length
 
 const functionNames = (content: string) =>
-  [...content.matchAll(new RegExp(FUNCTION_NAME, 'g'))].map((match) => (match[1] ?? match[2])!)
+  [...content.matchAll(new RegExp(FUNCTION_NAME, 'gu'))].map((match) => (match[1] ?? match[2])!)
 
 /** For each marker that declares no test, the function it sits in: the
  *  last one before it, or the first in the file when none is. */

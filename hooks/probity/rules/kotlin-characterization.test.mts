@@ -234,6 +234,49 @@ test('a marker declares the test that only comments and annotations separate it 
   }
 })
 
+test('a marker directly above its test is accepted in every shape the languages allow (#391)', async () => {
+  const rule = tddRule(kmpRuleEntries('/repo'), 'KMP')
+  const path = '/repo/sdk/core/src/commonTest/kotlin/PathIdTest.kt'
+  const MARK = '// probity: characterization\n'
+  const contents = [
+    `${MARK}@[Test Ignore]\nfun a() {}\n`,
+    `${MARK}@[Test Tag("]")]\nfun a() {}\n`,
+    `${MARK}@Foo<Bar>("x")\nfun a() {}\n`,
+    `${MARK}@Foo<Map<A, B>>("x")\nfun a() {}\n`,
+    `${MARK}@Test\ninternal /* why */ suspend fun a() {}\n`,
+    `${MARK}/* a /* nested */ comment */\n@Test\nfun a() {}\n`,
+    `${MARK}@Tag("\${names["(x"]}")\nfun a() {}\n`,
+    `${MARK}@Test\nfun <T> a() {}\n`,
+    `${MARK}@Test\nfun <T : Comparable<T>> a() {}\n`,
+    `${MARK}@available (iOS 17, *)\n@Test\nfunc a() {}\n`,
+    `${MARK}@Test("\\(name("(x"))")\nfunc a() {}\n`,
+    `${MARK}@Test(#"a"(b"#)\nfunc a() {}\n`,
+    `/**\n * See https://example.test/x probity: characterization\n */\n@Test\nfun a() {}\n`,
+  ]
+  const refused: string[] = []
+  for (const content of contents) {
+    const result = await rule({ kind: 'write', path, content }, context('').ctx)
+    if (result.kind !== 'pass') refused.push(content)
+  }
+  assert.deepEqual(refused, [])
+})
+
+test('a test name with letters outside ASCII is read whole (#391)', async () => {
+  const rule = tddRule(kmpRuleEntries('/repo'), 'KMP')
+  const path = '/repo/sdk/core/src/commonTest/kotlin/PathIdTest.kt'
+  for (const name of ['größe', 'été', '名前を拒否する']) {
+    const test = `@Test\nfun ${name}() {}\n`
+    const remove = (red: string) => {
+      const history: SessionEvent[] = [{ kind: 'command', command: './gradlew jvmTest', output: `T[jvm] > ${red}[jvm] FAILED` }]
+      return rule({ kind: 'write', path, content: test }, context(`// probity: characterization\n${test}`, history).ctx)
+    }
+    assert.equal((await remove(name)).kind, 'pass', name)
+    const other = await remove(`${name.slice(0, 2)}x`)
+    assert.equal(other.kind, 'violation', name)
+    assert.ok(other.reason?.includes(`(${name})`), other.reason)
+  }
+})
+
 test('an annotation with an unclosed string is read in time that grows with its length (#386)', async () => {
   const rule = tddRule(kmpRuleEntries('/repo'), 'KMP')
   const path = '/repo/sdk/core/src/commonTest/kotlin/PathIdTest.kt'
@@ -241,6 +284,45 @@ test('an annotation with an unclosed string is read in time that grows with its 
   const started = performance.now()
   await rule({ kind: 'write', path, content }, context('').ctx)
   assert.ok(performance.now() - started < 2000, 'took over 2 seconds')
+})
+
+test('a function type in the type parameters is not taken for the test name (#391)', async () => {
+  const rule = tddRule(kmpRuleEntries('/repo'), 'KMP')
+  const path = '/repo/sdk/core/src/commonTest/kotlin/PathIdTest.kt'
+  for (const parameters of ['<T : Comparable<T>>', '<T : () -> Unit>', '<T : List<() -> Unit>>']) {
+    const test = `@Test\nfun ${parameters} keepsOrder() {}\n`
+    const result = await rule({ kind: 'write', path, content: test }, context(`// probity: characterization\n${test}`).ctx)
+    assert.match(result.reason ?? '', /failing \(keepsOrder\)/, parameters)
+  }
+})
+
+test('only modifiers may stand before a comment between a marker and its test (#391)', async () => {
+  const rule = tddRule(kmpRuleEntries('/repo'), 'KMP')
+  const path = '/repo/sdk/core/src/commonTest/kotlin/PathIdTest.kt'
+  const MARK = '// probity: characterization\n'
+  const kind = async (content: string) => (await rule({ kind: 'write', path, content }, context('').ctx)).kind
+  assert.deepEqual(
+    {
+      'several modifiers': await kind(`${MARK}@Test\npublic suspend /* why */ fun a() {}\n`),
+      'an expression body': await kind(`@Test\nfun a() =\n  ${MARK}  value // why\n\nfun b() {}\n`),
+    },
+    { 'several modifiers': 'pass', 'an expression body': 'violation' },
+  )
+})
+
+test('unclosed brackets and strings are read in time that grows with the length (#391)', async () => {
+  const rule = tddRule(kmpRuleEntries('/repo'), 'KMP')
+  const path = '/repo/sdk/core/src/commonTest/kotlin/PathIdTest.kt'
+  const MARK = '// probity: characterization\n'
+  const slow: string[] = []
+  for (const piece of ['fun <', '@A<', '"${', '"\\(', '#"', '/*', '"${"', '[', '#', '/* /* */', '/* probity: characterization /* */\n']) {
+    for (const start of [MARK, `${MARK}@A(`]) {
+      const started = performance.now()
+      await rule({ kind: 'write', path, content: start + piece.repeat(40_000 / piece.length) }, context('').ctx)
+      if (performance.now() - started > 500) slow.push(start.slice(MARK.length) + piece)
+    }
+  }
+  assert.deepEqual(slow, [])
 })
 
 test('a misplaced marker can go once its own test is marked, and only its own (#386)', async () => {
