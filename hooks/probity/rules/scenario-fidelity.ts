@@ -24,7 +24,7 @@ import {
 
 const COVERS_ANY = /Covers:\s*(?:@id:[\w.-]+|[\w.-]+\.feature(?:\.md)?\s*::)/g
 const MD_HEADING = /^#{1,6}\s/
-const GHERKIN_KEYWORD = /^\s*(?:Scenario(?: Outline)?|Example|Rule|Background|Feature):/
+const GHERKIN_KEYWORD = /^\s*(?:Scenario(?: Outline| Template)?|Example|Rule|Background|Feature):/
 const GHERKIN_TAGS = /^\s*@\S/
 const GHERKIN_COMMENT = /^\s*#/
 const DOCSTRING_FENCE = /^\s*("""|```)/
@@ -50,7 +50,7 @@ const DEFAULT_MAX_SHARED_CHARS = 6000
 type Claim = { refs: CoversRef[]; text: string }
 
 /** A scenario's heading and steps, keyed for Covers resolution. */
-type ScenarioText = { key: string; id?: string; title: string; text: string; scopes: string[]; wip: boolean }
+type ScenarioText = { key: string; id?: string; title: string; text: string; background: string; scopes: string[]; wip: boolean }
 
 const isSpecFile = (path: string): boolean => /\.feature(?:\.md)?$/.test(path)
 
@@ -196,6 +196,28 @@ function gherkinWithoutComments(text: string): string {
     .join('\n')
 }
 
+/** The `Background:` blocks that run before the Gherkin scenario at
+ *  `scenario`: the feature's, then its own rule's (issue #373). */
+function backgroundOf(lines: string[], scenario: number): string {
+  const inDocstring = docstringTracker()
+  let feature = ''
+  let rule = ''
+  let inRule = false
+  for (let at = 0; at < scenario; at++) {
+    const line = lines[at]!
+    if (inDocstring(line)) continue
+    if (/^\s*Rule:/.test(line)) {
+      inRule = true
+      rule = ''
+    } else if (/^\s*Background:/.test(line)) {
+      const text = gherkinWithoutComments(lines.slice(at, gherkinScenarioEnd(lines, at)).join('\n')).trim()
+      if (inRule) rule = text
+      else feature = text
+    }
+  }
+  return [feature, rule].filter(Boolean).join('\n\n')
+}
+
 /** Each scenario's heading and steps, up to the next scenario or heading. */
 export function scenarioTexts(specFile: string, content: string): ScenarioText[] {
   const lines = content.split(/\r?\n/)
@@ -209,6 +231,7 @@ export function scenarioTexts(specFile: string, content: string): ScenarioText[]
       id: scenario.id,
       title: scenario.title,
       text: lines.slice(scenario.line, end).join('\n').trim(),
+      background: gherkin ? backgroundOf(lines, scenario.line) : '',
       scopes: scenario.scopes,
       wip: scenario.wip,
     }
@@ -311,6 +334,12 @@ one test for steps the scenario gives one actor.
   (proving the actor arrived where the scenario says, by observing it)
   is fine; a further behaviour is not.
 
+A "Background" shown with a scenario holds steps that run before it: a
+precondition stated there is one the scenario states, so a test that
+establishes it is right to. Don't report a Background step the test
+leaves out, but a test that establishes something contrary to a Background step
+is a different precondition.
+
 Concrete example values in the test (names, amounts) are fine when they
 satisfy the scenario's wording. Extra setup the scenario implies (an
 account to act as) is fine. An expected-to-fail marker doesn't change
@@ -359,13 +388,14 @@ function buildPrompt(rules: string, pairs: Pair[], appScope?: string): string {
   if (appScope) sections.push(TIER_RULES(appScope))
   pairs.forEach(({ scenario, claim, testFile }, index) => {
     const shared = sharedBodies(testFile, claim.text)
+    const background = scenario.background ? `\n\n### Background\n\n${scenario.background}` : ''
     const tier = !appScope
       ? ''
       : scenario.scopes.includes(appScope)
         ? `\n\nTier: app (tagged [${appScope}])`
         : '\n\nTier: component (untagged)'
     sections.push(
-      `## Pair ${index + 1}\n\n### Scenario\n\n${scenario.text}${tier}\n\n### Test (${basename(testFile)})\n\n${claim.text}` +
+      `## Pair ${index + 1}\n\n### Scenario\n\n${scenario.text}${tier}${background}\n\n### Test (${basename(testFile)})\n\n${claim.text}` +
         (shared.length > 0 ? `\n### Shared scenario bodies\n\n${shared.join('\n\n')}` : ''),
     )
   })

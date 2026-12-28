@@ -5,10 +5,28 @@
  * wrapped in the same failure diagnostics and contradiction retry as
  * the presets' other judges.
  */
-import type { RuleEntry } from '@nizos/probity'
+import type { Action, Rule, RuleContext, RuleEntry, RuleResult } from '@nizos/probity'
 
-import { withContradictionRetry, withJudgeFailureDiagnostics } from '../rules/gates.js'
+import { isUnjudgedDeny, withContradictionRetry, withJudgeFailureDiagnostics } from '../rules/gates.js'
 import { enforceScenarioFidelity } from '../rules/scenario-fidelity.js'
+
+const WIP_ROUTE =
+  'If the scenario and its test both have to change, neither can match the other after one edit. ' +
+  'Mark the scenario wip (`@wip` above it in a .feature file, `(wip)` right after `## Scenario` in Markdown) ' +
+  'and change its text in the same edit, then the test, then remove the marker if you added it, before you ' +
+  'commit: removing it judges the pair again.'
+
+/** Adds {@link WIP_ROUTE} to a deny. Outside the contradiction retry,
+ *  which reads the last sentence of the judge's own reason. */
+function withWipRoute(rule: Rule): Rule {
+  const wrapped = async function wipRoute(action: Action, ctx?: RuleContext): Promise<RuleResult> {
+    const result = await rule(action, ctx)
+    if (result.kind !== 'violation' || isUnjudgedDeny(result.reason)) return result
+    return { ...result, reason: `${result.reason}\n\n${WIP_ROUTE}` }
+  }
+  Object.defineProperty(wrapped, 'name', { value: rule.name })
+  return wrapped
+}
 
 /** The block, or none when `enabled` is false or no glob is given. */
 export function scenarioFidelityBlock(
@@ -21,7 +39,7 @@ export function scenarioFidelityBlock(
   return [
     {
       files: [first!, ...rest],
-      rules: [withJudgeFailureDiagnostics(withContradictionRetry(enforceScenarioFidelity(options)))],
+      rules: [withWipRoute(withJudgeFailureDiagnostics(withContradictionRetry(enforceScenarioFidelity(options))))],
     },
   ]
 }
