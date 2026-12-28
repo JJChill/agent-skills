@@ -180,6 +180,125 @@ test('should look up the merge request in the repository -R names', async () => 
   assert.equal((await judge(`glab mr merge 42 -y -R group/specs ${RECORD}`, fakeGitLab('old', { mrHead }))).kind, 'violation')
 })
 
+test('should look up the merge request in the project GITLAB_REPO names (#403)', async () => {
+  // glab reads it when there is no -R. The gate's own glab runs without it.
+  const mrHead: ReviewRecordGit['mrHead'] = (_mr, repo) => ({ project: repo ?? 'group/code', commit: 'new', squash: false })
+  const kind = async (command: string) => (await judge(command, fakeGitLab('old', { mrHead }))).kind
+  const merge = `glab mr merge 42 -y ${RECORD}`
+  for (const command of [
+    `GITLAB_REPO=group/specs ${merge}`,
+    `env GITLAB_REPO=group/specs ${merge}`,
+    `export GITLAB_REPO=group/specs && ${merge}`,
+  ]) {
+    assert.equal(await kind(command), 'violation', command)
+  }
+  assert.equal(await kind(`GITLAB_REPO=group/specs ${merge} -R group/code`), 'pass', '-R comes first')
+  assert.equal(await kind(`GITLAB_REPO=group/specs glab mr list; ${merge}`), 'pass', "another command's prefix")
+})
+
+test('should follow GITLAB_REPO through the ways a shell exports and unsets it (#403)', async () => {
+  const mrHead: ReviewRecordGit['mrHead'] = (_mr, repo) => ({ project: repo || 'group/code', commit: 'new', squash: false })
+  const merge = `glab mr merge 42 -y ${RECORD}`
+  const kinds: Record<string, string> = {}
+  for (const before of [
+    'GITLAB_REPO=group/specs; export GITLAB_REPO',
+    'declare -x GITLAB_REPO=group/specs',
+    'typeset -x GITLAB_REPO=group/specs',
+    'declare -rx GITLAB_REPO=group/specs',
+    'export GITLAB_REPO=group/code; GITLAB_REPO=group/specs',
+    'GITLAB_REPO=group/specs',
+    'declare GITLAB_REPO=group/specs',
+    'export GITLAB_REPO=group/specs; unset GITLAB_REPO',
+  ]) {
+    kinds[before] = (await judge(`${before}; ${merge}`, fakeGitLab('old', { mrHead }))).kind
+  }
+  assert.deepEqual(kinds, {
+    'GITLAB_REPO=group/specs; export GITLAB_REPO': 'violation',
+    'declare -x GITLAB_REPO=group/specs': 'violation',
+    'typeset -x GITLAB_REPO=group/specs': 'violation',
+    'declare -rx GITLAB_REPO=group/specs': 'violation',
+    'export GITLAB_REPO=group/code; GITLAB_REPO=group/specs': 'violation',
+    'GITLAB_REPO=group/specs': 'pass',
+    'declare GITLAB_REPO=group/specs': 'pass',
+    'export GITLAB_REPO=group/specs; unset GITLAB_REPO': 'pass',
+  })
+})
+
+test('should hold a specs merge made through glab api (#403)', async () => {
+  const api = 'glab api -X PUT projects/group%2Fspecs/merge_requests/42/merge'
+  const early = await judge(api, fakeGitLab('old'))
+  assert.equal(early.kind, 'violation')
+  assert.match(early.reason ?? '', /has not landed this specs merge request yet/)
+  assert.equal((await judge(api, fakeGitLab('new'))).kind, 'pass')
+  assert.equal((await judge(api, fakeGitLab('old', { mrBase: () => 'draft' }))).kind, 'pass', 'not a protected branch')
+  assert.equal((await judge(api.replace('-X PUT ', ''), fakeGitLab('old'))).kind, 'pass', 'a GET merges nothing')
+})
+
+test('should refuse an API merge whose project it cannot tell, saying how to name it (#403)', async () => {
+  const landed = fakeGitLab('new')
+  for (const command of [
+    'glab api -X PUT projects/7/merge_requests/42/merge',
+    'glab api -X PUT "projects/$ID/merge_requests/42/merge"',
+    'glab api -X PUT projects/group%2Fspecs/merge_requests/$MR/merge',
+    'glab api --hostname gl.example.com -X PUT projects/group%2Fspecs/merge_requests/42/merge',
+    'GITLAB_REPO=group/specs glab api -X PUT projects/:id/merge_requests/42/merge',
+  ]) {
+    const result = await judge(command, landed)
+    assert.equal(result.kind, 'violation', command)
+    assert.match(result.reason ?? '', /glab mr merge <number> -R <group>\/<project>/, command)
+  }
+  assert.equal((await judge('glab api -X PUT projects/:id/merge_requests/42/merge', landed)).kind, 'pass')
+})
+
+test('should read the squash and message fields of an API merge (#403)', async () => {
+  const api = 'glab api -X PUT projects/group%2Fspecs/merge_requests/42/merge'
+  const results = {
+    squash: (await judge(`${api} -F squash=true`, fakeGitLab('new'))).kind,
+    body: (await judge(`${api} --input body.json`, fakeGitLab('new'))).kind,
+    'no squash': (await judge(`${api} -F squash=false`, fakeGitLab('new'))).kind,
+    reason: (await judge(`${api} -f "merge_commit_message=Merge b\n\nPaired-code: none (wording only)"`, fakeGitLab('old'))).kind,
+  }
+  assert.deepEqual(results, { squash: 'violation', body: 'violation', 'no squash': 'pass', reason: 'pass' })
+})
+
+test('should take the Paired-code line of an API merge only where GitLab records it (#403)', async () => {
+  const project = 'projects/group%2Fspecs'
+  const line = '-f "merge_commit_message=Paired-code: none (wording only)"'
+  const merge = `glab api -X PUT ${project}/merge_requests/42/merge`
+  const results = {
+    merge: (await judge(`${merge} ${line}`, fakeGitLab('old'))).kind,
+    'replaced by a later field': (await judge(`${merge} ${line} -f merge_commit_message=other`, fakeGitLab('old'))).kind,
+    'a merge train takes no message': (await judge(`glab api -X POST ${project}/merge_trains/merge_requests/42 ${line}`, fakeGitLab('old'))).kind,
+  }
+  assert.deepEqual(results, { merge: 'pass', 'replaced by a later field': 'violation', 'a merge train takes no message': 'violation' })
+  assert.match((await judge(merge, fakeGitLab('old'))).reason ?? '', /`merge_commit_message`/)
+  const train = await judge(`glab api -X POST ${project}/merge_trains/merge_requests/42`, fakeGitLab('old'))
+  assert.match(train.reason ?? '', /a merge-train call takes no message, so use `glab mr merge`/)
+})
+
+test('should refuse an API merge that xargs adds arguments to (#403)', async () => {
+  const result = await judge('echo squash=true | xargs glab api -X PUT projects/group%2Fspecs/merge_requests/42/merge -F', fakeGitLab('new'))
+  assert.equal(result.kind, 'violation')
+  assert.match(result.reason ?? '', /`xargs` adds arguments.*glab mr merge <number> -R <group>\/<project>/)
+  assert.doesNotMatch(result.reason ?? '', /review record/)
+})
+
+test('should hold a specs merge request added to a merge train through the API (#403)', async () => {
+  const train = 'glab api -X POST projects/group%2Fspecs/merge_trains/merge_requests/42'
+  const results = {
+    early: (await judge(train, fakeGitLab('old'))).kind,
+    'POST by default with a field': (await judge(`${train.replace('-X POST ', '')} -f sha=new`, fakeGitLab('old'))).kind,
+    landed: (await judge(train, fakeGitLab('new'))).kind,
+    'only reading the train': (await judge(train.replace('-X POST ', ''), fakeGitLab('old'))).kind,
+  }
+  assert.deepEqual(results, {
+    early: 'violation',
+    'POST by default with a field': 'violation',
+    landed: 'pass',
+    'only reading the train': 'pass',
+  })
+})
+
 test('should leave merges in other projects alone', async () => {
   const codeMr = fakeGitLab('old', { mrHead: () => ({ project: 'group/code', commit: 'new', squash: false }) })
   assert.equal((await judge(`glab mr merge 7 -y ${RECORD}`, codeMr)).kind, 'pass')

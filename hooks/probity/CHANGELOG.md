@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.99
+
+**The paired-specs check covers `glab api` merges and `GITLAB_REPO`** ([#403](https://github.com/JJChill/agent-skills/issues/403)). With `record.pairedSpecs` on, both let a specs merge request land before its code.
+
+- **`glab api`:** a merge, or an addition to a merge train, is now held like `glab mr merge`, with or without `requireMergeTrain`.
+- **`GITLAB_REPO`:** set in front of the command or exported earlier in it, it now chooses the project when there is no `-R`, as in glab. This applies to every `glab mr merge` the gate judges.
+- **Migration:** with `pairedSpecs` on, an API merge that names its project by number or through a variable is refused. Use `glab mr merge <number> -R <group>/<project>`. Projects without `pairedSpecs` need no change.
+
 ## 0.4.98
 
 **A characterization marker directly above its test is accepted in more shapes** ([#391](https://github.com/JJChill/agent-skills/issues/391)). `// probity: characterization` was refused as misplaced in these:
