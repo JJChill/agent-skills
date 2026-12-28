@@ -14,6 +14,7 @@ import {
   extractCoversRefs,
   enforceSpecTestParity,
   requireSpecBackedAcceptanceTest,
+  scenarioStepsHash,
   surfaceScenarioLinkBreakage,
 } from './spec-test-parity.ts'
 
@@ -35,6 +36,53 @@ const GHERKIN = `Feature: F\n\n  @wip @system\n  Scenario: Scoped WIP\n    Given
   check('gherkin: @wip -> wip=true', !!scoped?.wip)
   check('gherkin: @system -> scopes=[system]', scoped?.scopes.join(',') === 'system')
   check('gherkin: untagged -> not wip, no scopes', plain?.wip === false && plain?.scopes.length === 0)
+}
+
+// 1b. #400: Gherkin's other scenario keywords. In a Markdown spec such a
+// line is prose, and `Examples:` opens a table.
+{
+  const text = 'Feature: F\n\n  @wip\n  Scenario Template: Sized <n>\n    Given <n>\n\n    Examples:\n      | n |\n      | 1 |\n\n  @system\n  Example: Single\n    Given b\n'
+  const found = extractScenarios('sample.feature', text).map((s) => [s.title, s.wip, s.scopes.join()].join('|'))
+  check('gherkin: Scenario Template and Example are scenarios', found.join(' ') === 'Sized <n>|true| Single|false|system')
+  check('markdown: an Example line is prose', extractScenarios('sample.feature.md', '# F\n\nExample: a note\n').length === 0)
+}
+
+// 1c. #400: a docstring is a step's text, so nothing in it is a scenario or a tag.
+{
+  const doc = (fence: string) => `    Given a note\n      ${fence}\n      Example: quoted\n      @wip\n      ${fence}\n`
+  const text = `Feature: F\n\n  Scenario: One\n${doc('"""')}\n  Scenario: Two\n${doc('```')}\n  Example: Three\n    Given b\n`
+  const found = extractScenarios('sample.feature', text).map((s) => `${s.title}|${s.wip}`).join(' ')
+  check('gherkin: a docstring holds no scenarios', found === 'One|false Two|false Three|false')
+}
+
+// 1c2. #400: only a step's fence that is closed again opens a docstring, so
+// a stray one hides no scenario.
+{
+  const titles = (text: string) => extractScenarios('sample.feature', text).map((s) => s.title).join(' ')
+  const unclosed = 'Feature: F\n\n  Scenario: One\n    Given a note\n      """\n      text\n\n  Scenario: Two\n    Given b\n'
+  const described = 'Feature: F\n  """\n  Example: One\n    Given a\n  """\n\n  Scenario: Two\n    Given b\n'
+  const commented = 'Feature: F\n\n  Scenario: One\n    * a note\n\n      # why\n      """json\n      Example: quoted\n      """\n\n  Scenario: Two\n    Given b\n'
+  check(
+    'gherkin: a fence that opens no docstring hides no scenario',
+    [unclosed, described, commented].every((text) => titles(text) === 'One Two'),
+  )
+}
+
+// 1d. #400: a scenario's steps end at a Scenario Template too.
+{
+  const one = 'Feature: F\n\n  Scenario: One\n    Given a\n'
+  const followed = `${one}\n  Scenario Template: Sized <n>\n    Given <n>\n`
+  check('gherkin: a Scenario Template ends the steps before it', scenarioStepsHash('s.feature', one, 2) === scenarioStepsHash('s.feature', followed, 2))
+}
+
+// 1e. #400: a docstring's lines are all part of the steps, whatever they say.
+{
+  const hash = (inside: string, last: string) =>
+    scenarioStepsHash('s.feature', `Feature: F\n\n  Scenario: One\n    Given a note\n      """\n      ${inside}\n      """\n    Then ${last}\n`, 2)
+  check(
+    'gherkin: a docstring line never ends the steps or drops out of them',
+    ['Example: q', '@Test', '# note'].every((line) => hash(line, 'a') !== hash(line, 'b') && hash(line, 'a') !== hash(`${line}2`, 'a')),
+  )
 }
 
 // 2. Markdown still parses (characterization).

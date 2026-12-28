@@ -107,6 +107,40 @@ const coversTag = (ext) =>
   rmSync(d, { recursive: true, force: true })
 }
 
+// 6b. #400: Gherkin's other scenario keywords need a test too.
+{
+  const spec = 'Feature: F\n\n  Scenario Template: Sized <n>\n    Given <n>\n\n    Examples:\n      | n |\n      | 1 |\n\n  Example: Single\n    Given b\n'
+  const d = workspace({ 'specs/sample.feature': spec, 'specs/notes.feature.md': '# F\n\nExample: a note\n', 'tests/T.swift': 'func testNothing(){}\n' })
+  const { code, out } = run(d)
+  check('Scenario Template and Example without a test -> exit 1', code === 1 && /Sized <n>/.test(out) && /Single/.test(out) && !/a note/.test(out))
+  rmSync(d, { recursive: true, force: true })
+}
+
+// 6c. #400: a docstring is a step's text, so nothing in it is a scenario.
+{
+  const spec = 'Feature: F\n\n  Scenario: Thing happens\n    Given a note\n      """\n      Example: quoted\n      """\n'
+  const d = workspace({ 'specs/sample.feature': spec, [coversMd]: coversTag('feature') })
+  const { code, out } = run(d)
+  check('Example in a docstring needs no test -> exit 0', code === 0 && /1 scenario\(s\) covered/.test(out))
+  rmSync(d, { recursive: true, force: true })
+}
+
+// 6d. #400: a fence that opens no docstring (never closed, or in a
+// description) hides no scenario.
+{
+  const specs = [
+    'Feature: F\n\n  Scenario: Thing happens\n    Given a note\n      """\n      text\n\n  Scenario: Hidden\n    Given b\n',
+    'Feature: F\n  """\n  Example: Hidden\n    Given a\n  """\n\n  Scenario: Thing happens\n    Given b\n',
+  ]
+  const reported = specs.map((spec) => {
+    const d = workspace({ 'specs/sample.feature': spec, [coversMd]: coversTag('feature') })
+    const { code, out } = run(d)
+    rmSync(d, { recursive: true, force: true })
+    return code === 1 && /Hidden/.test(out)
+  })
+  check('a stray fence hides no scenario -> exit 1', reported.every(Boolean))
+}
+
 // 7. New: Gherkin @wip scenario is exempt from the orphan check.
 {
   const wip = `Feature: F\n\n  @wip\n  Scenario: Work in progress\n    Given x\n    Then y\n`
@@ -767,6 +801,34 @@ function writeClaims(files, extra = []) {
       /^@id:offline-sync sha=[0-9a-f]{12}$/m.test(text) &&
       /^sync\.feature :: App shows the sync badge sha=[0-9a-f]{12}$/m.test(text) &&
       !/Key backup/.test(text),
+  )
+}
+
+// 50b. #400: the steps end at a Scenario Template too, in the script and the rule.
+{
+  const template = '\n  Scenario Template: Sized <n>\n    Given <n>\n'
+  const sealed = '// Covers: sync.feature :: Scenario: Sized <n>\n@Test\nfun sized() {}\n'
+  const lineFor = (text) => /^sync\.feature :: App shows.*$/m.exec(text)?.[0]
+  const badge = 'Feature: S\n\n  Scenario: App shows the sync badge\n    Given a badge\n'
+  const test = '// Covers: sync.feature :: Scenario: App shows the sync badge\n@Test\nfun badge() {}\n'
+  const alone = writeClaims({ 'specs/sync.feature': badge, 'tests/T.kt': test })
+  const followed = writeClaims({ 'specs/sync.feature': badge + template, 'tests/T.kt': test + sealed })
+  check('claims: a Scenario Template ends the steps before it', !!lineFor(alone.text) && lineFor(alone.text) === lineFor(followed.text))
+}
+
+// 50c. #400: a docstring's lines are all part of the steps, whatever they say.
+{
+  const test = '// Covers: sync.feature :: Scenario: Note\n@Test\nfun note() {}\n'
+  const hash = (inside, last) =>
+    /sha=(\w+)/.exec(
+      writeClaims({
+        'specs/sync.feature': `Feature: S\n\n  Scenario: Note\n    Given a note\n      """\n      ${inside}\n      """\n    Then ${last}\n`,
+        'tests/T.kt': test,
+      }).text,
+    )?.[1]
+  check(
+    'claims: a docstring line never ends the steps or drops out of them',
+    ['Example: q', '# note'].every((line) => hash(line, 'a') !== hash(line, 'b') && hash(line, 'a') !== hash(`${line}2`, 'a')),
   )
 }
 

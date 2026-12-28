@@ -101,7 +101,8 @@
  *
  * Conventions (shared with the probity rule):
  *   spec heading:  ## Scenario: <title>     (## Scenario (wip): exempt)
- *                  or Gherkin `Scenario: <title>` (preceded by @wip / @scope tags)
+ *                  or Gherkin `Scenario: <title>` (preceded by @wip / @scope tags);
+ *                  `Scenario Outline:`, `Scenario Template:` and `Example:` count too
  *   scope tag:     ## Scenario [system]: <title>   (after any (wip) marker)
  *                  or a Gherkin `@system` tag on the scenario
  *   test tag:      Covers: <spec>.feature[.md] :: Scenario: <title>
@@ -130,7 +131,9 @@ import process from 'node:process'
 // Both are parsed per-line by parseScenarios below.
 const MD_SCENARIO =
   /^##\s*Scenario(\s*\((?:wip|planned)\))?(\s*\[([^\]]+)\])?\s*:\s*(.+?)\s*$/
-const GHERKIN_SCENARIO = /^Scenario(?:\s+Outline)?:\s*(.+?)\s*$/
+const GHERKIN_SCENARIO = /^(?:Scenario(?:\s+(?:Outline|Template))?|Example):\s*(.+?)\s*$/
+// In a Markdown spec an `Example:` line is prose (#400).
+const GHERKIN_SCENARIO_IN_MD = /^Scenario(?:\s+Outline)?:\s*(.+?)\s*$/
 // Covers tags accept either extension so a tag survives its spec's
 // conversion unchanged: Covers: <spec>.feature[.md] :: Scenario: <title>
 const COVERS_TAG = /Covers:\s*([\w.-]+\.feature(?:\.md)?)\s*::\s*Scenario:\s*([^\n]+)/g
@@ -354,7 +357,9 @@ function parseScenarios(file) {
   const scenarios = []
   let tags = []
   const lines = readFileSync(file, 'utf8').split(/\r?\n/)
+  const docstrings = file.endsWith('.md') ? new Set() : docstringLines(lines)
   for (const [index, line] of lines.entries()) {
+    if (docstrings.has(index)) continue
     const md = line.match(MD_SCENARIO)
     if (md) {
       scenarios.push({
@@ -379,7 +384,7 @@ function parseScenarios(file) {
       )
       continue
     }
-    const gherkin = trimmed.match(GHERKIN_SCENARIO)
+    const gherkin = trimmed.match(file.endsWith('.md') ? GHERKIN_SCENARIO_IN_MD : GHERKIN_SCENARIO)
     if (gherkin) {
       scenarios.push({
         line: index,
@@ -401,19 +406,39 @@ function parseScenarios(file) {
   return scenarios
 }
 
+// The lines of a Gherkin file that belong to docstrings, fences included:
+// from a fence after a step to the same kind of fence. A fence anywhere
+// else, or never closed, is an ordinary line, so it hides no scenario.
+// Mirrored by docstringLines in rules/spec-test-parity.ts.
+function docstringLines(lines) {
+  const inside = new Set()
+  let afterStep = false
+  for (let at = 0; at < lines.length; at++) {
+    const line = lines[at]
+    if (/^\s*(?:#|$)/.test(line)) continue
+    const fence = afterStep ? /^\s*("""|```)/.exec(line)?.[1] : undefined
+    afterStep = /^\s*(?:Given|When|Then|And|But|\*)\s/.test(line)
+    const end = fence ? lines.findIndex((other, k) => k > at && other.trim().startsWith(fence)) : -1
+    if (end >= 0) for (inside.add(at); at < end; ) inside.add(++at)
+  }
+  return inside
+}
+
 // Issue #114: a dependency claim is pinned to a hash of the scenario's
 // steps — the lines after its heading up to the next scenario or heading,
 // trimmed, whitespace collapsed, blank and comment lines dropped — so a
 // reworded title keeps the claim and changed steps void it. Mirrored by
 // scenarioStepsHash in rules/spec-test-parity.ts.
 const MD_BOUNDARY = /^#{1,6}\s/
-const GHERKIN_BOUNDARY = /^\s*(?:@\S|(?:Scenario(?: Outline)?|Example|Rule|Background|Feature):)/
+const GHERKIN_BOUNDARY = /^\s*(?:@\S|(?:Scenario(?: Outline| Template)?|Example|Rule|Background|Feature):)/
 function stepsHash(file, lines, headingLine) {
-  const boundary = file.endsWith('.md') ? MD_BOUNDARY : GHERKIN_BOUNDARY
+  const markdown = file.endsWith('.md')
+  const boundary = markdown ? MD_BOUNDARY : GHERKIN_BOUNDARY
+  const docstrings = markdown ? new Set() : docstringLines(lines)
   const steps = []
-  for (let i = headingLine + 1; i < lines.length && !boundary.test(lines[i]); i++) {
+  for (let i = headingLine + 1; i < lines.length && (docstrings.has(i) || !boundary.test(lines[i])); i++) {
     const step = lines[i].trim().replace(/\s+/g, ' ')
-    if (step && !step.startsWith('#')) steps.push(step)
+    if (step && (docstrings.has(i) || !step.startsWith('#'))) steps.push(step)
   }
   return createHash('sha256').update(steps.join('\n')).digest('hex').slice(0, 12)
 }
