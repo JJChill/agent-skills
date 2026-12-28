@@ -40,6 +40,28 @@ const gates = [
   ['enforceCharacterizationResolution', enforceCharacterizationResolution, 'src/test/kotlin/TokenTest.kt', MARKED],
 ] as const
 
+test('a commit is gated by the tree it is made in, wherever the command names it (#419)', async (t) => {
+  const { repo, a, b } = repoWithWorktrees(t)
+  write(a, 'src/test/kotlin/TokenTest.kt', MARKED)
+  const rule = enforceCharacterizationResolution({ roots: [repo] })
+  const verdict = async (command: string) => (await rule({ kind: 'command', command })).kind
+  for (const command of [
+    `set -e\ncd ${a}\ngit commit -m x`,
+    `(cd ${a} && git commit -m x)`,
+    `cd ${b} && ls; cd ${a}; git commit -m x`,
+  ]) assert.equal(await verdict(command), 'violation', command)
+  for (const command of [
+    `(cd ${a} && ls); cd ${b} && git commit -m x`,
+    `git -C ${a} log -1; git -C ${b} commit -m x`,
+  ]) assert.equal(await verdict(command), 'pass', command)
+  // Each of several commits is gated where it is made.
+  assert.equal(await verdict(`cd ${a} && git commit -m x; cd ${repo} && git commit -m y`), 'violation')
+  assert.equal(await verdict(`git -C ${b} commit -m x; git -C ${a} commit -m y`), 'violation')
+  // A commit in the main checkout is gated there, whatever else is committed.
+  write(repo, 'src/test/kotlin/MainTest.kt', MARKED)
+  assert.equal(await verdict(`cd ${b} && git commit -m x; cd ${repo} && git commit -m y`), 'violation')
+})
+
 for (const [name, gate, rel, content] of gates) {
   test(`${name}: a marker in one worktree does not block a sibling worktree or the main tree`, async (t) => {
     const { repo, a, b } = repoWithWorktrees(t)

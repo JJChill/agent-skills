@@ -703,6 +703,49 @@ test('end to end: a command from the main checkout that writes into a sibling wo
   assert.equal(denied(`sed -i s/a/b/ ${join(project, 'src/A.kt')}`), null, 'the main checkout keeps its own config')
 })
 
+const MARKER_CONFIG = `import { dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { defineConfig } from '@nizos/probity'
+import { enforceCharacterizationResolution } from '${join(HERE, '..', 'rules', 'round-trips.ts')}'
+export default defineConfig({ rules: [enforceCharacterizationResolution({ roots: [dirname(fileURLToPath(import.meta.url))] })] })
+`
+
+/** A project and a sibling worktree that both gate markers, and the wrapper's deny reason for a Bash command, or null. */
+function markerLayout(t) {
+  const { project, sibling } = siblingLayout(t, { siblingConfig: MARKER_CONFIG })
+  writeFileSync(join(project, 'probity.config.ts'), MARKER_CONFIG)
+  symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
+  const mark = (tree) => writeFileSync(join(tree, 'PinTest.kt'), '// probity: characterization\n@Test fun pins() {}\n')
+  const run = (command, cwd = project) => {
+    const res = spawnSync(process.execPath, [WRAPPER], {
+      cwd: project,
+      input: JSON.stringify({ session_id: 'session-1', transcript_path: '/dev/null', hook_event_name: 'PreToolUse', cwd, tool_name: 'Bash', tool_input: { command } }),
+      encoding: 'utf8',
+    })
+    assert.equal(res.status, 0, res.error?.message ?? res.stderr)
+    return res.stdout ? JSON.parse(res.stdout).hookSpecificOutput.permissionDecisionReason : null
+  }
+  return { project, sibling, mark, run }
+}
+
+test('end to end: a commit is judged in the worktree it is made in, wherever the cd is (#419)', (t) => {
+  const { project, sibling, mark, run } = markerLayout(t)
+  mark(sibling)
+  assert.match(run(`export A=b; cd ${sibling} && git commit -m x`) ?? '', /PinTest\.kt/)
+  assert.match(run(`git commit -m x; cd ${sibling} && git commit -m y`) ?? '', /PinTest\.kt/, 'the second of two commits')
+  assert.equal(run(`git -C ${sibling} log -1; git commit -m x`), null, 'a commit in the project')
+  assert.equal(run(`cd ${project} && git commit -m x`, sibling), null, 'from a session in the worktree')
+})
+
+test('end to end: a commit whose worktree the command hides is refused, in a repository with worktrees (#419)', (t) => {
+  const { project, sibling, run } = markerLayout(t)
+  const hidden = 'cd "$SOMEWHERE" && git commit -m x'
+  assert.match(run(hidden) ?? '', /can't tell which worktree this commits in.*git -C <path> commit/is)
+  assert.equal(run('cd "$SOMEWHERE" && git log'), null, 'no commit')
+  execFileSync('git', ['worktree', 'remove', '--force', sibling], { cwd: project, stdio: 'ignore' })
+  assert.equal(run(hidden), null, 'only one tree to commit in')
+})
+
 test('end to end: an edit or a command through a linked repository is judged by that repository\'s config (#324)', (t) => {
   const { project, repo } = linkedLayout(t, { config: SCREEN_CONFIG.replace('rules: [', "rules: [{ files: ['src/**'], rules: [function scoped(action) { return action.path ? { kind: 'violation', reason: 'judged ' + action.path } : { kind: 'pass' } }] }, ") })
   writeFileSync(join(project, 'probity.config.ts'), ALLOW_ALL_CONFIG)

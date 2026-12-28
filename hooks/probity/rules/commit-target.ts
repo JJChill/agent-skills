@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, realpathSync } from 'node:fs'
+import { realpathSync } from 'node:fs'
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
 
-import { COMMAND_PREFIXES, parseShell, substitutionsIn, type SimpleCommand } from './shell-writes.js'
+import { COMMAND_PREFIXES, parseShell, sessionCwd, substitutionsIn, type SimpleCommand } from './shell-writes.js'
 
 /**
  * Which git working tree a `git commit` command records into, so commit
@@ -40,21 +40,44 @@ export function gitSubcommand(args: string[]): string | undefined {
   return undefined
 }
 
-function runsGitCommit(command: SimpleCommand): boolean {
+/** Where one simple command, run in `shell`, commits: [] when it doesn't. */
+function commitsOf(command: SimpleCommand, shell: Shell): Known[] {
   // `$(…)` and backticks run wherever the shell expands them, so judge
   // the command inside: `$(cat <<'EOF' … EOF)` only prints its text.
   const inner = [...command.substitutions, ...command.expandingStdin.flatMap(substitutionsIn)]
-  if (inner.some(isGitCommit)) return true
-  let k = 0
-  while (k < command.words.length && (/^[A-Za-z_]\w*=/.test(command.words[k]!) || COMMAND_PREFIXES.has(command.words[k]!))) k++
-  const name = basename(command.words[k] ?? '')
-  if (name === 'git') return gitSubcommand(command.words.slice(k + 1)) === 'commit'
-  if (name === '' || DATA_COMMANDS.has(name)) return false
+  const found = inner.flatMap((text) => commitPlaces(text, { ...shell, depth: shell.depth + 1 }))
+  const start = commandStart(command.words)
+  const name = basename(command.words[start] ?? '')
+  if (name === 'git') {
+    return gitSubcommand(command.words.slice(start + 1)) === 'commit' ? [...found, ...gitDirectories(command.words, start, shell)] : found
+  }
+  if (name === '' || DATA_COMMANDS.has(name)) return found
   // A command that may execute text: its words, its stdin, and whatever a
   // pipeline feeds it.
-  const texts = [...command.words, ...command.stdin]
-  for (let from = command.pipedFrom; from; from = from.pipedFrom) texts.push(...from.words, ...from.stdin)
-  return GIT_COMMIT.test(texts.join('\n'))
+  const texts: string[] = []
+  for (let from: SimpleCommand | undefined = command; from; from = from.pipedFrom) {
+    texts.push(...from.words, ...from.stdin)
+    // `timeout 60 git -C <dir> commit`, or `echo git … | sh`.
+    const { words } = from
+    for (const [k, word] of words.entries()) {
+      if (basename(word) !== 'git' || gitSubcommand(words.slice(k + 1)) !== 'commit') continue
+      const moved = words.includes('env') && words.slice(0, k).some((option) => /^(?:-C|--chdir)/.test(option))
+      found.push(...(moved ? [null] : gitDirectories(words, k, shell)))
+    }
+  }
+  if (!GIT_COMMIT.test(texts.join('\n'))) return found
+  // `inner` has the substitutions already; reading them again here would
+  // never end for a word that is nothing else.
+  const read = command.substitutions.filter((sub) => GIT_COMMIT.test(sub))
+  const without = (text: string) =>
+    read.reduce((rest, sub) => {
+      const cut = rest.replaceAll(`$(${sub})`, () => '').replaceAll(`\`${sub}\``, () => '')
+      // One that isn't closed was read to the end of the text.
+      const open = [`$(${sub}`, `\`${sub}`].map((start) => cut.indexOf(start)).find((at) => at >= 0)
+      return cut.slice(0, open)
+    }, text)
+  for (const text of texts) found.push(...commitPlaces(without(text), { ...shell, depth: shell.depth + 1 }))
+  return found.length > 0 ? found : shell.dirs
 }
 
 /**
@@ -65,8 +88,192 @@ function runsGitCommit(command: SimpleCommand): boolean {
  * counts, so the commit gates fail closed.
  */
 export function isGitCommit(command: string): boolean {
-  if (!GIT_COMMIT.test(command)) return false
-  return parseShell(command).some(runsGitCommit)
+  return commitDirectories(command, '/').length > 0
+}
+
+/** Each directory `command`, started in `from`, may run `git commit` in (issue #419). */
+export function commitDirectories(command: string, from: string): (string | null)[] {
+  return commitPlaces(command, startIn([from]))
+}
+
+/** A directory or a variable's value; null when the command's text doesn't show it. */
+type Known = string | null
+/** What a command starts from. Several values are the ones it may have. */
+type Shell = {
+  dirs: Known[]
+  vars: Map<string, Known[]>
+  /** Where `cd -` goes. */
+  previous: Known[]
+  /** Where each `popd` goes, the next one last. */
+  stack: Known[][]
+  /** How many commands' texts it is inside. */
+  depth: number
+  /** How it is if the later steps of the current `&&` list don't run. */
+  skipped?: Shell | undefined
+}
+/** Commands that set the variables in their arguments. */
+const ASSIGNERS = new Set(['export', 'declare', 'local', 'readonly', 'typeset'])
+/** Commands taken to work, so that what follows them after `&&` runs. */
+const SURE_COMMANDS = new Set(['', ':', 'true', 'cd', 'pushd', 'popd', 'echo', 'printf', 'export', 'set'])
+/** A shell that may be any of `shells`; the first one's stack stands. */
+function merged(shells: Shell[]): Shell {
+  const vars = new Map<string, Known[]>()
+  // Where one of them doesn't set a variable, it has the session's value.
+  for (const name of new Set(shells.flatMap((shell) => [...shell.vars.keys()]))) {
+    vars.set(name, unique(shells.flatMap((shell) => shell.vars.get(name) ?? [null])))
+  }
+  return { ...shells[0]!, dirs: unique(shells.flatMap(({ dirs }) => dirs)), vars, skipped: undefined }
+}
+const startIn = (dirs: Known[]): Shell => ({ dirs, vars: new Map(), previous: [null], stack: [], depth: 0 })
+const copyOf = (shell: Shell): Shell => ({ ...shell, vars: new Map(shell.vars) })
+
+/** `values` once each. Past what a command would plausibly mean, unknown: a
+ *  loop can multiply them until the hook runs out of memory. */
+function unique(values: Known[]): Known[] {
+  const each = [...new Set(values.map((value) => (value !== null && value.length > 4096 ? null : value)))]
+  return each.length > 64 ? [null] : each
+}
+
+function commitPlaces(command: string, from: Shell): Known[] {
+  if (!GIT_COMMIT.test(command)) return []
+  // Text whose brackets don't balance can read as itself again, without end.
+  if (from.depth > 8) return from.dirs
+  const found: Known[] = []
+  let shell = copyOf(from)
+  let last = '' // the command before
+  // Each open `if` or `case`: how it started, how its earlier branches ended,
+  // and whether no branch at all may run (not once it has an `else`).
+  const branches: { start: Shell; ended: Shell[]; skippable: boolean }[] = []
+  const outside: { subshell: number; shell: Shell }[] = [] // each open subshell, and what it left
+  for (const part of parseShell(command)) {
+    const inside = part.subshells ?? []
+    while (outside.length > 0 && !inside.includes(outside.at(-1)!.subshell)) shell = outside.pop()!.shell
+    const enters = inside.length > outside.length
+    // How the shell is if a step of the list so far failed.
+    const failed = () => (!shell.skipped ? shell : SURE_COMMANDS.has(last) ? shell.skipped : merged([shell.skipped, shell]))
+    const inner = enters && part.orElse ? failed() : shell
+    for (const subshell of inside.slice(outside.length)) {
+      outside.push({ subshell, shell })
+      shell = { ...copyOf(inner), skipped: undefined }
+    }
+    const start = commandStart(part.words)
+    const name = basename(part.words[start] ?? '')
+    const args = part.words.slice(start + 1)
+    // After `||`, how the shell is if what came before worked, so this doesn't run.
+    let worked: Shell | undefined
+    // Past the end of a `&&` list, the steps after one that may fail may not have run.
+    if (part.andThen) {
+      if (!enters && !SURE_COMMANDS.has(last)) shell.skipped = copyOf(failed())
+    } else if (part.orElse && !enters) {
+      worked = { ...shell, skipped: undefined }
+      shell = { ...copyOf(failed()), skipped: undefined }
+    } else if (shell.skipped) {
+      const held = part.words.slice(0, start).some((word) => word === 'then' || word === 'do')
+      shell = held ? { ...shell, skipped: undefined } : merged([shell, shell.skipped])
+    }
+    last = name
+    // Each branch of an `if` or `case` starts where that did, and what follows it may be after any of them.
+    const nextBranch = (otherwise: boolean) => {
+      const branch = branches.at(-1)
+      if (!branch) return
+      branch.ended.push(shell)
+      shell = copyOf(branch.start)
+      if (otherwise) branch.skippable = false
+    }
+    if (part.arm) nextBranch(false)
+    for (const word of part.words.slice(0, start)) {
+      if (word === 'if' || word === 'while' || word === 'until') branches.push({ start: copyOf(shell), ended: [], skippable: true })
+      else if (word === 'elif' || word === 'else') nextBranch(word === 'else')
+    }
+    if (name === 'case' || name === 'for') branches.push({ start: copyOf(shell), ended: [], skippable: true })
+    if (name === 'fi' || name === 'esac' || name === 'done') {
+      const branch = branches.pop()
+      if (branch) shell = merged([shell, ...branch.ended, ...(branch.skippable ? [branch.start] : [])])
+    }
+    found.push(...commitsOf(part, shell))
+    if (name === 'cd' || name === 'pushd' || name === 'popd') {
+      const target = args.find((arg) => arg === '-' || !arg.startsWith('-'))
+      const moved =
+        name === 'popd' ? (shell.stack.at(-1) ?? [null])
+        : target === '-' ? shell.previous
+        : name === 'pushd' && target === undefined ? [null] // it swaps the top two
+        : move(shell, target ?? '~')
+      if (name === 'pushd') shell.stack = [...shell.stack, shell.dirs]
+      else if (name === 'popd') shell.stack = shell.stack.slice(0, -1)
+      shell.previous = shell.dirs
+      shell.dirs = moved
+    } else if ((name === 'eval' || name === 'function') && /\b(?:cd|pushd|popd)\b/.test(args.join(' '))) shell.dirs = [null]
+    else if (name === 'for') shell.vars.set(args[0] ?? '', unique(args.slice(2).flatMap((value) => expand(value, shell))))
+    else if (name === 'unset') for (const variable of args) shell.vars.delete(variable)
+    else if (name === 'read') for (const variable of args) shell.vars.set(variable, [null])
+    else if (name === '' || ASSIGNERS.has(name) || /^\w+\+=/.test(part.words[start]!)) {
+      for (const word of part.words) {
+        const [, variable, added, value] = /^(\w+)(\+?)=(.*)$/s.exec(word) ?? []
+        if (variable !== undefined) shell.vars.set(variable, added ? [null] : expand(value!, shell))
+      }
+    }
+    if (worked) shell = name === 'exit' || name === 'return' ? worked : merged([worked, shell])
+  }
+  return unique(found)
+}
+
+/** The directories `target` names from where the shell is. */
+function move(shell: Shell, target: string): Known[] {
+  return unique(
+    shell.dirs.flatMap((dir) =>
+      expand(target, { ...shell, dirs: [dir] }).map((path) =>
+        path !== null && isAbsolute(path) ? resolve(path) : path === null || dir === null ? null : resolve(dir, path),
+      ),
+    ),
+  )
+}
+
+/** The values `text` may have once the shell has expanded it. */
+function expand(text: string, { dirs, vars }: Shell): Known[] {
+  let values: Known[] = ['']
+  const spelled = text
+    .replace(/^~(?=\/|$)/, () => '$HOME')
+    .replaceAll('$(pwd)', () => '$PWD')
+    .replaceAll('$(mktemp -d)', () => '/dev/null/mktemp') // new, so no tree that is known
+    .replace(/\$\(git rev-parse --show-toplevel(?: 2> ?\/dev\/null)?\)/g, () => TOPLEVEL)
+  for (const piece of spelled.split(/(\$\w+|\$\{\w+\}|\$\(toplevel\))/)) {
+    const name = /^\$\{?(\w+)\}?$/.exec(piece)?.[1]
+    const read =
+      piece === TOPLEVEL ? dirs.map((dir) => dir && gitToplevel(dir))
+      : name === undefined ? [/[$`*?]|\{[^}]*,/.test(piece) ? null : piece] // a glob or a list the shell fills in
+      : name === 'PWD' ? dirs
+      : vars.get(name)?.length ? vars.get(name)!
+      : [name === 'HOME' ? (process.env.HOME ?? null) : null]
+    values = unique(values.flatMap((before) => read.map((next) => (before === null || next === null ? null : before + next))))
+  }
+  return values
+}
+const TOPLEVEL = '$(toplevel)'
+
+/** Where the `git` at `words[start]` works: null when its text gives only a
+ *  git directory, or sets it in the environment. */
+function gitDirectories(words: string[], start: number, shell: Shell): Known[] {
+  let at = shell
+  let bare =
+    shell.vars.has('GIT_DIR') || shell.vars.has('GIT_WORK_TREE') ||
+    words.slice(0, start).some((word) => /^GIT_(?:DIR|WORK_TREE)=/.test(word))
+  let workTree: string | undefined
+  for (let k = start + 1; words[k]?.startsWith('-'); k++) {
+    const [option, attached] = words[k]!.split(/=(.*)/s) as [string, string?]
+    const value = GIT_VALUE_OPTIONS.has(option) ? (attached ?? words[++k] ?? '') : ''
+    if (option === '-C') at = { ...at, dirs: move(at, value) }
+    else if (option === '--git-dir') bare = value !== '.git'
+    else if (option === '--work-tree') workTree = value
+  }
+  if (workTree !== undefined) return move(at, workTree)
+  return bare ? [null] : at.dirs
+}
+
+/** Index of the command name in `words`, past assignments and prefixes such as `sudo`. */
+function commandStart(words: string[]): number {
+  let k = 0
+  while (k < words.length && (/^[A-Za-z_]\w*=/.test(words[k]!) || COMMAND_PREFIXES.has(words[k]!))) k++
+  return k
 }
 
 export function canonical(path: string): string {
@@ -77,17 +284,13 @@ export function canonical(path: string): string {
   }
 }
 
-// The directory a `git commit` command acts in: `git -C <dir>`, else a
-// leading `cd <dir> &&`, else `from` (default: the hook's own working
-// directory), against which a relative one resolves.
-export function commitDirectory(command: string, from: string = process.cwd()): string {
-  const unquote = (value: string) => value.replace(/^(['"])(.*)\1$/, '$2')
-  const gitDashC = command.match(/\bgit\s+-C\s+("[^"]+"|'[^']+'|\S+)[^;&|]*\bcommit\b/)
-  const cd = command.match(/(?:^|&&|;)\s*cd\s+("[^"]+"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)[^]*\bgit\b[^;&|]*\bcommit\b/)
-  const target = gitDashC?.[1] ?? cd?.[1]
-  if (!target) return from
-  const dir = unquote(target)
-  return isAbsolute(dir) ? dir : resolve(from, dir)
+/**
+ * The toplevel (canonical) of each working tree `command` commits into, as
+ * far as its text and git say.
+ */
+export function commitTrees(command: string, from: string = sessionCwd(process.cwd())): string[] {
+  const tops = commitDirectories(command, from).map((dir) => (dir === null ? null : gitToplevel(dir)))
+  return [...new Set(tops.filter((top) => top !== null).map(canonical))]
 }
 
 export function gitToplevel(dir: string): string | null {
@@ -109,16 +312,15 @@ export function isWithin(parent: string, child: string): boolean {
 }
 
 /**
- * The toplevel of the git working tree `command` commits into, when that
- * tree is nested strictly inside `base` (a linked worktree or submodule
- * below the project); otherwise null, meaning "check `base` as usual".
+ * The trees a gate for `base` checks when `command` commits: the toplevel of
+ * each working tree it commits into that is nested strictly inside `base` (a
+ * linked worktree or submodule below the project), and null, meaning "check
+ * `base` as usual", for a commit anywhere else or one that can't be placed.
  */
-export function nestedCommitTree(command: string, base: string, from: string = process.cwd()): string | null {
-  const dir = commitDirectory(command, from)
-  const top = existsSync(dir) ? gitToplevel(dir) : null
-  if (!top) return null
-  const [outer, inner] = [canonical(base), canonical(top)]
-  return outer !== inner && isWithin(outer, inner) ? inner : null
+export function nestedCommitTrees(command: string, base: string, from?: string): (string | null)[] {
+  const outer = canonical(base)
+  const trees = commitTrees(command, from).map((tree) => (outer !== tree && isWithin(outer, tree) ? tree : null))
+  return trees.length > 0 ? [...new Set(trees)] : [null]
 }
 
 /** Every working tree of the repository `dir` is in (`git worktree list`), canonical; [] when git can't say. */

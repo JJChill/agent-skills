@@ -157,6 +157,14 @@ export type SimpleCommand = {
   expands?: string
   /** The pipeline stage writing to this command's stdin, if any. */
   pipedFrom?: SimpleCommand
+  /** The `( … )` subshells it runs in, outermost first, numbered as they open. */
+  subshells?: number[]
+  /** It follows `||`, so it runs only when the command before it failed. */
+  orElse?: boolean
+  /** It follows `&&`, so it runs only when the command before it worked. */
+  andThen?: boolean
+  /** It is the first in an arm of a `case`. */
+  arm?: boolean
 }
 
 /**
@@ -498,10 +506,20 @@ function parse(tokens: Token[]): SimpleCommand[] {
   const commands: SimpleCommand[] = []
   const empty = (): SimpleCommand => ({ words: [], redirects: [], stdin: [], expandingStdin: [], hereStrings: [], substitutions: [], inputFiles: [] })
   let current = empty()
+  // `case` until its `esac`; undefined for a `(` that opens no subshell: `f()`, `(a|b)`.
+  const open: (number | 'case' | undefined)[] = []
+  let opened = 0
   const flush = (pipe: boolean) => {
     const done = current.words.length || current.redirects.length || current.stdin.length ? current : undefined
     if (done) commands.push(done)
+    const subshells = open.filter((id) => typeof id === 'number')
+    if (done && subshells.length > 0) done.subshells = subshells
+    const name = done?.words.find((word) => !COMMAND_PREFIXES.has(word))
+    if (name === 'case') open.push('case')
+    else if (name === 'esac' && open.at(-1) === 'case') open.pop()
+    const { orElse, andThen, arm } = current
     current = empty()
+    if (!done) Object.assign(current, orElse && { orElse }, andThen && { andThen }, arm && { arm }) // `&&` ends the line
     if (pipe && done) current.pipedFrom = done
   }
   for (let t = 0; t < tokens.length; t++) {
@@ -515,8 +533,17 @@ function parse(tokens: Token[]): SimpleCommand[] {
       continue
     }
     if (SEPARATORS.has(token.text)) {
-      if (token.text === '(' && current.words.length > 0) current.expands ??= '(' // a zsh pattern: `(a|b)`
+      const grouped = current.words.length > 0
+      if (token.text === '(' && grouped) current.expands ??= '(' // a zsh pattern: `(a|b)`
       flush(token.text === '|' || token.text === '|&')
+      if (token.text === '||') current.orElse = true
+      else if (token.text === '&&') current.andThen = true
+      let before = t - 1
+      while (tokens[before]?.text === '\n') before--
+      const pattern = open.at(-1) === 'case' && (grouped || [';;', 'in'].includes(tokens[before]?.text ?? '')) // `(a)` in a `case`
+      if (token.text === '(' && !pattern) open.push(grouped ? undefined : ++opened)
+      else if (token.text === ')' && open.at(-1) === 'case') current.arm = true
+      else if (token.text === ')') open.pop()
       continue
     }
     const next = tokens[t + 1]

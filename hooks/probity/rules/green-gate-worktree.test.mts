@@ -150,6 +150,14 @@ test('a red run in another worktree does not judge this worktree\'s commit', asy
   assert.equal(inB.kind, 'violation')
 })
 
+test('a command that commits in two worktrees needs a green run in each (#419)', async (t) => {
+  const { a, b } = siblings(t)
+  const command = `git commit -m x; cd ${b} && git commit -m y`
+  const greenIn = (...dirs: string[]) => historyOf(...dirs.map((dir) => run(`cd ${dir} && ./gradlew test`, GREEN)))
+  assert.equal((await gate()({ kind: 'command', command }, greenIn(a))).kind, 'violation')
+  assert.equal((await gate()({ kind: 'command', command }, greenIn(a, b))).kind, 'pass')
+})
+
 test('a change in this worktree after its green run still needs a rerun', async (t) => {
   const { a, b } = siblings(t)
   const history = historyOf(
