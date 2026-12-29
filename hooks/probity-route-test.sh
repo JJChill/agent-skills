@@ -122,4 +122,55 @@ expect_ran "a command naming a repository's file runs that repository's Probity"
 expect_none "a command touching no repository passes" \
   "$(route "$parent" Bash "$parent" command "ls notes")"
 
+# Issue #358: this repository's own hook runs a bin that the first install
+# creates, so before that it hands the call to the router with --own. The
+# command under test is the one in .claude/settings.json.
+own="$tmp_dir/own"
+mkdir -p "$own/.git" "$own/hooks"
+touch "$own/probity.config.ts"
+cp hooks/probity-route.mjs "$own/hooks/"
+own_command="$(node -p 'JSON.parse(require("fs").readFileSync(".claude/settings.json", "utf8")).hooks.PreToolUse[0].hooks[0].command')"
+own_hook() { # payload on stdin; prints the hook's output, then its exit status
+  local status=0
+  CLAUDE_PROJECT_DIR="$own" sh -c "$own_command" 2>&1 || status=$?
+  echo "exit $status"
+}
+expect_is() { # name expected output
+  if [ "$3" = "$2" ]; then echo "ok   $1"; else echo "FAIL $1: expected \"$2\", got: $3"; fail=1; fi
+}
+for cmd in "npm ci" "npm ci 2>&1 | tail -5" "cd $own && npm ci"; do
+  expect_is "with no packages installed, this repository's hook allows the install: $cmd" "exit 0" \
+    "$(payload Bash "$own" command "$cmd" | own_hook)"
+done
+for cmd in "ls" "npm ci && touch x" "git commit -m x"; do
+  expect_has "with no packages installed, its hook denies another command: $cmd" '"permissionDecision":"deny"' \
+    "$(payload Bash "$own" command "$cmd" | own_hook)"
+done
+out="$(payload Write "$own" file_path "$tmp_dir/elsewhere.md" | own_hook)"
+expect_has "with no packages installed, its hook denies a write anywhere" '"permissionDecision":"deny"' "$out"
+expect_has "that deny names this repository's install" "cd $own && npm ci" "$out"
+expect_has "with no packages installed, its hook blocks a payload it can't read" "exit 2" \
+  "$(printf 'not json' | own_hook)"
+expect_has "with no packages installed, its hook blocks a payload that is no object" "exit 2" \
+  "$(printf 'null' | own_hook)"
+expect_has "with no packages installed, its hook denies a write that carries an install command" '"permissionDecision":"deny"' \
+  "$(payload Write "$own" command "npm ci" | own_hook)"
+spaced="$tmp_dir/a b"
+mkdir -p "$spaced/.git"
+touch "$spaced/probity.config.ts"
+expect_has "the deny names an install that works from a path with a space" '`npm ci` ' \
+  "$(payload Bash "$spaced" command "ls" | CLAUDE_PROJECT_DIR="$spaced" node hooks/probity-route.mjs --own)"
+# The bin can appear between the hook's check and the router's.
+crash="$tmp_dir/crash"
+mkdir -p "$crash/.git" "$crash/node_modules/.bin"
+touch "$crash/probity.config.ts"
+printf '#!/bin/bash\ncat > /dev/null\nexit 1\n' > "$crash/node_modules/.bin/probity-claude"
+chmod +x "$crash/node_modules/.bin/probity-claude"
+status=0
+payload Bash "$crash" command "touch x" | CLAUDE_PROJECT_DIR="$crash" node hooks/probity-route.mjs --own || status=$?
+expect_is "as a project's own hook, the router blocks the call when Probity crashes" 2 "$status"
+fake_probity "$own"
+expect_ran "once they are installed, its hook runs its own Probity, for an install too" "$own" \
+  "$(payload Bash "$own" command "npm ci" | own_hook)"
+
 exit "$fail"
