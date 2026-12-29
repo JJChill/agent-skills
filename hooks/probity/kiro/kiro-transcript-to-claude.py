@@ -152,6 +152,18 @@ def _map_tool(name, tool_input):
     return name or "Unknown", tool_input
 
 
+# The session's folder, where a call with no `cwd` of its own starts.
+# probity-kiro-translate.py sets it from the hook event.
+SESSION_CWD = None
+
+
+def _started_in(own=None):
+    """The entry's `cwd`, as Claude Code records it (#421); {} when unknown."""
+    own = own if isinstance(own, str) else ""
+    cwd = os.path.normpath(os.path.join(SESSION_CWD or "", own)) if SESSION_CWD or own else ""
+    return {"cwd": cwd} if cwd else {}
+
+
 SHELL_TOOLS = ("shell", "execute_bash", "execute_cmd", "execute_pwsh", "run_command")
 
 
@@ -200,7 +212,9 @@ def transduce_v3(payload, emit, state):
         name = payload.get("toolName")
         state[payload.get("toolCallId", "")] = name
         cname, cinput = _map_tool(name, payload.get("args"))
-        emit({"type": "assistant", "message": {"content": [{
+        args = payload.get("args")
+        started = _started_in(args.get("cwd") if isinstance(args, dict) else None)
+        emit({"type": "assistant", **started, "message": {"content": [{
             "type": "tool_use", "id": payload.get("toolCallId", ""), "name": cname, "input": cinput}]}})
     elif kind == "tool_result":
         content = payload.get("content")
@@ -259,7 +273,7 @@ def transduce_line(raw, emit, state=None):
             elif ikind == "text" and isinstance(idata, str):
                 blocks.append({"type": "text", "text": idata})
         if blocks:
-            emit({"type": "assistant", "message": {"content": blocks}})
+            emit({"type": "assistant", **_started_in(), "message": {"content": blocks}})
         return
 
     if kind == "ToolResults":

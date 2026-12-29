@@ -544,6 +544,8 @@ def cmd_transcript(argv):
         module = _transducer()
         if module is None:
             return TRANSCRIPT_NONE
+        cwd = event.get("cwd")
+        module.SESSION_CWD = cwd if isinstance(cwd, str) and cwd else os.getcwd()
         started = _hook_started()
         ends = (started if started is not None else time.time()) + TRANSCRIPT_LIMIT_S
     except Exception:

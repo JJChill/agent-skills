@@ -86,6 +86,7 @@ def expected_transcript(text=SESSION_TEXT):
     return "".join(out)
 
 
+transducer.SESSION_CWD = "/nowhere"  # the `cwd` of each event below, which the step passes on (#421)
 EXPECTED = expected_transcript()
 
 

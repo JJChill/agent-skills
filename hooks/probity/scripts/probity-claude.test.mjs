@@ -746,6 +746,38 @@ test('end to end: a commit whose worktree the command hides is refused, in a rep
   assert.equal(run(hidden), null, 'only one tree to commit in')
 })
 
+const GREEN_CONFIG = `import { defineConfig } from '@nizos/probity'
+import { requireGreenTestRun } from '${join(HERE, '..', 'rules', 'gates.ts')}'
+export default defineConfig({ rules: [requireGreenTestRun({ command: /npm test/, successPattern: /# fail 0/, failurePattern: /# fail [1-9]/ })] })
+`
+
+test('end to end: a test run counts for the worktree the session was in when it ran (#421)', (t) => {
+  const { project, sibling } = siblingLayout(t, { siblingConfig: GREEN_CONFIG })
+  writeFileSync(join(project, 'probity.config.ts'), GREEN_CONFIG)
+  symlinkSync(join(HERE, '..', 'node_modules'), join(project, 'node_modules'), 'dir')
+  const transcript = join(project, 'session.jsonl')
+  const entry = (type, content) => JSON.stringify({ type, cwd: sibling, message: { id: 'm1', role: type, content: [content] } })
+  writeFileSync(transcript, `${[
+    entry('assistant', { type: 'tool_use', id: 'run', name: 'Bash', input: { command: 'npm test' } }),
+    entry('user', { type: 'tool_result', tool_use_id: 'run', content: '# fail 0' }),
+  ].join('\n')}\n`)
+  // The session has moved to the project since.
+  const denied = (tree, agent = {}) => {
+    const payload = { session_id: 'session-1', transcript_path: transcript, hook_event_name: 'PreToolUse', cwd: project, tool_name: 'Bash', tool_input: { command: `cd ${tree} && git commit -m x` }, ...agent }
+    const res = spawnSync(process.execPath, [WRAPPER], { cwd: project, input: JSON.stringify(payload), encoding: 'utf8' })
+    assert.equal(res.status, 0, res.error?.message ?? res.stderr)
+    return res.stdout ? JSON.parse(res.stdout).hookSpecificOutput.permissionDecisionReason : null
+  }
+  assert.equal(denied(sibling), null)
+  assert.match(denied(project) ?? '', /Run the test suite after the last change/)
+  // A sub-agent's calls are in a transcript of its own.
+  mkdirSync(join(project, 'session', 'subagents'), { recursive: true })
+  renameSync(transcript, join(project, 'session', 'subagents', 'agent-a1.jsonl'))
+  writeFileSync(transcript, '')
+  assert.equal(denied(sibling, { agent_id: 'a1' }), null, 'a sub-agent in the worktree')
+  assert.match(denied(project, { agent_id: 'a1' }) ?? '', /The last green run was in/)
+})
+
 test('end to end: an edit or a command through a linked repository is judged by that repository\'s config (#324)', (t) => {
   const { project, repo } = linkedLayout(t, { config: SCREEN_CONFIG.replace('rules: [', "rules: [{ files: ['src/**'], rules: [function scoped(action) { return action.path ? { kind: 'violation', reason: 'judged ' + action.path } : { kind: 'pass' } }] }, ") })
   writeFileSync(join(project, 'probity.config.ts'), ALLOW_ALL_CONFIG)
