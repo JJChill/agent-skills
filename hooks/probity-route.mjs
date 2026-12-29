@@ -30,8 +30,12 @@ const CONFIG_NAMES = ['ts', 'mts', 'js', 'mjs'].map((ext) => `probity.config.${e
 // Every value (a cd target, a --prefix, an =value) is a plain path word, so
 // no `;`, `$`, backtick, redirect or quote can smuggle another command in.
 const WORD = String.raw`[\w./~@+:,=-]+`
+// The install's output may be cut short, by a filter that names no file (#328).
+const SHORTENED = String.raw`(?: +2>&1)?(?: *\| *(?:tail|head)(?: +-(?:n *)?\d+)?)?`
+// Only spaces separate words: a line break would start another command.
+// A flag is never read as `--prefix`, so each word matches in one way.
 const INSTALL = new RegExp(
-  String.raw`^\s*(?:cd\s+${WORD}\s*$|(?:cd\s+${WORD}\s*(?:&&|;)\s*)?(?:npm\s+(?:ci|install|i)|pnpm\s+(?:install|i)|yarn(?:\s+install)?|bun\s+install)(?:\s+(?:--prefix\s+${WORD}|-[\w-]+(?:=${WORD})?))*\s*$)`,
+  String.raw`^\s*(?:cd +${WORD}\s*$|(?:cd +${WORD} *(?:&&|;)\s*)?(?:npm +(?:ci|install|i)|pnpm +(?:install|i)|yarn(?: +install)?|bun +install)(?: +(?:--prefix +${WORD}|-(?!-prefix )[\w-]+(?:=${WORD})?))*${SHORTENED}\s*$)`,
 )
 
 const isLive = (dir) =>
@@ -124,7 +128,7 @@ function main() {
         deny(
           `Probity: ${repo} has a Probity config, but its packages aren't installed, so its rules can't judge this call. ` +
             `Install them first, in a call of its own: \`npm ci --prefix ${repo}\` or \`cd ${repo} && npm ci\` ` +
-            '(with nothing else chained after it) is allowed.',
+            '(with nothing else chained after it, except `2>&1` and a pipe into `tail` or `head`) is allowed.',
         ),
       )
       return

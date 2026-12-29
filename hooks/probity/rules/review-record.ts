@@ -183,10 +183,14 @@ function parseDisposition(value: string): FindingDisposition | { agent?: string;
 /** Parses the review trailers in a commit message's last paragraph. */
 export function parseReviewRecord(message: string): ReviewRecord {
   const record: ReviewRecord = { agents: [], obligations: [], visualChecks: [], findings: [], findingErrors: [], errors: [] }
-  const paragraphs = message.trim().split(/\n[ \t]*\n/)
+  const paragraphs = message.replaceAll('\r\n', '\n').trim().split(/\n[ \t]*\n/)
   const last = paragraphs.length > 1 ? paragraphs[paragraphs.length - 1]! : ''
   for (const raw of last.split('\n')) {
     const line = raw.trim()
+    if (/\\n\s*(?:Reviewed-by-agent|Review-finding|Review-obligation|Visual-check|Co-Authored-By|Signed-off-by):/i.test(line)) {
+      record.errors.push(`\`${line}\` holds a typed \`\\n\`, which is no line break; pass the message with real line breaks, or in a file`)
+      continue
+    }
     const match = line.match(/^([A-Za-z0-9-]+):\s*(.*)$/)
     if (!match) continue
     const key = match[1]!.toLowerCase()
@@ -1406,7 +1410,8 @@ export function requireReviewRecord(
     if (body === undefined) {
       return violation(target, [file ? unreadableFile(file, dir) : 'no --body or --body-file given'])
     }
-    const found = problems(parseReviewRecord(body), () => routePr(pr, dir, repo))
+    // GitHub puts a subject above the body, so a body that is only the record ends the message (#341).
+    const found = problems(parseReviewRecord(`Merge\n\n${body}`), () => routePr(pr, dir, repo))
     return found.length > 0 ? violation(target, found, options.requireFindingDispositions) : undefined
   }
 

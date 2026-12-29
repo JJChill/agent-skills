@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-tmp_dir="$(mktemp -d)"
+tmp_dir="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
 # A fake probity-claude: denies with the directory it ran in and the tool it saw.
@@ -87,6 +87,23 @@ expect_none "cd <repo> on its own is allowed" \
   "$(route "$parent" Bash "$parent" command "cd $repo_b")"
 expect_has "the deny names the accepted install commands" "npm ci --prefix $repo_b" "$out"
 expect_has "the deny names the cd form" "cd $repo_b && npm ci" "$out"
+# Issue #328: agents shorten the output of the install the deny asks for.
+for cmd in "cd $repo_b && npm ci 2>&1 | tail -5" "npm ci --prefix $repo_b | tail -n 20" "npm ci --prefix $repo_b | head" "npm ci --prefix $repo_b 2>&1"; do
+  expect_none "an install whose output only goes to tail or head is allowed: $cmd" \
+    "$(route "$parent" Bash "$parent" command "$cmd")"
+done
+for cmd in "npm ci | tee x" "npm ci | tail -5 > x" "npm ci > x" "npm ci | tail -5; touch x" "npm ci | tail -f x" "npm ci 2>&1 | tail -5 | sh" "npm ci && tail -5 x" "cd $repo_b | tail"; do
+  out="$(route "$parent" Bash "$repo_b" command "$cmd")"
+  expect_has "an install piped or redirected anywhere else is denied: $cmd" '"permissionDecision":"deny"' "$out"
+done
+# A line break starts a new command, so it is no space between words.
+for cmd in $'cd\n./evil.sh' $'npm ci\n--prefix\n./evil.sh' $'npm ci --prefix\n./evil.sh' $'npm ci | tail\n-5' $'npm ci | tail -n\n5' $'npm ci\n./evil.sh | tail'; do
+  out="$(route "$parent" Bash "$repo_b" command "$cmd")"
+  expect_has "an install with a command on a line of its own is denied: ${cmd//$'\n'/\\n}" '"permissionDecision":"deny"' "$out"
+done
+long="npm ci$(printf ' --prefix%.0s' $(seq 1 45)) ;id"
+out="$(payload Bash "$repo_b" command "$long" | CLAUDE_PROJECT_DIR="$parent" perl -e 'alarm 10; exec @ARGV' node hooks/probity-route.mjs || true)"
+expect_has "a long install-looking command is denied without a long match" '"permissionDecision":"deny"' "$out"
 for cmd in "cd a;touch x" "cd \$(touch x)" "npm ci --prefix \`id\`" "npm ci --prefix \$(id)" "npm ci --prefix >$repo_b/x" "npm ci --prefix=a;id" "cd $repo_b && npm ci --prefix=\$(id)"; do
   out="$(route "$parent" Bash "$repo_b" command "$cmd")"
   expect_has "an install-looking command with shell syntax in a value is denied: $cmd" '"permissionDecision":"deny"' "$out"

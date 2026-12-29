@@ -212,6 +212,25 @@ test('should gate gh pr merge into main on its --body text', async () => {
   assert.equal((await judge(`gh pr merge 12 --squash --body ${VALID}`)).kind, 'pass')
 })
 
+test('should read a gh pr merge body that holds only the record, since GitHub puts a subject above it (#341)', async () => {
+  const record = 'Reviewed-by-agent: code-reviewer (ran, 1 findings, 1 fixed)\nCo-Authored-By: x <x@y>'
+  const result = await judge(`gh pr merge 12 --merge --body "${record}"`)
+  assert.equal(result.kind, 'pass', result.kind === 'violation' ? result.reason : '')
+  // git and GitLab take the message as it is, so there the record would be the subject.
+  assert.equal((await judge(`git merge --no-ff b -m "${record}"`)).kind, 'violation')
+  assert.equal((await judge(`gh pr merge 12 --merge --body "${record}\n\nMore text"`)).kind, 'violation')
+})
+
+test('should read a body with Windows line ends as the same paragraphs, and refuse a typed \\n as a line end (#341)', async () => {
+  const record = 'Reviewed-by-agent: code-reviewer (ran, 0 findings)'
+  assert.equal((await judge(`gh pr merge 12 --merge --body "${record}\r\n\r\nMore text"`)).kind, 'violation')
+  assert.equal((await judge(`gh pr merge 12 --merge --body "Merge\r\n\r\n${record}\r\n"`)).kind, 'pass')
+  for (const next of ['Reviewed-by-agent: b (skipped: y)', ' Reviewed-by-agent: b (skipped: y)', 'Review-obligation: q (addressed by a)', 'Visual-check: ran (y)', 'Signed-off-by: x <x@y>']) {
+    const typed = await judge(`gh pr merge 12 --merge --body "Reviewed-by-agent: a (skipped: x)\\n${next}"`)
+    assert.match(typed.kind === 'violation' ? typed.reason : 'passed', /typed `\\n`.*line break/, next)
+  }
+})
+
 test('should pass gh pr merge into a branch that is not protected', async () => {
   const result = await judge('gh pr merge 12 --merge', fakeGit({ prBase: () => 'release' }))
   assert.equal(result.kind, 'pass')
