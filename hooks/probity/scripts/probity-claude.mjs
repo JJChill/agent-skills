@@ -1434,8 +1434,13 @@ export async function main(timing) {
   }
 
   // The shell-write screen resolves a command's relative paths from here.
-  const runEnv =
-    typeof payload?.cwd === 'string' && isAbsolute(payload.cwd) ? { ...env, PROBITY_SESSION_CWD: payload.cwd } : env
+  // The green gate reads where each recorded call started from the
+  // transcript itself, since Probity's history leaves it out (#421).
+  const runEnv = {
+    ...env,
+    ...(typeof payload?.cwd === 'string' && isAbsolute(payload.cwd) && { PROBITY_SESSION_CWD: payload.cwd }),
+    PROBITY_SESSION_TRANSCRIPT: payload ? (JSON.parse(input).transcript_path ?? '') : '',
+  }
   // Probity runs in workDir, and in every other tree the command writes
   // into, so each write is judged by the config that covers it. The
   // first deny stands; otherwise workDir's answer does.

@@ -106,6 +106,25 @@ envelope = json.loads(emitted[5]["message"]["content"][0]["content"])
 check("a V3 shell result becomes Kiro's exit-status envelope",
       envelope == {"exit_status": "exit status: 0", "stdout": "", "stderr": ""})
 write = emitted[6]["message"]["content"][0]
+# The green gate places a run by the folder its call started in (#421).
+def starts(session, *lines):
+    transducer.SESSION_CWD = session
+    try:
+        out, calls = [], {}
+        for line in lines:
+            transducer.transduce_line(line, out.append, calls)
+        return [e.get("cwd") for e in out]
+    finally:
+        transducer.SESSION_CWD = None
+
+
+shell_call = lambda **args: v3({"type": "tool_call", "toolCallId": "c", "toolName": "execute_bash", "args": {"command": "x", **args}})
+check("a V3 call keeps its own folder, else the session's",
+      starts("/r/main", shell_call(cwd="/r/wt"), shell_call(cwd="../wt2"), shell_call()) == ["/r/wt", "/r/wt2", "/r/main"])
+check("a V3 call has no folder when neither is known", starts(None, shell_call()) == [None])
+check("a 2.x call starts in the session's folder", starts("/r/main", json.dumps({
+    "kind": "AssistantMessage", "data": {"content": [{"kind": "toolUse", "data": {"toolUseId": "a", "name": "shell", "input": {"command": "x"}}}]}})) == ["/r/main"])
+
 check("V3 fs_write becomes a Write of its text", write["name"] == "Write" and write["input"]["content"] == "class Count\n")
 append = emitted[7]["message"]["content"][0]
 check("V3 fs_append becomes a Write", append["name"] == "Write" and append["input"]["content"] == "fun x() = 1\n")

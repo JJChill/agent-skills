@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.104
+
+**A green test run counts only for the worktree it ran in** ([#421](https://github.com/JJChill/agent-skills/issues/421)). `requireGreenTestRun` placed a run only by an absolute `cd` at the start of its command. Written any other way (`cd ../wt-a && npm test`, `npm --prefix ../wt-a test`, or a plain `npm test` from a session in that worktree), a run in one worktree let a commit through in another whose code was never tested.
+
+- **Now:** the gate reads each run's place from the whole command and from the folder the session was in when it ran.
+- **New refusal:** a green run whose place the command doesn't show (`cd "$DIR" && npm test`) no longer counts. The deny names the run and asks for `cd <path> && <test command>`.
+- **Kiro:** the translated transcript now records the folder each call started in: the shell call's own `cwd`, else the session's. Refresh the shim to get it.
+- **Unchanged** in a repository with a single worktree.
+- **Migration:** none. The folder comes from the transcript, so run the hook through `probity-claude`; without it, a run is taken to have started in the session's current folder.
+
 ## 0.4.103
 
 **A commit is judged in the worktree it is made in, wherever the command's `cd` is** ([#419](https://github.com/JJChill/agent-skills/issues/419)). From a session in the main checkout, `export X=y; cd ../<worktree> && git commit …` was judged against the main checkout's files, so a commit with a characterization marker still in the worktree went through. Only a `cd` that was the command's first step, followed by `&&` or `;`, was noticed.

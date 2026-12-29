@@ -96,8 +96,89 @@ export function commitDirectories(command: string, from: string): (string | null
   return commitPlaces(command, startIn([from]))
 }
 
+/**
+ * For each test run in `command`, started in one of `from`, the directories
+ * it may be in (issue #421). `runs` says whether a command's text runs tests.
+ */
+export function runDirectories(command: string, from: Known[], runs: (text: string) => boolean): Known[][] {
+  const found = runPlaces(command, startIn(from), runs)
+  if (found.length > 0 || !runs(command)) return found
+  // Only the command as a whole reads as a run, so it is where any of its steps is.
+  const steps: Known[] = []
+  walk(command, startIn(from), (part, shell) => {
+    if (!['', 'cd', 'pushd', 'popd'].includes(basename(part.words[commandStart(part.words)] ?? ''))) steps.push(...shell.dirs)
+  })
+  return [steps.length > 0 ? unique(steps) : [null]]
+}
+
+function runPlaces(command: string, from: Shell, runs: (text: string) => boolean): Known[][] {
+  if (from.depth > 8) return [[null]] // see commitPlaces
+  const found: Known[][] = []
+  walk(command, from, (part, shell) => {
+    const inner = { ...shell, depth: shell.depth + 1 }
+    const read = (texts: string[]) => texts.filter(runs).flatMap((text) => runPlaces(text, inner, runs))
+    const substituted = read([...part.substitutions, ...part.expandingStdin.flatMap(substitutionsIn)])
+    found.push(...substituted)
+    const name = basename(part.words[commandStart(part.words)] ?? '')
+    if (substituted.length > 0 || name === '' || DATA_COMMANDS.has(name)) return
+    const runner = part.words.findIndex((word) => DIRECTORY_OPTIONS.has(basename(word)))
+    // Text for another shell: `bash -c "…"`, or `echo "…" | sh`.
+    const texts: string[] = []
+    if (runner < 0) for (let at: SimpleCommand | undefined = part; at; at = at.pipedFrom) texts.push(...at.words, ...at.stdin)
+    const handed = read(texts.filter((text) => /\s/.test(text)))
+    if (handed.length > 0) found.push(...handed)
+    else if (runs(part.words.join(' '))) found.push(runnerDirectories(part.words, runner, shell))
+  })
+  return found
+}
+
+/** The options with which a test runner is given its project's directory, or a file in it. */
+const DIRECTORY_OPTIONS = new Map([
+  ['npm', ['--prefix', '-C']],
+  ['pnpm', ['--dir', '-C']],
+  ['yarn', ['--cwd']],
+  ['bun', ['--cwd']],
+  ['npx', ['--prefix']],
+  ['vitest', ['--root', '-r', '--dir']],
+  ['jest', ['--rootDir', '-c', '--config']],
+  ['gradlew', ['--project-dir', '-p']],
+  ['gradle', ['--project-dir', '-p']],
+  ['swift', ['--package-path']],
+  ['xcodebuild', ['-project', '-workspace']],
+  ['make', ['--directory', '-C']],
+])
+
+/** Where the runner at `words[runner]` tests; the shell's directories for one not listed. */
+function runnerDirectories(words: string[], runner: number, shell: Shell): Known[] {
+  const before = runner < 0 ? words : words.slice(0, runner)
+  if (before.some((word) => basename(word) === 'env') && before.some((word) => /^(?:-C|--chdir)/.test(word))) return [null]
+  const at = words.findIndex((word) => /^--path(?:=|$)/.test(word))
+  if (at >= 0 && words.some((word) => basename(word) === 'xcresulttool')) {
+    // It reads a finished run's result. A bundle kept outside this repository doesn't say whose.
+    const bundle = move(shell, words[at]!.split(/=(.*)/s)[1] ?? words[at + 1] ?? '')
+    const roots = worktreeRoots(process.cwd())
+    return bundle.every((path) => path !== null && owningTree(path, roots) !== null) ? bundle : shell.dirs
+  }
+  let options: string[] = []
+  let within: string | undefined
+  for (let k = Math.max(runner, 0); k < words.length; k++) {
+    const word = words[k]!
+    // `npx vitest`; past `--`, the options are for whatever the script runs.
+    if (word === '--') options = ['--root', '--rootDir']
+    options = [...options, ...(DIRECTORY_OPTIONS.get(basename(word)) ?? [])]
+    let [option, value] = word.split(/=(.*)/s) as [string, string?]
+    if (/^-\w[^=]/.test(word) && options.includes(word.slice(0, 2))) [option, value] = [word.slice(0, 2), word.slice(2)]
+    if (!options.includes(option)) continue
+    value ??= words[k + 1] ?? ''
+    // A folder of tests or a config file places the run only when no option gives the project.
+    if (!['--dir', '-c', '--config'].includes(option)) return move(shell, value)
+    if (!value.startsWith('{')) within ??= value
+  }
+  return within === undefined ? shell.dirs : move(shell, within)
+}
+
 /** A directory or a variable's value; null when the command's text doesn't show it. */
-type Known = string | null
+export type Known = string | null
 /** What a command starts from. Several values are the ones it may have. */
 type Shell = {
   dirs: Known[]
@@ -139,6 +220,12 @@ function commitPlaces(command: string, from: Shell): Known[] {
   // Text whose brackets don't balance can read as itself again, without end.
   if (from.depth > 8) return from.dirs
   const found: Known[] = []
+  walk(command, from, (part, shell) => found.push(...commitsOf(part, shell)))
+  return unique(found)
+}
+
+/** Calls `visit` with each simple command in `command` and the shell it runs in. */
+function walk(command: string, from: Shell, visit: (part: SimpleCommand, shell: Shell) => void): void {
   let shell = copyOf(from)
   let last = '' // the command before
   // Each open `if` or `case`: how it started, how its earlier branches ended,
@@ -190,7 +277,7 @@ function commitPlaces(command: string, from: Shell): Known[] {
       const branch = branches.pop()
       if (branch) shell = merged([shell, ...branch.ended, ...(branch.skippable ? [branch.start] : [])])
     }
-    found.push(...commitsOf(part, shell))
+    visit(part, shell)
     if (name === 'cd' || name === 'pushd' || name === 'popd') {
       const target = args.find((arg) => arg === '-' || !arg.startsWith('-'))
       const moved =
@@ -214,7 +301,6 @@ function commitPlaces(command: string, from: Shell): Known[] {
     }
     if (worked) shell = name === 'exit' || name === 'return' ? worked : merged([worked, shell])
   }
-  return unique(found)
 }
 
 /** The directories `target` names from where the shell is. */

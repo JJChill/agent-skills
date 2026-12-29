@@ -158,6 +158,83 @@ test('a command that commits in two worktrees needs a green run in each (#419)',
   assert.equal((await gate()({ kind: 'command', command }, greenIn(a, b))).kind, 'pass')
 })
 
+test('a green run in one worktree does not count for a commit in another, however it is written (#421)', async (t) => {
+  const { a, b } = siblings(t)
+  const shapes = [
+    `export CI=1; cd ${a} && ./gradlew test`,
+    '(cd ../repo && ./gradlew test)',
+    `./gradlew -p ${a} test`,
+    './gradlew test', // in the session's directory, which is a
+  ]
+  const verdicts = async (tree: string) =>
+    Promise.all(shapes.map(async (shape) => (await gate()({ kind: 'command', command: `cd ${tree} && git commit -m x` }, historyOf(run(shape, GREEN)))).kind))
+  assert.deepEqual(await verdicts(a), shapes.map(() => 'pass'))
+  assert.deepEqual(await verdicts(b), shapes.map(() => 'violation'))
+})
+
+test('a run that may be in another worktree counts only when red, and the deny says how to place it (#421)', async (t) => {
+  const { a, b } = siblings(t)
+  const placed = run(`cd ${a} && ./gradlew test`, GREEN)
+  const commit = (...events: unknown[]) => gate()({ kind: 'command', command: `cd ${a} && git commit -m x` }, historyOf(...events))
+  for (const shape of ['cd "$DIR" && ./gradlew test', `[ -d ${b} ] && cd ${b}; ./gradlew test`]) {
+    const alone = await commit(run(shape, GREEN))
+    assert.match(alone.kind === 'violation' ? alone.reason : 'passed', /doesn't show that it ran in .*cd <path> && /, shape)
+    assert.equal((await commit(placed, run(shape, GREEN))).kind, 'pass', shape)
+    assert.equal((await commit(placed, run(shape, RED))).kind, 'violation', shape)
+  }
+})
+
+test('an xcresulttool readback is placed by a result bundle inside a worktree (#421)', async (t) => {
+  const { a, b } = siblings(t)
+  const rule = gate({ command: /xcresulttool\s+get\s+test-results/, successPattern: /"Passed"/ })
+  const verdict = async (tree: string, bundle: string) =>
+    (await rule({ kind: 'command', command: `cd ${tree} && git commit -m x` }, historyOf(run(`xcrun xcresulttool get test-results summary --path${bundle.includes('deleted') ? '=' : ' '}${bundle}`, '"Passed"')))).kind
+  const inB = join(b, 'r.xcresult')
+  assert.deepEqual([await verdict(a, inB), await verdict(b, inB)], ['violation', 'pass'])
+  const gone = join(b, 'deleted/build/r.xcresult')
+  assert.deepEqual([await verdict(a, gone), await verdict(b, gone)], ['violation', 'pass'])
+  // Outside this repository, even in another one, it says nothing, so the shell's directory stands.
+  const other = join(dirname(a), 'other')
+  mkdirSync(other)
+  git(other, 'init', '-q')
+  for (const outside of [join(tmpdir(), 'r.xcresult'), join(other, 'r.xcresult')]) {
+    assert.deepEqual([await verdict(a, outside), await verdict(b, outside)], ['pass', 'violation'], outside)
+  }
+})
+
+test('the deny names the worktree the green run was in (#421)', async (t) => {
+  const { a, b } = siblings(t)
+  const result = await gate()({ kind: 'command', command: `cd ${b} && git commit -m x` }, historyOf(run('./gradlew test', GREEN)))
+  const reason = result.kind === 'violation' ? result.reason : 'passed'
+  assert.ok(reason.includes(`The last green run was in ${a}, and this commits in ${b}.`), reason)
+})
+
+test('in a repository with one tree, a green run counts wherever its text puts it (#421)', async (t) => {
+  const { a, b } = siblings(t)
+  git(a, 'worktree', 'remove', '--force', b)
+  const result = await gate()({ kind: 'command', command: 'git commit -m x' }, historyOf(run('cd "$DIR" && ./gradlew test', GREEN)))
+  assert.equal(result.kind, 'pass')
+})
+
+test('the recorded start of a run is read when any committed tree has siblings (#421)', async (t) => {
+  const { a, b } = siblings(t)
+  const other = join(dirname(a), 'other')
+  mkdirSync(other)
+  git(other, 'init', '-q')
+  const transcript = join(dirname(a), 's.jsonl')
+  const input = { command: './gradlew test' }
+  writeFileSync(transcript, JSON.stringify({ cwd: b, message: { id: 'm', content: [{ type: 'tool_use', id: 'r', name: 'Bash', input }] } }))
+  process.env.PROBITY_SESSION_TRANSCRIPT = transcript
+  t.after(() => delete process.env.PROBITY_SESSION_TRANSCRIPT)
+  const history = {
+    history: async () => [run('./gradlew test', GREEN)],
+    rawHistory: async () => [{ kind: 'action', tool: 'Bash', input, output: GREEN, toolUseId: 'r' }],
+  } as unknown as RuleContext
+  const verdict = async (command: string) => (await gate()({ kind: 'command', command }, history)).kind
+  assert.equal(await verdict(`cd ${b} && git commit -m x`), 'pass')
+  assert.equal(await verdict(`cd ${other} && git commit -m x; cd ${a} && git commit -m y`), 'violation')
+})
+
 test('a change in this worktree after its green run still needs a rerun', async (t) => {
   const { a, b } = siblings(t)
   const history = historyOf(

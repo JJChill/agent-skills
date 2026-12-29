@@ -11,9 +11,12 @@ import {
   leadingCdDirectory,
   nestedCommitTrees,
   owningTree,
+  runDirectories,
   splitTopLevelCommands,
   worktreeRoots,
+  type Known,
 } from './commit-target.js'
+import { callDirectories } from './call-directories.js'
 import { commitAlias } from './commit-alias.js'
 import { commitFiles, UnreadableCommitPaths } from './commit-files.js'
 import { bringsInUncommitted, directIncomingCommit } from './incoming-commits.js'
@@ -780,20 +783,34 @@ export function requireGreenTestRun(options: {
     }
     // With several worktrees of one repo in a session, a write or a run
     // that is placed in a different worktree says nothing about this
-    // commit (issue #152). A run places itself only by a leading absolute
-    // `cd`; anything not placed still counts, so the gate fails closed.
+    // commit (issue #152). A change that can't be placed still counts, and
+    // a green run that can't be placed doesn't, so the gate fails closed.
     const committed = commitTrees(action.command)
     if (committed.length === 0) committed.push(canonical(gitToplevel(process.cwd()) ?? process.cwd()))
+    // Where each recorded call started; the session's directory when the transcript doesn't say.
+    // An optimization: with one tree, greenIn places no run, so a long transcript isn't read again.
+    const transcript = committed.some((tree) => worktreeRoots(tree).length > 1) ? process.env.PROBITY_SESSION_TRANSCRIPT : undefined
+    const calls = callDirectories(transcript ?? '')
+    const raw = calls.size > 0 ? ((await ctx?.rawHistory?.()) ?? []) : [] // one entry for each in `history`
+    const startOf = (index: number): Known[] => {
+      const event = raw[index]
+      return (event?.kind === 'action' && calls.get(event.toolUseId ?? '')) || [sessionCwd(process.cwd())]
+    }
     // Each tree it commits in needs a green run of its own.
     for (const tree of committed) {
-      const result = greenIn(tree, history, unreadableWhy)
+      const result = greenIn(tree, history, startOf, unreadableWhy)
       if (result.kind === 'violation') return result
     }
     return { kind: 'pass' }
   }
 
   /** Whether `history` holds a green run since the last change, for a commit in `tree`. */
-  function greenIn(tree: string, history: readonly SessionEvent[], unreadableWhy: string | undefined): RuleResult {
+  function greenIn(
+    tree: string,
+    history: readonly SessionEvent[],
+    startOf: (index: number) => Known[],
+    unreadableWhy: string | undefined,
+  ): RuleResult {
     const roots = worktreeRoots(tree)
     const elsewhere = (path: string | null): boolean => {
       if (path === null || roots.length < 2) return false
@@ -811,15 +828,33 @@ export function requireGreenTestRun(options: {
       const change = steps.reduce((at, step, k) => (bringsInUncommitted(step) ? k : at), steps.length)
       return steps.slice(change + 1).some(isTestCommand) ? index - 1 : index
     }, -1)
-    const runs = history.filter(
-      (event, index) =>
-        index > lastWrite &&
-        event.kind === 'command' &&
-        !elsewhere(leadingCdDirectory(event.command)) &&
-        options.command.test(event.command) &&
-        (!options.commandPredicate || options.commandPredicate(event.command)),
-    )
+    // A green run counts only when it surely ran in `tree`, any other when it may have (issue #421).
+    let unplaced: string | undefined
+    let ranIn: string | undefined // the other worktree the last green run was in
+    const runs = history.filter((event, index) => {
+      if (index <= lastWrite || event.kind !== 'command' || !isTestCommand(event.command)) return false
+      if (roots.length < 2) return true
+      const places = runDirectories(event.command, startOf(index), isTestCommand).map((dirs) =>
+        dirs.map((dir) => dir && owningTree(dir, roots)),
+      )
+      if (places.some((owners) => owners.every((owner) => owner === tree))) return true
+      if (!places.some((owners) => owners.some((owner) => owner === null || owner === tree))) {
+        if (isGreenRun(event, options)) ranIn = places.flat()[0] ?? undefined
+        return false
+      }
+      if (!isGreenRun(event, options)) return true
+      unplaced = event.command
+      return false
+    })
     const extra = options.reason ? ` ${options.reason}` : ''
+    if (runs.length === 0 && unplaced !== undefined) {
+      return {
+        kind: 'violation',
+        reason:
+          `The green test run \`${shortened(unplaced)}\` doesn't show that it ran in ${tree}, the worktree this commits in, so it can't count. ` +
+          `Run the suite there with the path written out, \`cd <path> && <test command>\`, then commit.${extra}`,
+      }
+    }
     if (runs.length === 0) {
       if (unreadableWhy !== undefined) {
         // Issue #345: say the command's shape caused the deny, so a
@@ -838,7 +873,9 @@ export function requireGreenTestRun(options: {
         kind: 'violation',
         reason:
           'Run the test suite after the last change before committing ' +
-          `(see test-driven-development: commit only on green).${extra}`,
+          '(see test-driven-development: commit only on green).' +
+          (ranIn === undefined ? '' : ` The last green run was in ${ranIn}, and this commits in ${tree}.`) +
+          extra,
       }
     }
     const lastRun = runs[runs.length - 1]!
