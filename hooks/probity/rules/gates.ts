@@ -5,11 +5,11 @@ import type { Action, Rule, RuleContext, RuleResult } from '@nizos/probity'
 
 import {
   canonical,
-  commitDirectory,
+  commitTrees,
   gitToplevel,
   isGitCommit,
   leadingCdDirectory,
-  nestedCommitTree,
+  nestedCommitTrees,
   owningTree,
   splitTopLevelCommands,
   worktreeRoots,
@@ -751,8 +751,8 @@ export function requireGreenTestRun(options: {
       let files: string[] | undefined
       try {
         if (options.listCommitFiles) {
-          const tree = nestedCommitTree(action.command, gitToplevel(session) ?? session, session) ?? session
-          files = options.listCommitFiles(action.command, tree)
+          const trees = nestedCommitTrees(action.command, gitToplevel(session) ?? session, session)
+          files = trees.flatMap((tree) => options.listCommitFiles!(action.command, tree ?? session))
         } else {
           files = commitFiles(action.command, session, isTestCommand)
         }
@@ -782,14 +782,23 @@ export function requireGreenTestRun(options: {
     // that is placed in a different worktree says nothing about this
     // commit (issue #152). A run places itself only by a leading absolute
     // `cd`; anything not placed still counts, so the gate fails closed.
-    const commitTree = canonical(
-      gitToplevel(commitDirectory(action.command, sessionCwd(process.cwd()))) ?? gitToplevel(process.cwd()) ?? process.cwd(),
-    )
-    const roots = worktreeRoots(commitTree)
+    const committed = commitTrees(action.command)
+    if (committed.length === 0) committed.push(canonical(gitToplevel(process.cwd()) ?? process.cwd()))
+    // Each tree it commits in needs a green run of its own.
+    for (const tree of committed) {
+      const result = greenIn(tree, history, unreadableWhy)
+      if (result.kind === 'violation') return result
+    }
+    return { kind: 'pass' }
+  }
+
+  /** Whether `history` holds a green run since the last change, for a commit in `tree`. */
+  function greenIn(tree: string, history: readonly SessionEvent[], unreadableWhy: string | undefined): RuleResult {
+    const roots = worktreeRoots(tree)
     const elsewhere = (path: string | null): boolean => {
       if (path === null || roots.length < 2) return false
       const owner = owningTree(path, roots)
-      return owner !== null && owner !== commitTree
+      return owner !== null && owner !== tree
     }
     // A `cherry-pick --no-commit` or the like changes the tree as a write
     // does, so a run before it tested other code (issue #258).

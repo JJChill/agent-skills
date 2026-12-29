@@ -70,6 +70,15 @@ test('a worktree commit adding an uncovered scenario is blocked', async (t) => {
   }
 })
 
+test('a command that commits in the main checkout and a worktree is checked in both (#419)', async (t) => {
+  const { repo, worktree, rule } = project(t)
+  write(worktree, SPEC, spec('Plain', 'Brand new'))
+  git(worktree, 'add', SPEC)
+  for (const command of [`git commit -m x; cd ${worktree} && git commit -m y`, `git -C ${worktree} commit -m y; git -C ${repo} commit -m x`]) {
+    assert.match((await rule({ kind: 'command', command })).reason ?? '', /sample\.feature :: Brand new/, command)
+  }
+})
+
 test('a worktree commit is checked against its own tests', async (t) => {
   const { worktree, rule } = project(t)
   write(worktree, SPEC, spec('Plain', 'Brand new'))

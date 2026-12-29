@@ -5,7 +5,7 @@ import { basename, dirname, join, relative, sep } from 'node:path'
 import type { Action, Rule, RuleContext, RuleResult } from '@nizos/probity'
 
 import { committedAsStaged } from './commit-files.js'
-import { canonical, gitToplevel, isGitCommit, nestedCommitTree } from './commit-target.js'
+import { canonical, gitToplevel, isGitCommit, nestedCommitTrees } from './commit-target.js'
 import { transcriptLimitViolation } from './gates.js'
 
 /**
@@ -122,8 +122,8 @@ function markedFiles(
   filePattern: RegExp,
   marker: RegExp,
 ): string[] {
-  return roots.flatMap((root) => {
-    const scanned = nestedCommitTree(command, root) ?? root
+  const trees = roots.flatMap((root) => nestedCommitTrees(command, root).map((tree) => tree ?? root))
+  return trees.flatMap((scanned) => {
     const onDisk = walkFiles(scanned)
       .filter((file) => filePattern.test(file))
       .filter((file) => {

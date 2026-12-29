@@ -5,7 +5,7 @@ import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 import type { Action, Rule, RuleContext, RuleResult } from '@nizos/probity'
 
-import { canonical, isGitCommit, gitToplevel, isWithin, nestedCommitTree } from './commit-target.js'
+import { canonical, isGitCommit, gitToplevel, isWithin, nestedCommitTrees } from './commit-target.js'
 
 /**
  * Spec↔test traceability for the `acceptance-testing` workflow:
@@ -725,7 +725,15 @@ export function enforceSpecTestParity(options: ScanOptions): Rule {
     // tree: its staged files, its specs, its tests (issue #57). Configured
     // paths under the project root map to the same place in that tree.
     const base = gitToplevel(cwd) ?? cwd
-    const tree = nestedCommitTree(action.command, base)
+    let result: RuleResult = { kind: 'pass' }
+    for (const tree of nestedCommitTrees(action.command, base)) {
+      result = checkTree(action, cwd, base, tree)
+      if (result.kind === 'violation') break
+    }
+    return result
+  }
+
+  function checkTree(action: Action & { kind: 'command' }, cwd: string, base: string, tree: string | null): RuleResult {
     const inTree = (path: string): string => {
       const absolute = canonical(path)
       return tree && isWithin(canonical(base), absolute)

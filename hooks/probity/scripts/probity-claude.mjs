@@ -343,9 +343,9 @@ function isBelow(parent, child) {
 }
 
 // The directory a command explicitly acts in: `git -C <dir>`, else a
-// leading `cd <dir> &&`; null when it names none. Mirrors the commit
-// gates' commitDirectory (rules/commit-target.ts), so a worktree session
-// that commits in the main checkout is judged there.
+// leading `cd <dir> &&`; null when it names none. A command that commits
+// is placed by commitDirectories (rules/commit-target.ts) instead, which
+// follows every step (#419).
 function commandDirectory(command) {
   const unquote = (value) => value.replace(/^(['"])(.*)\1$/, '$2')
   const gitDashC = command.match(/\bgit\s+-C\s+("[^"]+"|'[^']+'|\S+)/)
@@ -470,6 +470,27 @@ async function loadRulesModule(name) {
 /** `shellWritePaths` from the package's shell-write screen, or null. */
 async function loadShellWritePaths() {
   return (await loadRulesModule('shell-writes'))?.shellWritePaths ?? null
+}
+
+const HIDDEN_COMMIT_REASON =
+  "Probity: can't tell which worktree this commits in, so it can't check the commit against that worktree's files. " +
+  'The command sets the directory in a way this check does not read, such as a variable set elsewhere, a command ' +
+  'substitution, a glob, `--git-dir` or `GIT_DIR`. Write the path out: `cd <path> && git commit …` or `git -C <path> commit …`.'
+
+/** Each directory a Bash command may commit in, null for one its text
+ *  doesn't show; [] when it commits nowhere (#419). */
+async function commitPlaces(payload, projectDir) {
+  const command = payload?.tool_input?.command
+  if (payload?.tool_name !== 'Bash' || typeof command !== 'string' || !/\bcommit\b/.test(command)) return []
+  const cwd = typeof payload.cwd === 'string' ? resolve(projectDir, payload.cwd) : projectDir
+  return (await loadRulesModule('commit-target'))?.commitDirectories(command, cwd) ?? []
+}
+
+/** The trees whose configs cover commits made in `places`: the project for one no other covers. */
+function committedTrees(projectDir, places) {
+  const project = canonical(projectDir)
+  const trees = places.filter((dir) => dir !== null).map((dir) => coveringTree(canonical(dir), dir, project) ?? project)
+  return [...new Set(trees)].map((tree) => (tree === project ? projectDir : tree))
 }
 
 /**
@@ -1339,13 +1360,24 @@ export async function main(timing) {
   hook.harness = harnessOf(process.env, payload)
   hook.reasons = reasonChars(process.env, hook.harness)
   hook.facts = payloadFacts(payload, projectDir, projectDir)
-  const workDir = probityDirectory(payload, projectDir) ?? projectDir
+  const places = await commitPlaces(payload, projectDir)
+  const commits = committedTrees(projectDir, places)
+  const workDir = commits[0] ?? probityDirectory(payload, projectDir) ?? projectDir
   // A tool write is judged, config guard included, where it lands (#221).
   const toolFile = [payload?.tool_input?.file_path, payload?.tool_input?.notebook_path].some((value) => typeof value === 'string')
   const landedWithin = toolFile ? (await loadRulesModule('landing'))?.landedWithin : undefined
   const judgedInput = landedWithin ? landedInput(input, workDir, landedWithin) : input
   const judged = judgedInput === input ? payload : JSON.parse(judgedInput)
   hook.facts = payloadFacts(judged, workDir, projectDir)
+
+  // With one tree there is nothing to mistake the commit's for.
+  if (places.includes(null) && worktreeRoots(canonical(projectDir)).length > 1) {
+    cleanup()
+    writeVerdict(denyResponse(HIDDEN_COMMIT_REASON))
+    await lineReady()
+    writeOutcome({ decision: 'deny', by: 'probity-claude:commit-tree', class: 'policy', reason: HIDDEN_COMMIT_REASON })
+    return
+  }
 
   // In-process config checks load the worktree's config too.
   const env = withPackageFallback(process.env, projectDir)
@@ -1409,7 +1441,7 @@ export async function main(timing) {
   // first deny stands; otherwise workDir's answer does.
   const shellWritePaths = payload?.tool_name === 'Bash' ? await loadShellWritePaths() : null
   const targets = writeTargets(payload, projectDir, shellWritePaths)
-  const dirs = [workDir, ...writtenTrees(payload, projectDir, workDir, shellWritePaths)]
+  const dirs = [...new Set([workDir, ...commits, ...writtenTrees(payload, projectDir, workDir, shellWritePaths)])]
   const shared = {
     ...(dirs.length > 1 && { trees: dirs.length }),
     ...(targets.length > 0 && { writes: targets.slice(0, 5).map(({ file, tree }) => (tree ? inTree(tree, file) : OUTSIDE)) }),

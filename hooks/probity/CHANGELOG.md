@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.103
+
+**A commit is judged in the worktree it is made in, wherever the command's `cd` is** ([#419](https://github.com/JJChill/agent-skills/issues/419)). From a session in the main checkout, `export X=y; cd ../<worktree> && git commit …` was judged against the main checkout's files, so a commit with a characterization marker still in the worktree went through. Only a `cd` that was the command's first step, followed by `&&` or `;`, was noticed.
+
+- **Now:** `probity-claude` and the commit gates follow every step of the command: `cd` anywhere, on its own line, in a subshell, an `if` or a `case`, `pushd` and `popd`, `git -C`, and variables the command sets. `git -C <a> log; git commit` is no longer taken for a commit in `<a>`.
+- **Several commits:** a command that commits in more than one tree is judged in each, and needs a green test run in each. The first deny stands. When a `cd` may not have run (`[ -d x ] && cd x; git commit`), both places count.
+- **New refusal:** when the text doesn't show where the commit runs (`cd "$DIR"` with `DIR` set elsewhere) and the repository has more than one worktree, the commit is denied. Write the path out: `cd <path> && git commit …` or `git -C <path> commit …`. `$HOME`, `$PWD`, `$(pwd)` and `$(git rev-parse --show-toplevel)` are read.
+- **Migration:** none for a config that uses the presets. A config of its own that imports `commitDirectory` or `nestedCommitTree` from `rules/commit-target` needs `commitDirectories` or `nestedCommitTrees`, which return every place the command commits in.
+
 ## 0.4.102
 
 **An edit through a symlink to another repository is judged by that repository's config** ([#324](https://github.com/JJChill/agent-skills/issues/324)). `probity-claude` ran the project's config for a file under `links/<repo> -> ../<repo>`, so a workspace with no rules of its own let every such edit through.
