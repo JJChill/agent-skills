@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.105
+
+**A `gh pr merge` body may hold only the review record** ([#341](https://github.com/JJChill/agent-skills/issues/341)). `requireReviewRecord` denied it with "no Reviewed-by-agent trailer in the last paragraph", because it read the first line of the body as the commit's subject. GitHub puts a subject of its own above the body, so the record does end the message.
+
+- **Unchanged:** `git merge -m` and `glab mr merge -m` give the whole message, so there the record still needs a subject and a blank line before it.
+- **Line ends:** a message with Windows line ends is split into the same paragraphs as any other, and a `\n` typed inside a trailer line gets a deny that asks for real line breaks.
+- **Migration:** none.
+
 ## 0.4.104
 
 **A green test run counts only for the worktree it ran in** ([#421](https://github.com/JJChill/agent-skills/issues/421)). `requireGreenTestRun` placed a run only by an absolute `cd` at the start of its command. Written any other way (`cd ../wt-a && npm test`, `npm --prefix ../wt-a test`, or a plain `npm test` from a session in that worktree), a run in one worktree let a commit through in another whose code was never tested.
