@@ -17,7 +17,7 @@ This repo is one project in the owner's private workspace repository ("the works
 
 `probity.config.ts` at the root runs the published `@jjchill/probity-rules` (pinned in the root `package.json`, not the checkout, so a half-finished rule never judges the writes that finish it). It enforces TDD on the JS/TS source and tests under `hooks/probity/` (rules, presets, internal, scripts, `index.ts`), `hooks/*.mjs` and `scripts/**/*.js`, with a model call per judged write; no mocks of this repo's own modules; and a green root `npm test` before any commit that stages code there. Skills, agents, references, docs, evals and shell scripts are not judged: CI's validators, evals and hook tests are their gate.
 
-- Setup: `npm ci` at the root and `npm --prefix hooks/probity ci`. Until the root install runs, Probity denies every call in the repo.
+- Setup: `npm ci` at the root and `npm --prefix hooks/probity ci`. Until the root install runs, Probity denies every call in the repo except that install, in a call of its own.
 - After a probity-rules release, bump the root dependency to it in its own PR.
 - After changing the config's globs, run `npx probity-scope-report --config probity.config.ts --strict`.
 

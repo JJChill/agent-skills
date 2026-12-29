@@ -9,7 +9,8 @@
 // owns each call and runs that repository's own probity-claude there.
 //
 // - The project's own config wins: when $CLAUDE_PROJECT_DIR has a live
-//   probity.config.* at its root, its own hook judges, and this exits.
+//   probity.config.* at its root, its own hook judges, and this exits
+//   (unless it was run with --own, below).
 // - A Write, Edit or NotebookEdit goes to the nearest live config above
 //   the file, inside the project. A command goes to the repository of its
 //   `git -C <dir>` or leading `cd <dir> &&`, else of the session's cwd;
@@ -17,6 +18,9 @@
 //   The first deny stands.
 // - A repository with a config but no node_modules/.bin/probity-claude is
 //   denied with the install command, except that command itself.
+// - With --own it is a project's own hook, for the time before the first
+//   install creates that bin (this repository's .claude/settings.json,
+//   #358): the project owns every call, wherever the call points.
 // - A live config has .git or .claude beside it; anything else is a
 //   template (the same test as probity-notice.sh).
 import { spawnSync } from 'node:child_process'
@@ -112,22 +116,26 @@ const deny = (reason) =>
 function main() {
   const raw = readFileSync(0, 'utf8')
   const project = resolve(process.env.CLAUDE_PROJECT_DIR || process.cwd())
-  if (isLive(project)) return
+  // Run as the project's own hook, not the plugin's: every call is the project's.
+  const own = process.argv.includes('--own')
+  if (!own && isLive(project)) return
   let payload
   try {
     payload = JSON.parse(raw)
   } catch {
+    if (own) process.exit(2)
     return
   }
+  if (own && !payload) process.exit(2)
   let passed = ''
-  for (const repo of owners(payload, project)) {
+  for (const repo of own ? [project] : owners(payload, project)) {
     const bin = join(repo, 'node_modules', '.bin', 'probity-claude')
     if (!existsSync(bin)) {
-      if (INSTALL.test(payload.tool_input?.command ?? '')) return
+      if (payload.tool_name === 'Bash' && INSTALL.test(payload.tool_input?.command ?? '')) return
       process.stdout.write(
         deny(
           `Probity: ${repo} has a Probity config, but its packages aren't installed, so its rules can't judge this call. ` +
-            `Install them first, in a call of its own: \`npm ci --prefix ${repo}\` or \`cd ${repo} && npm ci\` ` +
+            `Install them first, in a call of its own: ${own ? '`npm ci` from its root, ' : ''}\`npm ci --prefix ${repo}\` or \`cd ${repo} && npm ci\` ` +
             '(with nothing else chained after it, except `2>&1` and a pipe into `tail` or `head`) is allowed.',
         ),
       )
@@ -135,7 +143,7 @@ function main() {
     }
     const run = spawnSync(bin, [], { cwd: repo, input: raw, encoding: 'utf8' })
     if (run.stderr) process.stderr.write(run.stderr)
-    if (run.status === 2) process.exit(2)
+    if (run.status === 2 || (own && run.status !== 0)) process.exit(2)
     if (run.stdout.includes('"permissionDecision":"deny"') || run.stdout.includes('"permissionDecision": "deny"')) {
       process.stdout.write(run.stdout)
       return
