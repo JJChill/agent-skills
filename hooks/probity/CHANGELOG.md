@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.107
+
+**A merge can be required to say whether it was tried on a device** ([#262](https://github.com/JJChill/agent-skills/issues/262)). Set `record.deviceCheck: { paths, skip }` in the `review` export, and a merge into a protected branch that changes a matching file needs `Device-check: ran (<what and where>)` or `Device-check: skipped: <reason>` in its review record.
+
+- **Off by default.** Nothing changes for a config that doesn't set it, including one whose merge messages already hold a `Device-check:` line in another form.
+- **`skip`** limits the accepted reasons, with the same values as a route's skip policy: `'reason'` (default), `'never'` or a list of keys.
+- **Judged by** the merge gate, and by `probity-review-record` inside `--routed-range`. The gate can't tell whether the check happened.
+- **Migration:** none. See [Device check](docs/options.md#device-check-recorddevicecheck).
+
 ## 0.4.106
 
 **The merge gate no longer judges the wrong branch after five more steps in the same command** ([#388](https://github.com/JJChill/agent-skills/issues/388)). Each let an unreviewed merge into a protected branch through.

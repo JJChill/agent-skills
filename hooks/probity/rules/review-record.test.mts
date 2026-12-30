@@ -42,6 +42,18 @@ test('should parse every reviewer line, ran or skipped, from the final paragraph
   assert.deepEqual(record.visualChecks, ['ran (390w webkit, 1280w chromium; states: loading, empty)'])
 })
 
+test('should read Device-check lines, keeping a malformed one out of the record errors (#262)', () => {
+  const record = parseReviewRecord(
+    `${RECORD}\nDevice-check: ran (Pixel 8, call both ways)\nDevice-check: skipped: no-device-behaviour: log text only\nDevice-check: looked fine\nDevice-check: ran ( )`,
+  )
+  assert.deepEqual(record.errors, [])
+  assert.deepEqual(record.deviceChecks, [
+    { status: 'ran', what: 'Pixel 8, call both ways' },
+    { status: 'skipped', reason: 'no-device-behaviour: log text only' },
+  ])
+  assert.deepEqual(record.malformedDeviceChecks, ['Device-check: looked fine', 'Device-check: ran ( )'])
+})
+
 test('should report a missing record when no reviewer line is present', () => {
   const record = parseReviewRecord('Merge feat/x\n\nNo trailers here.')
   assert.equal(record.agents.length, 0)
@@ -373,6 +385,71 @@ test('should deny (fail safe) when the merge cannot be routed', async () => {
   const result = await rule(action(`git merge --no-ff b -m ${VALID}`))
   assert.equal(result.kind, 'violation')
   assert.match(result.reason ?? '', /could not route/)
+})
+
+// #262: a merge that changes the configured files says whether it was tried on a device.
+function judgeDevice(line: string, files = ['calling/Audio.kt'], deviceCheck: Record<string, unknown> = {}) {
+  const review = { record: { deviceCheck: { paths: ['calling/**'], ...deviceCheck } } } as ReviewConfig
+  const rule = requireReviewRecord(review, { git: fakeGit(), routeMerge: () => routeReview(review, { files, added: {}, binary: [] }, '/repo') })
+  return rule(action(`git merge --no-ff b -m "Merge b\n\nReviewed-by-agent: code-reviewer (ran, 0 findings)\n${line}"`))
+}
+
+test('should require a Device-check line when the merge changes a file deviceCheck covers (#262)', async () => {
+  const missing = await judgeDevice('')
+  assert.match(missing.kind === 'violation' ? missing.reason : 'passed', /calling\/Audio\.kt.*no Device-check line.*Device-check: ran \(<what and where>\).*Device-check: skipped: <reason>/)
+  assert.equal((await judgeDevice('Device-check: ran (Pixel 8, call both ways)')).kind, 'pass')
+  assert.equal((await judgeDevice('Device-check: skipped: only a log text changed')).kind, 'pass')
+  assert.equal((await judgeDevice('', ['ui/Screen.kt'])).kind, 'pass')
+})
+
+test('should refuse a malformed Device-check line only where a device check is needed (#262)', async () => {
+  const malformed = await judgeDevice('Device-check: ran (Pixel 8)\nDevice-check: skipped (no device)')
+  assert.match(malformed.kind === 'violation' ? malformed.reason : 'passed', /malformed device-check line: `Device-check: skipped \(no device\)`.*Device-check: skipped: <reason>/)
+  assert.equal((await judgeDevice('Device-check: skipped (no device)', ['ui/Screen.kt'])).kind, 'pass')
+})
+
+test('should refuse a typed \\n before Device-check only where a device check is needed (#262)', async () => {
+  for (const line of ['Reviewed-by-agent: b (skipped: x)\\nDevice-check: ran (y)', 'Device-check: ran (x)\\nDevice-check: ran (y)']) {
+    const typed = await judgeDevice(line)
+    assert.match(typed.kind === 'violation' ? typed.reason : 'passed', /typed `\\n`.*line break/, line)
+    assert.equal((await judgeDevice(line, ['ui/Screen.kt'])).kind, 'pass', line)
+  }
+})
+
+test('should report a malformed Device-check line that holds a typed \\n once (#262)', () => {
+  const line = 'Device-check: yes\\nDevice-check: ran (x)'
+  assert.deepEqual(parseReviewRecord(`${RECORD}\n${line}`).malformedDeviceChecks, [line])
+})
+
+test('should deny a merge it cannot route for a device check, offering no opt-out that would not help (#262)', async () => {
+  for (const requireRoutedAgents of [true, false]) {
+    const rule = requireReviewRecord(
+      { record: { requireRoutedAgents, deviceCheck: { paths: ['calling/**'] } } },
+      { git: fakeGit(), routeMerge: () => { throw new Error('bad ref') } },
+    )
+    const result = await rule(action('git merge --no-ff b -m "Merge b\n\nReviewed-by-agent: code-reviewer (ran, 0 findings)"'))
+    const reason = result.kind === 'violation' ? result.reason : 'passed'
+    assert.match(reason, /could not route the merge to check its reviewers and device check \(bad ref\)/)
+    assert.doesNotMatch(reason, /requireRoutedAgents: false/)
+  }
+})
+
+test("should hold a skipped device check to deviceCheck's skip policy, unless another line says it ran (#262)", async () => {
+  const keys = { skip: ['no-device-behaviour', 'covered-by-live-test'] }
+  const judged = async (line: string, options: Record<string, unknown>) => {
+    const result = await judgeDevice(line, undefined, options)
+    return result.kind === 'violation' ? result.reason : 'passed'
+  }
+  assert.equal(await judged('Device-check: skipped: no-device-behaviour: log text only', keys), 'passed')
+  assert.match(await judged('Device-check: skipped: no time', keys), /skipped: no time.*calling\/Audio\.kt.*no-device-behaviour, covered-by-live-test/)
+  assert.match(await judged('Device-check: skipped: no time', { skip: 'never' }), /calling\/Audio\.kt.*must run.*skipped: no time/)
+  // The deny for a missing line offers only what the policy accepts.
+  assert.match(await judged('', keys), /<key> one of: no-device-behaviour, covered-by-live-test/)
+  assert.doesNotMatch(await judged('', { skip: 'never' }), /Device-check: skipped/)
+  for (const options of [keys, { skip: 'never' }]) {
+    assert.equal(await judged('Device-check: ran (Pixel 8)\nDevice-check: skipped: no iPhone at hand', options), 'passed')
+  }
+  assert.equal(await judged('Device-check: skipped: no time', { skip: 'reason' }), 'passed')
 })
 
 // #264: requireRoutedAgents defaults to on for a config that routes anything.

@@ -169,5 +169,5 @@ export default { rules: [] }
 `)
   write('ui/A.kt', 'x\n')
   const res = route(dir)
-  assert.match(res.stderr, /review\.root .*outside the repository/)
+  assert.match(res.stderr, /review\.root .*outside the repository.*no path route, ignore, device-check or obligation glob/)
 })

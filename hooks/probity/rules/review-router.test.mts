@@ -410,6 +410,27 @@ test('should collect a committed range only, between two commits', (t) => {
   assert.deepEqual(input.added['a/src/main/B.kt'], ['val b = getOrNull()'])
 })
 
+test('should list the changed files a device check covers, by globs relative to root and outside ignore (#262)', () => {
+  const config = reviewConfig({ root: 'app', ignore: ['calling/gen/**'], record: { deviceCheck: { paths: ['calling/**', '!calling/**/*.md'] } } })
+  const input = diff({}, ['app/calling/Audio.kt', 'app/calling/notes.md', 'app/calling/gen/Api.kt', 'calling/Other.kt'])
+  assert.deepEqual(routeReview(config, input, ROOT).deviceCheck, { files: ['app/calling/Audio.kt'] })
+  assert.equal(routeReview(config, diff({}, ['app/ui/Screen.kt']), ROOT).deviceCheck, undefined)
+})
+
+test('should reject a deviceCheck that could never apply, or whose skip policy is malformed (#262)', () => {
+  const validate = (deviceCheck: unknown) => () => validateReviewConfig({ record: { deviceCheck } } as ReviewConfig)
+  for (const paths of [undefined, [], 'calling/**', ['calling/**', ''], ['!calling/**']]) {
+    assert.throws(validate({ paths }), /Invalid review config: record\.deviceCheck\.paths/, JSON.stringify(paths))
+  }
+  assert.throws(validate(null), /Invalid review config: record\.deviceCheck\.paths/)
+  for (const skip of ['sometimes', [], ['No Device'], ['a', 'a']]) {
+    assert.throws(validate({ paths: ['calling/**'], skip }), /Invalid review config: record\.deviceCheck: .*skip/, JSON.stringify(skip))
+  }
+  for (const skip of [undefined, 'reason', 'never', ['no-device-behaviour']]) {
+    assert.doesNotThrow(validate({ paths: ['calling/**', '!calling/**/*.md'], skip }))
+  }
+})
+
 // --- #181 part 2: obligations a diff incurs ---------------------------------
 
 const THIN = {
