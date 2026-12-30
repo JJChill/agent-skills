@@ -80,6 +80,17 @@ test('writes a judge agent with no tools and no hooks into its working directory
   assert.deepEqual(config.resources, [])
 })
 
+test("writes a judge agent both of Kiro's engines load as it is, granting nothing (#433)", async () => {
+  const dir = cwd()
+  await kiroJudge({ run: fakeRun(ok('{"kind":"pass","reason":""}')).run, cwd: dir }).reason('p')
+  const config = JSON.parse(readFileSync(join(dir, '.kiro', 'agents', `${KIRO_JUDGE_AGENT}.json`), 'utf8'))
+  // Without a permissions block, the V3 engine rewrites the file with a rule that allows reads.
+  assert.deepEqual(config.permissions, { rules: [] })
+  // Without the V2 fields, the V2 engine runs kiro_default, which has tools.
+  const { tools, allowedTools, resources, hooks } = config
+  assert.deepEqual({ tools, allowedTools, resources, hooks }, { tools: [], allowedTools: [], resources: [], hooks: {} })
+})
+
 test('the working directory and chain state directory it creates are private (0700), whatever the umask (#268)', async () => {
   // The default is <tmpdir>/probity-kiro-judge, which also holds the judge
   // chain's state; private whatever the umask.

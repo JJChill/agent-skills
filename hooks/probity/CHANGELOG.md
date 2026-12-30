@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.108
+
+**The Kiro judge's agent file no longer trips kiro-cli's format upgrade** ([#433](https://github.com/JJChill/agent-skills/issues/433)). `kiroJudge` wrote `probity-judge.json` in Kiro's older agent format. kiro-cli 3.14.0's V3 engine converted it on launch, leaving a `.bak` and adding a rule that allows reads, or refused to run it, which made the judge unavailable. The next judge call wrote the old text back.
+
+- **Now:** the file also has a `permissions` block with no rules. Both of Kiro's engines load it unchanged, and it grants nothing.
+- **Migration:** none; the file is replaced on the next judge call. Every project on a machine shares that file, so one still on an older release keeps writing the old text back until it updates.
+- **Leftover backups:** one could be left on each judge call, so there may be thousands. To delete them: `find "${TMPDIR:-/tmp}/probity-kiro-judge/.kiro/agents" -name 'probity-judge.json.bak*' -delete`.
+
 ## 0.4.107
 
 **A merge can be required to say whether it was tried on a device** ([#262](https://github.com/JJChill/agent-skills/issues/262)). Set `record.deviceCheck: { paths, skip }` in the `review` export, and a merge into a protected branch that changes a matching file needs `Device-check: ran (<what and where>)` or `Device-check: skipped: <reason>` in its review record.
