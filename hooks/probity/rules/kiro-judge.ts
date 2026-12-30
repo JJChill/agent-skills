@@ -39,6 +39,12 @@ export const KIRO_JUDGE_AGENT = 'probity-judge'
 // hooks or resources, so a global default agent's userPromptSubmit
 // hook never adds to the prompt. `--trust-tools=` alone is not enough:
 // kiro_default still auto-allows reads under its working directory.
+//
+// The fields of both agent formats, since either engine may run it
+// (#433, checked on kiro-cli 3.14.0). The V3 engine rewrites the older
+// fields when there is no `permissions` block beside them, adding a rule
+// that allows reads; it leaves this file alone. The V2 engine passes over a file with only the V3 fields and
+// runs kiro_default, which has tools.
 const KIRO_JUDGE_AGENT_CONFIG = `${JSON.stringify(
   {
     name: KIRO_JUDGE_AGENT,
@@ -49,6 +55,7 @@ const KIRO_JUDGE_AGENT_CONFIG = `${JSON.stringify(
     allowedTools: [],
     resources: [],
     hooks: {},
+    permissions: { rules: [] },
   },
   null,
   2,
