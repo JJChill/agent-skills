@@ -27,6 +27,15 @@ test('git -C and --work-tree place that one commit (#419)', () => {
   )
 })
 
+test('a cd in a subshell ends with it after a shell keyword too (#388)', () => {
+  commitsIn(
+    [`{ (cd ${WT}); }; git commit -m x`, [FROM]],
+    [`for d in a; do (cd ${WT} && ls); done; git commit -m x`, [FROM]],
+    [`if (cd ${WT}); then git commit -m x; fi`, [FROM]],
+    [`{ (cd ${WT} && git commit -m x); }`, [WT]],
+  )
+})
+
 test('a cd target is read through the variables the command sets, else unknown (#419)', () => {
   const home = process.env.HOME!
   commitsIn(

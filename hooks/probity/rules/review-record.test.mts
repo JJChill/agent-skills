@@ -876,9 +876,13 @@ test('should not take a switch or cd that xargs runs for one the shell ran (#382
     'echo main | xargs -I{} git switch {} && git merge --no-ff b -m x',
     'ls | xargs -I{} git checkout {}; git merge --no-ff b -m x',
     'echo x | xargs cd /other; git merge --no-ff b -m x',
+    'ls | xargs git checkout topic -- ; git merge --no-ff b -m x', // files from topic
   ]) {
     assert.equal((await judge(command, git)).kind, 'violation', command)
   }
+  const named = 'echo main | xargs -I{} git checkout {} -- && git merge --no-ff b -m x' // a branch, in place of the {}
+  assert.equal((await judge(named, onFeature())).kind, 'violation')
+  assert.equal((await judge('ls | xargs -I{} git checkout -- {} && git merge --no-ff b -m x', onFeature())).kind, 'pass')
 })
 
 test('should deny glab mr merge with no message, naming -m', async () => {
@@ -1119,6 +1123,125 @@ test('should say that it cannot tell where a checkout of an unknown name leads (
   assert.match(result.reason ?? '', /can't tell what `git checkout late` moves to; .*in a command of its own/)
 })
 
+test('should not take a switch that fails for a move to another branch (#388)', async () => {
+  const { git, verdict } = await behindUpstream()
+  const merge = 'git merge --no-ff feature -m x'
+  git('update-ref', 'refs/remotes/origin/theirs', 'HEAD')
+  git('branch', 'topic')
+  // git switch takes a branch only: not a file, a remote's name for one or a commit.
+  for (const name of ['nosuch', '"$B"', 'README.md', 'origin/theirs', 'HEAD~0']) {
+    assert.equal(await verdict(`git switch ${name}; ${merge}`), 'violation', name)
+  }
+  assert.equal(await verdict(`git switch topic && ${merge}`), 'pass')
+  assert.equal(await verdict(`git switch theirs && ${merge}`), 'pass', 'a branch only the remote has')
+  assert.equal(await verdict(`git branch made && git switch made && ${merge}`), 'pass')
+  assert.equal(await verdict(`git switch --detach feature && ${merge}`), 'pass')
+})
+
+test('should judge a merge that runs even if the switch before it fails on both branches (#388)', async () => {
+  const merge = 'git merge --no-ff b -m "Merge b"'
+  for (const command of [
+    `git switch topic; ${merge}`, // say, topic is checked out in another worktree
+    `git switch topic\n${merge}`,
+    `git checkout topic; ${merge}`,
+    `git switch -c topic; ${merge}`,
+    `git switch topic 2>&1 | tail -1 && ${merge}`, // the status is tail's
+    `git switch topic && ls; ${merge}`,
+    `git switch topic && git switch other; ${merge}`,
+    `git switch main || git switch topic && ${merge}`,
+    `echo "$(git switch topic; ${merge})"`,
+    `! git switch topic && ${merge}`,
+  ]) {
+    const result = await judge(command)
+    assert.equal(result.kind, 'violation', command)
+  }
+  assert.match((await judge(`git switch topic; ${merge}`)).reason ?? '', /if the `git switch` or `git checkout` before it fails[^]*join them with `&&`/i)
+  for (const command of [
+    `git switch topic && ${merge}`,
+    `git switch topic && npm test && ${merge}`,
+    `git switch topic || git switch -c topic && ${merge}`,
+    `git switch topic && git merge --no-ff b -m "$(cat <<'EOF'\nMerge b\nEOF\n)"`,
+    `ls; git switch topic && ${merge}`,
+    `git switch topic && npm test 2>&1 | tail -5 && ${merge}`,
+    `git switch topic && (ls 2>&1 | tail -5) && ${merge}`,
+  ]) {
+    assert.equal((await judge(command)).kind, 'pass', command)
+  }
+})
+
+test('should name the git switch it cannot follow (#388)', async () => {
+  const { dir, rule } = await behindUpstream()
+  const result = await rule(action(`cd ${dir} && git switch "$B" && git merge --no-ff feature -m x`))
+  assert.match(result.reason ?? '', /can't tell what `git switch \$B` moves to; .*run the switch, /)
+})
+
+test('should see a switch to a protected branch however it is written (#388)', async () => {
+  for (const before of [
+    "git switch '@{-1}'",
+    "git checkout '@{-1}'",
+    'git switch -- main',
+    'echo main | xargs git switch --',
+    'git switch -t origin/main',
+    'git checkout --track=direct refs/remotes/origin/main',
+    'git switch -C "$B"',
+    'git checkout -b "$B" x',
+    'git checkout -Bmain x',
+    'git checkout -qB main x',
+    'git switch -qCmain x',
+    'git switch --force-create=main x',
+    'git switch --force-c main x',
+  ]) {
+    assert.equal((await judge(`${before} && git merge --no-ff b -m "Merge b"`, onFeature())).kind, 'violation', before)
+  }
+})
+
+test('should follow each git switch that git would carry out (#388)', async () => {
+  const { git, verdict } = await behindUpstream()
+  const merge = 'git merge --no-ff feature -m x'
+  git('update-ref', 'refs/remotes/origin/theirs', 'HEAD')
+  git('branch', 'both')
+  git('tag', 'both')
+  git('tag', 'old')
+  for (const before of [
+    'git switch -t origin/theirs',
+    'git switch --track origin/theirs',
+    'git checkout -t origin/theirs',
+    'git switch both', // a branch, and a tag of the same name
+    'git branch old && git switch old',
+    'git branch README.md && git switch README.md',
+  ]) {
+    assert.equal(await verdict(`${before} && ${merge}`), 'pass', before)
+  }
+})
+
+test('should take a checkout with nothing after its -- for a switch (#388)', async () => {
+  const merge = 'git merge --no-ff b -m "Merge b"'
+  assert.equal((await judge(`git checkout main -- && ${merge}`, onFeature())).kind, 'violation')
+  assert.equal((await judge(`git checkout main -- a.md && ${merge}`, onFeature())).kind, 'pass', 'files from main')
+  assert.equal((await judge(`git checkout -- && ${merge}`, onFeature())).kind, 'pass')
+})
+
+test('should not carry a cd out of the subshell it ran in (#388)', async () => {
+  const git = fakeGit({ currentBranch: (dir) => (dir === process.cwd() ? 'main' : 'topic') })
+  const merge = 'git merge --no-ff b -m "Merge b"'
+  for (const command of [
+    `(cd /other); ${merge}`,
+    `(cd /other && npm test) && ${merge}`,
+    `(cd /other; (cd /third; ls); ls); ${merge}`,
+    `(cd /other); (${merge})`, // a new subshell starts where the shell is
+    `{ (cd /other); }; ${merge}`,
+    `for d in /other; do (cd /other && ls); done; ${merge}`,
+    `if true; then (cd /other && ls); fi; ${merge}`,
+    `if (cd /other && ls); then ${merge}; fi`,
+    `! (cd /other && false) && ${merge}`,
+    `time (cd /other && ls); ${merge}`,
+  ]) {
+    assert.equal((await judge(command, git)).kind, 'violation', command)
+  }
+  assert.equal((await judge(`(cd /other && ${merge})`, git)).kind, 'pass', 'inside it, the cd holds')
+  assert.equal((await judge(`(cd /other && (ls) && ${merge})`, git)).kind, 'pass', 'after an inner one')
+})
+
 test('should not take a checkout of HEAD for a switch (#388)', async () => {
   for (const name of ['HEAD', '@']) {
     assert.equal((await judge(`git checkout ${name} && git merge --no-ff b -m "Merge b"`)).kind, 'violation', name)
@@ -1157,6 +1280,39 @@ test('should refuse to merge a local branch the command itself updates from a re
   const onB = { ...git, currentBranch: () => 'b' }
   assert.equal((await judge(`git pull -q && git switch main && git merge --no-ff b -m ${VALID}`, onB)).kind, 'violation', 'the branch checked out')
   assert.equal((await judge(`git -C w switch b && git -C w pull && git merge --no-ff b -m ${VALID}`, git)).kind, 'violation', 'another worktree')
+})
+
+test('should refuse to merge a local branch the command itself points elsewhere (#388)', async () => {
+  // The gate reads `b` as it was before the command: here, with nothing to merge.
+  const git = fakeGit({ mergeFiles: () => [], fullRefName: (_dir, rev) => `refs/heads/${rev}` })
+  for (const before of [
+    'git fetch origin && git checkout -B b origin/b && git checkout main',
+    'git switch -C b other && git switch main',
+    'git switch --force-create b other && git switch main',
+    'git branch -f b other',
+    'git branch --force b other',
+    'git branch -M other b',
+    'git branch -C other b',
+    'git checkout -Bb other && git checkout main',
+    'git switch --force-create=b other && git switch main',
+    'git branch -qf b other',
+    'git branch --forc b other',
+    'git branch -m -f other b',
+    'git branch --copy --force other b',
+    'git branch -D b && git branch b other',
+    'git branch -m b old && git branch b other',
+    'git checkout -B "$B" other && git checkout main',
+    'git branch -f "$B" other',
+  ]) {
+    const reason = (await judge(`${before} && git merge --no-ff b -m ${VALID}`, git)).reason ?? ''
+    assert.match(reason, /earlier in the command moves `b`.*in a command of its own/, before)
+  }
+  for (const before of ['git switch -c b other && git switch main', 'git branch b other', 'git branch -f other x', 'git checkout -B other x && git checkout main']) {
+    assert.equal((await judge(`${before} && git merge --no-ff b -m ${VALID}`, git)).kind, 'pass', before)
+  }
+  const last = `git merge --no-ff '@{-1}' -m ${VALID}`
+  assert.match((await judge(`git switch b && git switch main && ${last}`, git)).reason ?? '', /earlier in the command moves `@\{-1\}`/)
+  assert.equal((await judge(last, git)).kind, 'pass')
 })
 
 test('should not carry a switch in one repository over to a merge in another', async () => {
