@@ -533,7 +533,7 @@ function parse(tokens: Token[]): SimpleCommand[] {
       continue
     }
     if (SEPARATORS.has(token.text)) {
-      const grouped = current.words.length > 0
+      const grouped = current.words.some((word) => !COMMAND_PREFIXES.has(word)) // after `do` or `!`, a `(` opens a subshell
       if (token.text === '(' && grouped) current.expands ??= '(' // a zsh pattern: `(a|b)`
       flush(token.text === '|' || token.text === '|&')
       if (token.text === '||') current.orElse = true

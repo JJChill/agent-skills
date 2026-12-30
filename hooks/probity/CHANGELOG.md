@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.106
+
+**The merge gate no longer judges the wrong branch after five more steps in the same command** ([#388](https://github.com/JJChill/agent-skills/issues/388)). Each let an unreviewed merge into a protected branch through.
+
+- **A `git switch` or `git checkout` that can fail:** in `git switch topic; git merge …` the merge runs even when the switch fails (no such branch, or one checked out in another worktree). Unless `&&` joins every step from the switch to the merge, the merge now has to pass on both branches. The gate reads only `&&`: `|| exit 1`, `if …; then` and `set -e` are safe in the shell but are held to both branches too.
+- **A branch named by a variable** (`git switch "$BRANCH" && git merge …`), or by `@{-1}`: the gate can't tell which it is, so it treats it as protected.
+- **`git checkout main --`** with no path after it switches branch, and now counts as that. So do `git switch -- main`, `-Bmain`, `--force-create=main` and `-t origin/main`.
+- **`(cd ../other); git merge …`:** a `cd` inside `( … )` ends with it. The commit gate had the same fault when the `(` followed a shell keyword (`do (cd ../other && ls)`), and then judged the commit in the wrong directory too.
+- **A branch the command itself moves:** after `git checkout -B x`, `git switch -C x`, `git branch -f x`, or a delete, rename or copy that involves `x`, a merge of `x` into a protected branch is denied, even with a record. The gate reads `x` before the command runs.
+- **Migration:** no config change. A command that is now denied works when the switch and the merge are joined with `&&`, and when a branch is moved or deleted in a command of its own.
+
 ## 0.4.105
 
 **A `gh pr merge` body may hold only the review record** ([#341](https://github.com/JJChill/agent-skills/issues/341)). `requireReviewRecord` denied it with "no Reviewed-by-agent trailer in the last paragraph", because it read the first line of the body as the commit's subject. GitHub puts a subject of its own above the body, so the record does end the message.
