@@ -38,6 +38,10 @@ export type ReviewRecordOptions = {
    *  with a reason, for every finding not fixed (#263). `'unfixed'` asks
    *  only for the `Review-finding:` lines, not the tallies. Default false. */
   requireFindingDispositions?: boolean | 'unfixed'
+  /** Require a `Device-check:` line when the merge changes a file one of
+   *  these globs matches (#262). Judged wherever the record itself is
+   *  required, so the files must also match `enforceForPaths`. */
+  deviceCheck?: DeviceCheckOptions
   /** Refuse a GitLab merge into a protected branch that skips the
    *  project's merge train, whatever files it changes (#380). For projects
    *  with merge trains, on GitLab 19.1 or later. Default false. */
@@ -46,6 +50,14 @@ export type ReviewRecordOptions = {
    *  the code repository, which has it as a submodule, has landed the same
    *  commit (#390). Applies whatever files the merge changes. */
   pairedSpecs?: PairedSpecs
+}
+
+export type DeviceCheckOptions = {
+  /** Globs, relative to `root`, for the code only a real device or the live service can prove. */
+  paths: string[]
+  /** What `Device-check: skipped: <reason>` may say, as a route's `skip`
+   *  does for a reviewer. 'reason' (default): anything. */
+  skip?: SkipPolicy
 }
 
 export type PairedSpecs = {
@@ -128,8 +140,8 @@ export const DEFAULT_PROTECTED_BRANCHES = ['main', 'master']
  * Whether the merge gate and `probity-review-record` judge the routed
  * agents: `record.requireRoutedAgents` when set, else whether the config
  * routes anything. A config with no routes, fallback or always agents
- * selects no agent, so it is not routed at all, and a routing error
- * can't deny its merges.
+ * selects no agent, so unless `requireObligations` or `deviceCheck` needs
+ * it, it is not routed at all, and a routing error can't deny its merges.
  */
 export function routedAgentsRequired(config: ReviewConfig): boolean {
   const option = config.record?.requireRoutedAgents
@@ -179,6 +191,17 @@ export function validateReviewConfig(config: ReviewConfig): void {
       }
     }
   }
+  const device = config.record?.deviceCheck
+  if (device !== undefined) {
+    const paths: unknown = device?.paths
+    const isGlob = (glob: unknown) => typeof glob === 'string' && glob !== ''
+    if (!Array.isArray(paths) || !paths.every(isGlob) || paths.every((glob) => glob.startsWith('!'))) {
+      throw new Error(`Invalid review config: record.deviceCheck.paths must be a list of globs with at least one that doesn't start with !, not ${JSON.stringify(paths)}`)
+    }
+    validateSkip(device.skip, (what) => {
+      throw new Error(`Invalid review config: record.deviceCheck: ${what}`)
+    })
+  }
   for (const list of ['always', 'fallback'] as const) {
     for (const agent of config[list] ?? []) {
       if (TEXT_OUTPUT_BREAK.test(agent)) {
@@ -193,16 +216,20 @@ export function validateReviewConfig(config: ReviewConfig): void {
     const fail = (what: string): never => {
       throw new Error(`Invalid review route for ${route.agent}: ${what}`)
     }
-    const { skip } = route
-    if (skip === undefined || skip === 'reason' || skip === 'never') continue
-    if (!Array.isArray(skip)) fail(`skip must be 'reason', 'never' or a list of kebab-case keys, not ${JSON.stringify(skip)}`)
-    if (skip.length === 0) fail("an empty list would refuse every skip; write skip: 'never'")
-    const seen = new Set<string>()
-    for (const key of skip as unknown[]) {
-      if (typeof key !== 'string' || !SKIP_KEY.test(key)) fail(`skip key ${JSON.stringify(key)} is not kebab-case (e.g. 'no-visual-change')`)
-      if (seen.has(key as string)) fail(`skip key ${JSON.stringify(key)} is listed twice`)
-      seen.add(key as string)
-    }
+    validateSkip(route.skip, fail)
+  }
+}
+
+/** Calls `fail` with what is wrong with a skip policy, if anything. */
+function validateSkip(skip: SkipPolicy | undefined, fail: (what: string) => never): void {
+  if (skip === undefined || skip === 'reason' || skip === 'never') return
+  if (!Array.isArray(skip)) fail(`skip must be 'reason', 'never' or a list of kebab-case keys, not ${JSON.stringify(skip)}`)
+  if (skip.length === 0) fail("an empty list would refuse every skip; write skip: 'never'")
+  const seen = new Set<string>()
+  for (const key of skip as unknown[]) {
+    if (typeof key !== 'string' || !SKIP_KEY.test(key)) fail(`skip key ${JSON.stringify(key)} is not kebab-case (e.g. 'no-visual-change')`)
+    if (seen.has(key as string)) fail(`skip key ${JSON.stringify(key)} is listed twice`)
+    seen.add(key as string)
   }
 }
 

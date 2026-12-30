@@ -310,7 +310,7 @@ It returns up to two routes. `code-reviewer` is not one of them: put it in `alwa
 
 **Requiring the routed agents (`record.requireRoutedAgents`).** With it on, the merge gate routes what the merge brings in and denies a record that doesn't list each selected agent (ran, or skipped with a reason). A routing error denies (fail safe); the denial names the cause, suggests `git fetch --unshallow` for a shallow clone, and names the opt-out. `probity-review-record` likewise fails a commit in `--routed-range` it can't route (a root commit, say), with one line naming the cause. In CI, pass `--routed-range <before>..HEAD` (in GitHub Actions, `${{ github.event.before }}..HEAD`) to `probity-review-record`, so only newly pushed merges are judged against today's routes; re-routing old merges would fail every merge made before a route existed. An all-zero start (a new branch or a force push) skips the routed checks.
 
-- **Default ([#264](https://github.com/JJChill/agent-skills/issues/264)):** unset, it is on when the `review` export has `routes`, `fallback` or `always`, and off when it has none of them. A config with nothing to route is never routed, unless `requireObligations` is on, so a routing error can't deny its merges. `requireRoutedAgents: false` turns it off; `true` turns it on even with nothing routed (obligations can still select agents).
+- **Default ([#264](https://github.com/JJChill/agent-skills/issues/264)):** unset, it is on when the `review` export has `routes`, `fallback` or `always`, and off when it has none of them. A config with nothing to route is never routed, unless `requireObligations` is on or [`deviceCheck`](#device-check-recorddevicecheck) is set, so a routing error can't deny its merges. `requireRoutedAgents: false` turns it off; `true` turns it on even with nothing routed (obligations can still select agents).
 - **What the default changes:** only the merge gate (`requireReviewRecord`) and `probity-review-record` inside `--routed-range` read the option. A project without `requireReviewRecord` in its rules sees no change at merge time, `probity-review-route` prints the same output, and `probity-review-record` without `--routed-range` judges only presence and format, as before.
 - **Migration:** a project whose `review` export has `routes`, `fallback` or `always` and doesn't set the option now has its records judged against them, by the gate and by `probity-review-record --routed-range`. That includes a project that turned on only `requireObligations`: it now also gets the routed-agent check. For these projects a routing error now denies the merge too. To keep the old behaviour, set `record: { requireRoutedAgents: false }`. To adopt it, make sure CI passes `--routed-range` (the [CI templates](../../PROBITY.md#ci) do), so merges made before the change are not judged against today's routes.
 
@@ -338,6 +338,39 @@ With that route fired, `Reviewed-by-agent: design-conformance-reviewer (skipped:
 - **Several routes selecting one reviewer** combine to the strictest policy: `'never'` wins over any list and over `'reason'`; `'reason'` adds nothing; with several lists the reason must satisfy each, so only keys in every list are accepted. Lists that share no key leave nothing to accept, so only a run passes, and the refusal says so.
 - **`always` and `fallback`** agents are plain names and take no policy: they stay at `'reason'`, unless a route with a policy also selects them.
 - **Only with `record.requireRoutedAgents`** (on by default for a config with routes). The gate, and `probity-review-record` inside `--routed-range`, judge the policy; with the option off, or for a route without `skip`, nothing changes. The record grammar is unchanged: the reason after `skipped: ` is still free text.
+
+## Device check (`record.deviceCheck`)
+
+Tests that run with fakes pass code that fails on a real device or against the live service ([#262](https://github.com/JJChill/agent-skills/issues/262)). `record.deviceCheck` makes a merge that changes such code say whether anyone tried it there. It is off unless you set it:
+
+```ts
+export const review = reviewConfig({
+  record: {
+    enforceForPaths: CODE,
+    deviceCheck: {
+      paths: ['app/**/calling/**', 'app/**/push/**', '!**/*.md'],
+      skip: ['no-device-behaviour', 'covered-by-live-test'],
+    },
+  },
+})
+```
+
+A merge into a protected branch that changes a matching file then needs one of these lines in its review record:
+
+```
+Device-check: ran (Pixel 8 and iPhone 15, call both ways)
+Device-check: skipped: no-device-behaviour: log text only
+```
+
+- **`paths`:** globs relative to `root`, with `!` exclusions, minus the config's `ignore` globs. At least one must not start with `!`.
+- **`skip`:** which skip reasons are accepted, with the same values and matching as a route's [skip policy](#skip-policy): `'reason'` (default, any reason), `'never'`, or a list of keys.
+- **Several lines** are allowed, one per device. One `ran` line is enough, and a `skipped` line beside it may then give any reason.
+- **Where it is judged:** by the merge gate and by `probity-review-record` inside `--routed-range`, so merges made before you set it are not judged. It doesn't depend on `requireRoutedAgents`. Both look only at merges that need a record at all, so a file that `enforceForPaths` leaves out needs no device check.
+- **A fast-forward to the branch's own upstream** is not held to it, as with routed reviewers: the merge it brings in was judged when it was made, and CI judges it on push.
+- **A malformed line** (`Device-check: yes`, or one after a typed `\n`) is refused only on a merge that needs the check.
+- **Before the merge:** `probity-review-route --format json` lists the matching files under `deviceCheck`. Its text output, one line per reviewer, doesn't mention them.
+- **A routing error** (a shallow clone, say) denies the merge, as it does for routed reviewers.
+- **Limits:** the gate reads the line; it can't tell whether the check happened. Two kinds of change are not seen ([#431](https://github.com/JJChill/agent-skills/issues/431)): a file renamed out of a covered folder, when merged with `glab mr merge`, and a submodule bump where `.gitmodules` sets `ignore = all`.
 
 ## Review obligations (TDD exemptions that name a reviewer)
 

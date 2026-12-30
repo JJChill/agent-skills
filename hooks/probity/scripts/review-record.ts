@@ -26,7 +26,8 @@
  * today's routes would fail every merge made before a route was added.
  * An all-zero start (a new branch or force push) skips these checks.
  * They include each route's `skip` policy (issue #264): a routed agent
- * recorded as skipped against it fails the commit.
+ * recorded as skipped against it fails the commit. `record.deviceCheck`
+ * (issue #262) is judged in this range too.
  *
  * `record.requireFindingDispositions` (issue #263) is judged on every
  * commit in --range, since it reads only the record, not today's routes:
@@ -38,7 +39,7 @@
 import { resolve } from 'node:path'
 
 import { obligationsOf } from '../rules/review-obligations.js'
-import { findingDispositionProblems, missingObligations, parseReviewRecord, routedAgentProblems } from '../rules/review-record.js'
+import { deviceCheckProblems, findingDispositionProblems, missingObligations, parseReviewRecord, routedAgentProblems } from '../rules/review-record.js'
 import { routedAgentsRequired } from '../rules/review-config.js'
 import { collectDiff, rootWarning, routeReview } from '../rules/review-router.js'
 import { firstParentCommits as listFirstParent, gitIn } from './first-parent.js'
@@ -79,7 +80,7 @@ try {
 const { review } = loaded
 const obligations = obligationsOf(loaded.config?.rules ?? [])
 const requireRouted = routedAgentsRequired(review)
-const routedChecks = Boolean(requireRouted || review.record?.requireObligations)
+const routedChecks = Boolean(requireRouted || review.record?.requireObligations || review.record?.deviceCheck)
 const enforce = review.record?.enforceForPaths
 
 const git = gitIn(args.root)
@@ -105,7 +106,7 @@ if (args.routedRange) {
   if (!routedChecks) {
     notes.push(
       '--routed-range given but neither requireRoutedAgents (false, or unset with no routes, fallback or always) ' +
-        'nor requireObligations is on: routed checks skipped.',
+        'nor requireObligations is on, and deviceCheck is not set: routed checks skipped.',
     )
   } else if (/^0+\.\./.test(args.routedRange)) {
     notes.push(`--routed-range ${args.routedRange} starts at the all-zero commit (new branch or force push): routed checks skipped.`)
@@ -132,10 +133,11 @@ for (const commit of firstParentCommits(args.range!)) {
       const routing = routeReview(review, input, top, obligations)
       if (requireRouted) problems.push(...routedAgentProblems(record, routing))
       if (review.record?.requireObligations) problems.push(...missingObligations(record, routing))
+      problems.push(...deviceCheckProblems(record, routing))
     } catch (error) {
       // Fail closed, on one line: a commit with no parent, say, can't be diffed.
       const cause = (error instanceof Error ? error.message : String(error)).split('\n')[0]
-      problems.push(`could not route this commit to check its reviewers (${cause})`)
+      problems.push(`could not route this commit, so its record can't be checked (${cause})`)
     }
   }
   if (problems.length > 0) {

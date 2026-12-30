@@ -229,7 +229,7 @@ export default { rules: [] }
   git('commit', '-q', '-m', `init\n\n${RECORD}`) // a root commit: it has no parent to diff against
   const res = check(dir, 'HEAD', ['--routed-range', 'HEAD', '--all-first-parent'])
   assert.equal(res.status, 1, res.out)
-  assert.match(res.out, /init\n  - could not route this commit to check its reviewers \(.+\)/)
+  assert.match(res.out, /init\n  - could not route this commit, so its record can't be checked \(.+\)/)
   assert.doesNotMatch(res.out, /\n\s+at /)
 })
 
@@ -336,6 +336,24 @@ test("should check dispositions without asking for tallies when requireFindingDi
   const last = git('rev-parse', 'HEAD~1')
   const complete = check(dir, `${last}..HEAD`)
   assert.equal(complete.status, 0, complete.out)
+})
+
+test('should require a Device-check line on a newly pushed merge that changes a deviceCheck path (#262)', (t) => {
+  const { dir, base, merge, git } = repo(t)
+  writeFileSync(join(dir, 'probity.config.mjs'), CONFIG.replace("record: {", "record: { deviceCheck: { paths: ['src/calling/**'] },"))
+  git('add', '.')
+  git('commit', '-q', '-m', 'config')
+  merge('a', 'src/calling/a.kt', `Merge a\n\n${RECORD}`)
+  const missing = check(dir, `${base}..HEAD`, ['--routed-range', `${base}..HEAD`])
+  assert.equal(missing.status, 1, missing.out)
+  assert.match(missing.out, /Merge a[\s\S]*src\/calling\/a\.kt.*no Device-check line/)
+  // Merges made before the setting are not in --routed-range, so they still pass.
+  const older = check(dir, `${base}..HEAD`)
+  assert.equal(older.status, 0, older.out)
+  const last = git('rev-parse', 'HEAD')
+  merge('b', 'src/calling/b.kt', `Merge b\n\n${RECORD}\nDevice-check: ran (Pixel 8, call both ways)`)
+  const recorded = check(dir, `${base}..HEAD`, ['--routed-range', `${last}..HEAD`])
+  assert.equal(recorded.status, 0, recorded.out)
 })
 
 test('should refuse a --range that git would read as an option, and a --root with no directory', (t) => {

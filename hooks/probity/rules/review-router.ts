@@ -42,7 +42,11 @@ export type DiffInput = {
 export type RoutedAgent = { agent: string; why: string[]; skip?: 'never' | string[]; skipWhy?: string[]; triggers?: string[] }
 /** An obligation (#181) the diff incurs: a changed file sits in its exemption. */
 export type IncurredObligation = Omit<ReviewedExemption, 'glob'> & { files: string[] }
-export type Routing = { agents: RoutedAgent[]; obligations?: IncurredObligation[] }
+/** The device check (#262) the diff needs: the changed files its globs match,
+ *  and its skip policy when that is other than 'reason'. */
+export type NeededDeviceCheck = { files: string[]; skip?: 'never' | string[] }
+/** `deviceCheck` is present only when the diff needs one. */
+export type Routing = { agents: RoutedAgent[]; obligations?: IncurredObligation[]; deviceCheck?: NeededDeviceCheck }
 
 /** A persona's bare name: `agent-skills:code-reviewer` → `code-reviewer`. */
 export function bareAgent(agent: string): string {
@@ -120,7 +124,11 @@ export function routeReview(
   if (files.length > 0) for (const agent of config.always ?? []) add(agent, 'runs on every change')
 
   const agents = [...found.values()].sort((a, b) => bareAgent(a.agent).localeCompare(bareAgent(b.agent)))
-  return { agents, obligations: incurred }
+  const { paths = [], skip = 'reason' } = config.record?.deviceCheck ?? {}
+  const needsDevice = matcher(paths)
+  const onDevice = files.filter((file) => needsDevice(absolute(file)))
+  const deviceCheck: NeededDeviceCheck = { files: onDevice, ...(skip !== 'reason' && { skip }) }
+  return { agents, obligations: incurred, ...(onDevice.length > 0 && { deviceCheck }) }
 }
 
 /** Narrows `entry`'s skip policy by one more route's: never wins, lists intersect. */
@@ -149,8 +157,8 @@ export function rootWarning(config: ReviewConfig, top: string): string | undefin
   const root = isAbsolute(config.root) ? config.root : resolve(top, config.root)
   if (isWithin(top, root)) return undefined
   return (
-    `review.root (${root}) is outside the repository being routed (${top}), so no path route, ignore ` +
-    'or obligation glob can match. In another worktree, set root relative to the repository, or derive it from the config file\'s location.'
+    `review.root (${root}) is outside the repository being routed (${top}), so no path route, ignore, ` +
+    'device-check or obligation glob can match. In another worktree, set root relative to the repository, or derive it from the config file\'s location.'
   )
 }
 

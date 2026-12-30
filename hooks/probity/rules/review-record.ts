@@ -26,6 +26,8 @@ import { COMMAND_PREFIXES, parseShell, substitutionsIn, type SimpleCommand } fro
  *   Review-obligation: <id> (addressed by <agent>)
  *   Visual-check: ran (<what was captured>)
  *   Visual-check: skipped: <reason>
+ *   Device-check: ran (<what and where>)
+ *   Device-check: skipped: <reason>
  *
  * <tallies> is `<count> <severity>` joined by `, `, summing to N, with
  * severities from code-review-and-quality Step 4. `Review-finding:` lines
@@ -54,10 +56,18 @@ export type FindingDisposition = { agent: string; severity: Severity; class?: st
   | { disposition: 'fixed' }
 )
 
+export type DeviceCheck = { status: 'ran'; what: string } | { status: 'skipped'; reason: string }
+
 export type ReviewRecord = {
   agents: AgentEntry[]
   obligations: { id: string; addressedBy: string }[]
   visualChecks: string[]
+  /** Well-formed `Device-check:` lines (#262). */
+  deviceChecks: DeviceCheck[]
+  /** `Device-check:` lines in neither form, as written. Kept out of
+   *  `errors`: before #262 these lines were ignored, so they count only
+   *  when `record.deviceCheck` applies to the merge. */
+  malformedDeviceChecks: string[]
   /** Well-formed `Review-finding:` lines. */
   findings: FindingDisposition[]
   /** Malformed `Review-finding:` lines, by bare agent when it could be
@@ -72,6 +82,7 @@ const AGENT_KEY = 'reviewed-by-agent'
 const FINDING_KEY = 'review-finding'
 const OBLIGATION_KEY = 'review-obligation'
 const VISUAL_KEY = 'visual-check'
+const DEVICE_KEY = 'device-check'
 const NAME = '[a-z0-9][a-z0-9-]*'
 // A persona as launched: bare (`code-reviewer`) or with its plugin
 // prefix (`agent-skills:code-reviewer`). Recorded by the bare name, so
@@ -90,6 +101,7 @@ const ISSUE_REFERENCE = /^(?:#\d+|[\w.-]+(?:\/[\w.-]+)+[#!]\d+|[A-Z][A-Z0-9]+-\d
 const ISSUE_FORMS = '#123, group/repo#123, group/repo!123, PROJ-123 or a URL'
 const OBLIGATION_VALUE = new RegExp(`^(${NAME}) \\(addressed by ${AGENT}\\)$`)
 const VISUAL_VALUE = /^(?:ran \(.+\)|skipped: \S.*)$/
+const DEVICE_VALUE = /^(?:ran \((?<what>.*\S.*)\)|skipped: (?<reason>\S.*))$/
 
 export const RECORD_TEMPLATE = [
   'Reviewed-by-agent: <agent> (ran, <N> findings)',
@@ -180,17 +192,22 @@ function parseDisposition(value: string): FindingDisposition | { agent?: string;
   return { agent, error: `malformed finding line: \`${line}\`; after the severity write \`deferred <issue>\` or \`rejected: <reason>\`, or \`fixed\` after a class` }
 }
 
+const TYPED_BREAK = 'holds a typed `\\n`, which is no line break; pass the message with real line breaks, or in a file'
+/** Apart from the other trailers' check, since a Device-check line counts only where one is needed (#262). */
+const TYPED_DEVICE_BREAK = /\\n\s*Device-check:/i
+
 /** Parses the review trailers in a commit message's last paragraph. */
 export function parseReviewRecord(message: string): ReviewRecord {
-  const record: ReviewRecord = { agents: [], obligations: [], visualChecks: [], findings: [], findingErrors: [], errors: [] }
+  const record: ReviewRecord = { agents: [], obligations: [], visualChecks: [], deviceChecks: [], malformedDeviceChecks: [], findings: [], findingErrors: [], errors: [] }
   const paragraphs = message.replaceAll('\r\n', '\n').trim().split(/\n[ \t]*\n/)
   const last = paragraphs.length > 1 ? paragraphs[paragraphs.length - 1]! : ''
   for (const raw of last.split('\n')) {
     const line = raw.trim()
     if (/\\n\s*(?:Reviewed-by-agent|Review-finding|Review-obligation|Visual-check|Co-Authored-By|Signed-off-by):/i.test(line)) {
-      record.errors.push(`\`${line}\` holds a typed \`\\n\`, which is no line break; pass the message with real line breaks, or in a file`)
+      record.errors.push(`\`${line}\` ${TYPED_BREAK}`)
       continue
     }
+    if (TYPED_DEVICE_BREAK.test(line)) record.malformedDeviceChecks.push(line)
     const match = line.match(/^([A-Za-z0-9-]+):\s*(.*)$/)
     if (!match) continue
     const key = match[1]!.toLowerCase()
@@ -232,6 +249,11 @@ export function parseReviewRecord(message: string): ReviewRecord {
     } else if (key === VISUAL_KEY) {
       if (VISUAL_VALUE.test(value)) record.visualChecks.push(value)
       else record.errors.push(`malformed visual-check line: \`${line}\``)
+    } else if (key === DEVICE_KEY) {
+      const { what, reason } = value.match(DEVICE_VALUE)?.groups ?? {}
+      if (what !== undefined) record.deviceChecks.push({ status: 'ran', what })
+      else if (reason !== undefined) record.deviceChecks.push({ status: 'skipped', reason })
+      else if (!TYPED_DEVICE_BREAK.test(line)) record.malformedDeviceChecks.push(line)
     }
   }
   const malformedAgent = record.errors.some((error) => error.startsWith('malformed reviewer line'))
@@ -1144,6 +1166,33 @@ export function refusedSkips(record: ReviewRecord, routing: Routing): string[] {
   })
 }
 
+/** A device check (#262) the diff needs and the record doesn't account for, as problems. */
+export function deviceCheckProblems(record: ReviewRecord, routing: Routing): string[] {
+  const needed = routing.deviceCheck
+  if (!needed) return []
+  const { files, skip } = needed
+  const ran = 'add `Device-check: ran (<what and where>)` once the check has run'
+  const howTo =
+    skip === undefined
+      ? `${ran}, or \`Device-check: skipped: <reason>\``
+      : skip === 'never'
+        ? `${ran}; this project accepts no skip`
+        : `${ran}, or \`Device-check: skipped: <key>\` or \`Device-check: skipped: <key>: <explanation>\` with <key> one of: ${skip.join(', ')}`
+  if (record.malformedDeviceChecks.length > 0) {
+    return record.malformedDeviceChecks.map((line) =>
+      TYPED_DEVICE_BREAK.test(line) ? `\`${line}\` ${TYPED_BREAK}` : `malformed device-check line: \`${line}\`; ${howTo}`,
+    )
+  }
+  const need = `the merge changes files that need a check on a device or against the live service (${firedOn(files)})`
+  if (record.deviceChecks.length === 0) return [`${need}, but the record has no Device-check line; ${howTo}`]
+  if (skip === undefined || record.deviceChecks.some(({ status }) => status === 'ran')) return []
+  return record.deviceChecks.flatMap((check) => {
+    if (check.status === 'ran' || (skip !== 'never' && matchesKey(check.reason, skip))) return []
+    const had = `the record has \`Device-check: skipped: ${check.reason}\``
+    return [skip === 'never' ? `${need}, and the check must run; ${had}; ${howTo}` : `${had}, but ${need}; ${howTo}`]
+  })
+}
+
 /** Incurred obligations (#181) the record doesn't address, as problems. */
 export function missingObligations(record: ReviewRecord, routing: Routing): string[] {
   return (routing.obligations ?? []).flatMap((obligation) => {
@@ -1357,7 +1406,7 @@ export function requireReviewRecord(
   const problems = (record: ReviewRecord, route: () => Routing): string[] => {
     if (record.errors.length > 0) return record.errors
     const dispositions = dispositionProblems(record)
-    if (!(requireRouted || options.requireObligations)) return dispositions
+    if (!(requireRouted || options.requireObligations || options.deviceCheck)) return dispositions
     if (options.requireObligations && !deps.obligationsFrom) {
       return [
         ...dispositions,
@@ -1370,12 +1419,14 @@ export function requireReviewRecord(
         ...dispositions,
         ...(requireRouted ? routedAgentProblems(record, routing) : []),
         ...(options.requireObligations ? missingObligations(record, routing) : []),
+        ...deviceCheckProblems(record, routing),
       ]
     } catch (error) {
       const cause = error instanceof Error ? error.message : String(error)
-      const optOut = requireRouted ? '; or set `review.record.requireRoutedAgents: false` to stop checking routed reviewers' : ''
+      // Offered only where it would help: the device check routes the merge too.
+      const optOut = requireRouted && !options.deviceCheck ? '; or set `review.record.requireRoutedAgents: false` to stop checking routed reviewers' : ''
       return [
-        `could not route the merge to check its reviewers (${cause}). If this is a shallow clone, fetch full history (\`git fetch --unshallow\`)${optOut}`,
+        `could not route the merge to check its reviewers${options.deviceCheck ? ' and device check' : ''} (${cause}). If this is a shallow clone, fetch full history (\`git fetch --unshallow\`)${optOut}`,
       ]
     }
   }
