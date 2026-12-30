@@ -166,36 +166,25 @@ jobs:
       - name: Run skill evals (trigger + routing)
         run: node scripts/run-evals.js --min-rank1 95
 
+  # The macOS run of these suites is in test-hooks-macos.yml, so that a push
+  # GitHub has no macOS runner for doesn't fail this workflow (#329).
   test-hooks:
-    name: Hook regression tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # macOS runners are scarce, so the macOS leg runs only for a push to
-        # main or a manually started run; pull requests get the Ubuntu leg.
-        os: ${{ fromJSON((github.event_name == 'push' && github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
-    # The hooks run under whatever bash the host has, and versions disagree:
-    # bash 5.2 corrupted protected blocks on Linux while macOS stayed clean
-    # (7b31a90). On macOS, put /bin first so the suites run under the stock
-    # bash 3.2 that a Mac without Homebrew bash invokes, not a newer one.
-    env:
-      BASH_PATH_PREFIX: ${{ matrix.os == 'macos-latest' && '/bin:' || '' }}
+    name: Hook regression tests (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
 
       - name: Show bash and jq
         run: |
-          export PATH="${BASH_PATH_PREFIX}$PATH"
           bash --version | head -1
           # Without jq the hook suites skip their round-trip tests and pass.
           jq --version
 
       - name: Test sdd-cache hooks (stubbed curl, no network)
-        run: PATH="${BASH_PATH_PREFIX}$PATH" bash hooks/sdd-cache-test.sh
+        run: bash hooks/sdd-cache-test.sh
 
       - name: Test simplify-ignore hook
-        run: PATH="${BASH_PATH_PREFIX}$PATH" bash hooks/simplify-ignore-test.sh
+        run: bash hooks/simplify-ignore-test.sh
 
   validate:
     name: Validate plugin structure

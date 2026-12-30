@@ -1,0 +1,37 @@
+name: Hook Tests on macOS
+
+# In a workflow of its own because GitHub cancels a job that waits 15 minutes
+# for a macOS runner, and a cancelled job fails its whole workflow (#329). A
+# run here with a cancelled job and no steps tested nothing: run it again.
+#
+# Pushes to main only, since macOS runners are scarce. For a branch, start it
+# by hand: gh workflow run test-hooks-macos.yml --ref <branch>
+# (the branch has to contain this file).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test-hooks:
+    name: Hook regression tests (macos-latest)
+    runs-on: macos-latest
+    # The hooks run under whatever bash the host has, and versions disagree:
+    # bash 5.2 corrupted protected blocks on Linux while macOS stayed clean
+    # (7b31a90). Put /bin first so the suites run under the stock bash 3.2
+    # that a Mac without Homebrew bash invokes, not a newer one.
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Show bash and jq
+        run: |
+          export PATH="/bin:$PATH"
+          bash --version | head -1
+          # Without jq the hook suites skip their round-trip tests and pass.
+          jq --version
+
+      - name: Test sdd-cache hooks (stubbed curl, no network)
+        run: PATH="/bin:$PATH" bash hooks/sdd-cache-test.sh
+
+      - name: Test simplify-ignore hook
+        run: PATH="/bin:$PATH" bash hooks/simplify-ignore-test.sh
