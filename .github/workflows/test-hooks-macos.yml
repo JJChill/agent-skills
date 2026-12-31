@@ -1,15 +1,13 @@
 name: Hook Tests on macOS
 
-# In a workflow of its own because GitHub cancels a job that waits 15 minutes
-# for a macOS runner, and a cancelled job fails its whole workflow (#329). A
-# run here with a cancelled job and no steps tested nothing: run it again.
+# Started by hand only: gh workflow run test-hooks-macos.yml --ref <branch>
+# (the branch has to contain this file). Run it for a change to hooks/.
 #
-# Pushes to main only, since macOS runners are scarce. For a branch, start it
-# by hand: gh workflow run test-hooks-macos.yml --ref <branch>
-# (the branch has to contain this file).
+# GitHub cancels a job that waits 15 minutes for a macOS runner, and a
+# cancelled job fails its whole workflow. On pushes to main that kept main red
+# without testing anything (#329). A run here with a cancelled job and no steps
+# tested nothing: run it again.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 jobs:
