@@ -9,7 +9,7 @@ description: Automates CI/CD pipeline setup. Use when adding, changing, or remov
 
 Automate quality gates so that no change reaches production without passing tests, lint, type checking, and build. CI/CD is the enforcement mechanism for every other skill — it catches what humans and agents miss, and it does so consistently on every single change.
 
-**One pipeline, two test stages.** A **commit stage** gives fast feedback on every change and builds the release candidate once. An **acceptance stage** deploys that same candidate into a production-like environment and runs the executable specifications against it. Green acceptance stage means releasable: no manual gate decides it (see `acceptance-testing`).
+**One pipeline, two test stages.** A **commit stage** gives fast feedback on every change and builds the release candidate once. An **acceptance stage** deploys that same candidate into a production-like environment and runs the executable specifications against it. Green acceptance stage means releasable, together with the device and live sets where the project has them: no manual gate decides it (see `acceptance-testing`).
 
 **Shift Left:** Catch problems as early in the pipeline as possible. A bug caught in linting costs minutes; the same bug caught in production costs hours. Move checks upstream — static analysis before tests, the commit stage before the acceptance stage, the acceptance stage before production.
 
@@ -51,7 +51,7 @@ Commit (PR or push to main)
 │   EXECUTABLE SPECS        │  the acceptance-testing suite
 │   OTHER RELEASE TESTS     │  performance, security, resilience
 └──────────────────────────┘
-    │ green ⇒ releasable
+    │ green, with any device and live sets ⇒ releasable
     ▼
   Production deployment of the same artifact
 ```
@@ -63,6 +63,19 @@ Commit (PR or push to main)
 - **Run the suite twice against one deployment**, and in parallel where it can run that way. A test that passes once and fails the second time leaks data between runs: it reuses a name instead of aliasing it, or depends on what an earlier run left behind (`acceptance-testing`, Test Isolation). Run the second pass in the same job, so the check costs no extra environment.
 - **No automatic retries.** Don't configure the runner to re-run failed acceptance tests. A test that passes on the second try has found an intermittent bug, most likely in the system, and a retry hides it.
 - **Manual exploratory testing is optional.** Do it on a candidate the acceptance stage has already passed, to learn. It is never a gate.
+
+**Device and live sets** cover what the acceptance stage's fakes and simulators can't. `acceptance-testing` (Device and Live Checks) says which scenarios belong in them and when each runs. Where a project has them, a candidate is releasable when the acceptance stage is green *and* both sets have passed on that candidate. They are scripted checks with a recorded result, whether an agent, a person or a schedule starts them, not a manual approval. Give each a job of its own, because a failure means different things:
+
+| Set | A failure |
+|---|---|
+| Device: real hardware, external systems still faked | blocks the change or the release it ran for, like any acceptance failure |
+| Live: the real external service, with test accounts | opens an investigation. It blocks the release, and the merge of a change it was run for, until it passes: if the service has changed for good, adapting to it is your work, and if it is only down, treat the check as not run (below). It never blocks unrelated merges: another team's outage would stop yours |
+
+- **A job that never ran has not passed.** Runners with devices are scarce, and a cancelled, queued or skipped job tested nothing. It holds the release until it runs, or until a named person accepts the risk in writing. If it keeps happening, change when the job runs, not what its result means.
+- **No automatic retries here either.** Re-run by hand once the cause is recorded.
+- **One run per device or account at a time.** Queue the runs (in GitHub Actions, a `concurrency` group per device). Start each from a known install state: clean, or the shipped version for the upgrade check.
+- **Test accounts only.** A test account's credentials, scoped to that account, may live in the CI secret store even when the service is a production one. Your production keys may not. Never expose either to pull requests from forks.
+- **Alert someone.** A scheduled failure has no author waiting on it, so send it to a named owner or open an issue.
 
 **No gate can be skipped.** If lint fails, fix lint — don't disable the rule. If a test fails, fix the code — don't skip the test.
 
@@ -277,7 +290,7 @@ PR merged to main
     │
     ▼
   Acceptance stage (auto): deploy candidate, run executable specs
-    │ green ⇒ releasable
+    │ green, with any device and live sets ⇒ releasable
     ▼
   Production deployment of the same artifact (manual trigger or auto)
     │
@@ -422,7 +435,7 @@ jobs:
 | "The test is flaky, just re-run" | Flaky tests mask real bugs and waste everyone's time. Fix the flakiness. |
 | "We'll add CI later" | Projects without CI accumulate broken states. Set it up on day one. |
 | "Manual testing is enough" | Manual testing doesn't scale and isn't repeatable. Automate what you can. |
-| "Someone checks staging by hand before release" | A manual gate is slow and inconsistent, and decides nothing the acceptance stage can't. Green acceptance stage means releasable; explore by hand afterwards if you want to learn more. |
+| "Someone checks staging by hand before release" | A manual gate is slow and inconsistent, and decides nothing the acceptance stage can't. Green acceptance stage (plus any device and live sets) means releasable; explore by hand afterwards if you want to learn more. |
 | "We'll run the E2E suite against the shared staging environment" | Other teams' versions make it uncontrollable and hard to diagnose. Deploy your own candidate into an environment you provision, and fake what lies beyond your boundary. |
 
 ## Red Flags
@@ -436,6 +449,8 @@ jobs:
 - An acceptance stage that deploys differently from production, or into a hand-kept shared environment
 - In-progress acceptance tests skipped or excluded instead of committed expected-to-fail
 - Automatic retries of failed acceptance tests
+- A cancelled or skipped device or live job counted as a pass, or a scheduled one left red with no owner
+- Every merge blocked on another team's live service
 - No rollback mechanism
 - Secrets stored in code or CI config files (not secrets manager)
 - A self-hosted runner that can read the host's files or reach its localhost services, or that runs fork pull requests
@@ -454,5 +469,6 @@ After setting up or modifying CI:
 - [ ] Deployment has a rollback mechanism
 - [ ] The commit stage runs in under 10 minutes
 - [ ] An acceptance stage deploys that release candidate into a production-like environment with production deploy tooling, and runs the executable specifications in under an hour
-- [ ] Green acceptance stage is what makes a candidate releasable; no manual verification gates production
+- [ ] Green acceptance stage, plus the device and live sets where the project has them, is what makes a candidate releasable; no manual verification gates production
+- [ ] Any device or live set has a job of its own, a named owner for scheduled failures, and a run on the release candidate
 - [ ] The acceptance suite runs twice against one deployment, and no failed test is retried automatically

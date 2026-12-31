@@ -21,7 +21,7 @@ This is the outer loop of development. The inner loop is `test-driven-developmen
 - Every test creates its own synthetic data through the system's own functions, with names aliased by the DSL: no shared writable data and no cleanup step.
 - Establish every Given in the test, with a fixture, a programmed stub or a substituted port; never inherit it from the environment.
 - No sleeps and no automatic retries: drivers poll for the concluding event with a timeout, and an intermittent failure is investigated as a bug.
-- Fake everything beyond the deployable unit at its ports, pinned by contract tests; never drive a real third-party system.
+- Fake everything beyond the deployable unit at its ports, pinned by contract tests; the suite never drives third-party systems.
 - A spec retrofitted onto existing behaviour is mutation-checked: break the behaviour, see the spec go red, restore it.
 
 ## When to Use
@@ -32,7 +32,7 @@ This is the outer loop of development. The inner loop is `test-driven-developmen
 - Deciding the scope and structure of the acceptance stage in a deployment pipeline
 - Diagnosing flaky, slow, or unmaintainable high-level test suites
 
-**When NOT to use:** exhaustive input-variation coverage (unit tests via `test-driven-development` are the right tool), exploratory/manual usability evaluation, or testing third-party systems you don't deploy.
+**When NOT to use:** exhaustive input-variation coverage (unit tests via `test-driven-development` are the right tool), exploratory/manual usability evaluation, or testing third-party systems you don't deploy (checking your own assumptions about one is a live check: see Device and Live Checks).
 
 ## From Story to Executable Specification
 
@@ -144,7 +144,7 @@ Whichever rungs a project picks, two rules hold: confine the UI-automation frame
 
 **The right scope for an acceptance test suite is a deployable/releasable unit of software** — the set of components built, tested, and released together.
 
-- **Never run automated end-to-end tests across team or deployment boundaries.** They are slow, fragile, uncontrollable, and hard to diagnose.
+- **Never run automated end-to-end tests across team or deployment boundaries.** They are slow, fragile, uncontrollable, and hard to diagnose. The one exception is a small live set, kept outside this suite (Device and Live Checks).
 - **Fake everything beyond the boundary** — other teams' services, third-party APIs, anything deployed on someone else's schedule. Substitute the fakes at the system's ports (`ports-and-adapters`), never by reaching inside your own code.
 - **If you deploy and configure it, include it** (your database, your web server). You're not testing that the database is a database — you're testing your deployment and configuration of it.
 - **Protect the boundary with contract tests**: verify your assumptions about each external interface, and share those tests with the owning team so their pipeline breaks when they break the contract.
@@ -188,7 +188,7 @@ Trustworthy tests control all the variables.
 ## Where Acceptance Tests Run
 
 - **Commit stage** (minutes): unit tests from TDD plus tactical integration tests.
-- **Acceptance stage** (under an hour): the full executable-specification suite against a production-like deployment, alongside the other releasability tests (performance, security, resilience). Passing means releasable.
+- **Acceptance stage** (under an hour): the full executable-specification suite against a production-like deployment, alongside the other releasability tests (performance, security, resilience). Passing means releasable, together with the device and live sets where the project has them.
 - **In-progress features:** a new spec fails until the feature is built, but it is still committed with the code, in small steps. Mark it **expected-to-fail**: it runs on every build and passes only while its scenario still fails, so the pipeline stays green, and the build goes red the moment the feature works, saying to remove the marker. Promotion can't be forgotten. Use the framework's own marker where there is one (Jest `test.failing`, Vitest `test.fails`, Swift Testing `withKnownIssue`, XCTest `XCTExpectFailure`). kotlin.test has none (and no tags, so neither skipping nor tag filtering works in `commonTest`), so own a small helper beside the DSL:
 
   ```kotlin
@@ -207,6 +207,44 @@ Trustworthy tests control all the variables.
   The scenario stays `(wip)` until the marker comes off: an expected-to-fail test does not cover its scenario. Store acceptance tests in the same repository and commits as the code they specify.
 - A failing acceptance test means a bug in the code or the test infrastructure — developers own the infrastructure and the fix. The specification itself changes only when the need changes.
 
+## Device and Live Checks
+
+A suite whose external systems are fakes proves the system works *if the fakes are right*, and a simulator is a fake device. For the defects that live in that gap, keep two small sets beside the suite. Keep them apart, because they fail for different reasons:
+
+- **The device set** runs on real hardware, with everything beyond the boundary still faked. Nothing outside your system is involved, so look for a failure's cause in your own code first.
+- **The live set** runs against the real external service. You don't control that service, so a failure says that an assumption no longer holds, not whose fault it is.
+
+**Which scenarios.** Pick a scenario only when one of these decides its outcome:
+
+| What decides the outcome | Set | Examples |
+|---|---|---|
+| Hardware, or an OS behaviour a simulator only imitates | device | audio routing, camera, radio; what the OS stops in the background; a hardware-backed key store |
+| What is already installed | device | a fresh install; an upgrade over the version users have now |
+| The service accepting what you send, or starting something itself | live | sign-in and signed requests; an incoming message; a callback |
+| Both | live, on a device | a push from the real provider ringing a locked phone |
+
+Take the main path of each feature that meets a row, and any escaped defect that only the device or the service can show. Leave validation, error mapping and variations in the suite, where a fake can produce every one of them on demand.
+
+A live scenario also needs Givens the test can establish through the service itself: a test account it owns, a second account that places the call. If the Given needs the service to misbehave, the scenario stays in the suite. Alias what the test creates. Where an account has to be reused, run one test at a time against it, with fresh data inside the account.
+
+**When.**
+
+| Moment | What runs |
+|---|---|
+| Before merging a change to code those rows depend on (platform adapters, calling, push, sign-in) | the affected checks only |
+| Acceptance stage | the device set, when devices are attached to the pipeline |
+| On a schedule, normally daily | the live set and a fresh install, because the service and the OS change when your code doesn't |
+| Before a release | both sets on the release candidate itself, on the oldest and newest OS version you support, with an upgrade from the shipped version |
+
+`ci-cd-and-automation` covers the jobs that run them and what a failure blocks.
+
+**How.**
+
+- **Declare it on the scenario.** Tag the heading `[device]`, `[live]`, or `[device, live]` when it needs both, as with `[system]`: the tag names the proof needed, not a tool. Claim it through a device or live driver over the shared scenario body, and where the parity rule is in use, declare the tag as a driver scope. Where the suite can run the scenario too, the tag is a floor on top of the suite's claim and never replaces it, because a device test that hasn't run lately proves nothing. A scenario only the device or the service can show has just that claim; fresh install and upgrade are such scenarios.
+- **Drive it yourself.** An agent with a connected device or a test account installs, launches, acts and reads the logs. Ask a person only for what needs their senses or hands, such as whether the audio is clear, and ask for one observation at a time.
+- **Bring each defect down to the fastest test that can show it.** Record what the device or service really did (the payload, the order of events). If a corrected fake can reproduce it, correct the fake and its contract test, and add the app-tier scenario that now fails. If only the device or the service can show it, add it to that set and note why. Then fix the code.
+- **Say what ran.** Record the device or environment, the build, what was exercised and the result. A check that couldn't run, because no device was free or the service was down, is reported as not run, never as passed. On a merge, that goes in the review record (`code-review-and-quality`) as `Device-check: ran (…)` or `Device-check: skipped: <reason>`. Where the project doesn't accept the reason, the merge waits for the run.
+
 ## Common Rationalizations
 
 | Rationalization | Reality |
@@ -215,6 +253,8 @@ Trustworthy tests control all the variables.
 | "The scenario has to click through the UI — that's what the user does" | The user's *goal* is not clicking. Put UI interaction in a protocol driver; the spec states the outcome. When the UI changes, your specs survive. |
 | "One big end-to-end test covering the whole journey is more realistic" | It's also unfocused, undiagnosable, and breaks for a dozen unrelated reasons. Many small single-outcome specs, each in its own data bubble. |
 | "We need the real payment provider / partner system in the test" | You don't control it, so the test can't control its variables. Fake it at the port and pin the interface with a contract test. |
+| "It passes on the simulator, so it works on a phone" | A simulator only imitates audio, background limits and key stores, and never receives a push from the real provider. If one of those decides the outcome, only a device has tested it. |
+| "The live check failed, but their service is flaky" | Perhaps. Find out what it did before dismissing it: a changed response is the finding the live set exists for. |
 | "Just add a 2-second sleep, it's flaky under load" | That's a race condition with a timer on it. Poll for the concluding event in the protocol driver. |
 | "Mark it retry-on-failure, it passes the second time" | An acceptance test that passes on the second try has found an intermittent bug, most likely in the system. Retries hide it from everyone. |
 | "Testing variations of this input is easiest to add here" | Input variation is unit-test territory. One acceptance spec per behavior; push permutations down to the TDD inner loop. |
@@ -233,8 +273,11 @@ Trustworthy tests control all the variables.
 - `sleep`/fixed waits anywhere in the suite
 - Automatic retries on acceptance tests, or production data copied into fixtures
 - Names passed straight from the test to a shared SUT without an alias, or test data cleaned up after the test
-- Tests sharing accounts, records, or other writable state; a "wipe the database" step between tests
-- An automated suite that drives a real external/third-party system
+- Tests sharing accounts, records, or other writable state (a live set reusing a test account runs one test at a time); a "wipe the database" step between tests
+- An acceptance suite that drives a real external/third-party system, instead of leaving that to a separate live set
+- A feature that depends on audio, push or a live sign-in, with no scenario that has ever run on a device or against the service
+- A device or live check reported as passed when it didn't run
+- A device or live defect fixed with no new test, at the lowest tier that can show it
 - Scenarios with long chains of When/Then asserting many outcomes
 - A UI redesign or API rename that forces edits to test *cases* rather than one driver
 - A driver method whose name states a precondition ("startForNewUserWhoseSignInWillFail") but whose body sets no fixture, stub, or launch state — the Given is being inherited from the environment, not established
@@ -254,6 +297,7 @@ After writing or changing acceptance tests, confirm:
 - [ ] The app tier builds the app through the shipping composition entry point and fakes only outbound ports; scenarios are claimed at the tier the tier rules give them, and every feature file that reaches an external system has an app-tier scenario
 - [ ] Scenarios needing more than the default driver set declare it on the heading (`## Scenario [system]: …`), and each declared scope has a covering test in that driver's suite
 - [ ] The SUT scope is a deployable unit; all external dependencies are faked at ports, with contract tests pinning the interfaces
+- [ ] Every feature whose outcome a device or live service decides has its main path tagged `[device]` or `[live]`; those checks ran at the moments above, and any that didn't are reported as not run
 - [ ] Each test creates its own isolated data; the suite passes when run in parallel and when run twice in a row
 - [ ] Every Given is established by the test (fixture, programmed stub, substituted port) — no precondition is satisfied only by the ambient environment; where a control fixture had no red to drive it, the inverse scenario exists and drove it
 - [ ] No sleeps — concluding events are polled with timeouts
