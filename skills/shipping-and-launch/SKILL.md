@@ -29,6 +29,15 @@ Ship with confidence. The goal is not just to deploy — it's to deploy safely, 
 - [ ] No `console.log` debugging statements in production code
 - [ ] Error handling covers expected failure modes
 
+### Device and Live Checks
+
+For features whose outcome a real device or an external service decides (`acceptance-testing`, Device and Live Checks). Run them on the release candidate itself, not a development build:
+
+- [ ] Installed apps: the device set passed on real devices, on the oldest and newest OS version you support
+- [ ] Installed apps: a fresh install works, and so does an upgrade over the version users have now, with their data and sign-in intact
+- [ ] The live set passed against the production service with test accounts, or against the provider's own sandbox, naming what the sandbox doesn't cover
+- [ ] Every check that didn't run is listed, with the risk that leaves and the named person, not the agent, who accepted it
+
 ### Security
 
 - [ ] No secrets in code or version control
@@ -295,6 +304,7 @@ Every deployment needs a rollback plan before it happens:
 | Rationalization | Reality |
 |---|---|
 | "It works in staging, it'll work in production" | Production has different data, traffic patterns, and edge cases. Monitor after deploy. |
+| "The tests are green, so the app can go out" | An app release can take days to replace, and users can stay on it for months. Run the device and live sets on the candidate first. |
 | "We don't need feature flags for this" | Every feature benefits from a kill switch. Even "simple" changes can break things. |
 | "Monitoring is overhead" | Not having monitoring means you discover problems from user complaints instead of dashboards. |
 | "We'll add monitoring later" | Add it before launch. You can't debug what you can't see. |
@@ -308,6 +318,7 @@ Every deployment needs a rollback plan before it happens:
 - Big-bang releases (everything at once, no staging)
 - Feature flags with no expiration or owner
 - No one monitoring the deploy for the first hour
+- An app release whose candidate build was never installed on a real device, or never as an upgrade
 - Production environment configuration done by memory, not code
 - "It's Friday afternoon, let's ship it"
 - Error budget exhausted but feature work continues unchanged

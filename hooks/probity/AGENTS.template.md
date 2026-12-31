@@ -49,7 +49,7 @@ Generated from the agent-skills skills; don't edit between the markers. Each lis
 - Every test creates its own synthetic data through the system's own functions, with names aliased by the DSL: no shared writable data and no cleanup step.
 - Establish every Given in the test, with a fixture, a programmed stub or a substituted port; never inherit it from the environment.
 - No sleeps and no automatic retries: drivers poll for the concluding event with a timeout, and an intermittent failure is investigated as a bug.
-- Fake everything beyond the deployable unit at its ports, pinned by contract tests; never drive a real third-party system.
+- Fake everything beyond the deployable unit at its ports, pinned by contract tests; the suite never drives third-party systems.
 - A spec retrofitted onto existing behaviour is mutation-checked: break the behaviour, see the spec go red, restore it.
 
 ### ubiquitous-language
